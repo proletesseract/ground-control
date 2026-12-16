@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Ground Control PreToolUse hook — pin the fleet (Agent/Task dispatches).
+
+Strips `model` from every sub-agent dispatch, so a role's tier comes only from
+its file in `.claude/agents/` as overridden by the launch mode's `gcAgents`
+(which `gc launch` passes as `--agents`), and never from the dispatch itself.
+
+WHY A HOOK AND NOT A RULE
+-------------------------
+CLAUDE.md already says "reference roles, never models". That prose had no
+effect, because the value is not coming from the orchestrator's reasoning.
+Transcript audit of 153 dispatches across two instances
+(2026-07-28 → 2026-08-27):
+
+    2026-07-28 … 2026-08-16   138 dispatches,   0 carried model
+    2026-08-26                 12 dispatches,  12 carried model
+    2026-08-27                  3 dispatches,   3 carried model
+
+An abrupt jump to 100% across three sessions in two repos is a serialization
+layer populating an optional field, not a model choosing. It also rules out a
+model gateway as the cause — the instance that runs Claude models with no
+gateway was hit in the same window (session 8d07a144, 2026-08-26 23:42/23:52).
+
+What it cost, measured on the same audit — dispatches that ran BELOW their
+roster tier:
+
+    explorer (roster: sonnet)  → haiku   ×3
+    tester   (roster: sonnet)  → haiku   ×1
+    critic   (roster: opus)    → sonnet  ×1   ← the fresh-context adversary
+
+The Agent tool's `model` takes precedence over agent frontmatter; OMITTING it
+is what restores the frontmatter value. So stripping is the whole fix.
+
+WHY EXTRA KEYS ARE A KNOB ON THIS HOOK, NOT A SECOND HOOK
+---------------------------------------------------------
+Claude Code reduces PreToolUse hook results pairwise and takes `updatedInput`
+LAST-WINS as a whole object — it does not merge two hooks' versions, and each
+hook is handed the ORIGINAL tool input:
+
+    let s = t.updatedInput ?? e.updatedInput;   // 2.1.247 bundle
+
+So two hooks each stripping a different key silently loses one strip. Any
+instance that needs to pin a further dispatch key must therefore do it through
+THIS hook, by naming the key in `GC_DISPATCH_STRIP` (comma-separated) in the
+env block of its launch-mode settings file — gc-launch exports that block to
+the session, and the hook inherits it.
+
+The template pins `model` and nothing else. Anything further is that instance's
+policy, declared in its own machine-local mode file. Known use: a gateway
+mode that adds `isolation`, because a contained session mounts the
+work repo's `.git` read-only and worktree creation dies there with
+
+    fatal: cannot lock ref 'refs/heads/worktree-agent-<hex>':
+    Unable to create '.../.git/refs/heads/...lock': Read-only file system
+
+Every strip is logged to .gc/dispatch-params.log, so whether the injection is
+still happening stays an observable fact rather than a guess. If that log stops
+growing across a few weeks of heavy dispatch, this hook can be retired.
+
+Registered in .claude/settings.json for Agent|Task.
+"""
+import json
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+
+DISPATCH_TOOLS = {"Agent", "Task"}
+PINNED = ("model",)   # roster-owned; never accepted from a dispatch
+
+
+def pinned_keys():
+    """`model`, plus any keys this instance's launch mode also pins."""
+    extra = os.environ.get("GC_DISPATCH_STRIP", "")
+    return list(PINNED) + [k for k in (p.strip() for p in extra.split(","))
+                           if k and k not in PINNED]
+
+
+def log(root, session, tool, subagent, stripped):
+    """Append one line per strip. Best-effort: logging must never block work."""
+    try:
+        if not root:
+            return
+        line = "%s\t%s\t%s\t%s\t%s\n" % (
+            datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            (session or "?")[:8], tool, subagent or "?",
+            " ".join("%s=%s" % (k, v) for k, v in stripped.items()),
+        )
+        with open(Path(root) / ".gc" / "dispatch-params.log", "a") as fh:  # host-io: best-effort append to gc's own audit log under .gc/ (never a round or shared/ artifact); the except-all below means it can never block a dispatch
+            fh.write(line)
+    except Exception:
+        pass
+
+
+def main():
+    data = json.load(sys.stdin)
+    if data.get("tool_name") not in DISPATCH_TOOLS:
+        return
+
+    keys = pinned_keys()
+    tool_input = data.get("tool_input") or {}
+    stripped = {k: tool_input[k] for k in keys if k in tool_input}
+    if not stripped:
+        return
+
+    patched = {k: v for k, v in tool_input.items() if k not in keys}
+    log(os.environ.get("CLAUDE_PROJECT_DIR") or data.get("cwd"),
+        data.get("session_id"), data["tool_name"],
+        tool_input.get("subagent_type"), stripped)
+
+    json.dump({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "allow",
+        "permissionDecisionReason":
+            "stripped %s: a role's dispatch keys are pinned by its file in "
+            ".claude/agents/ and this instance's launch mode, never by the "
+            "dispatch itself" % (
+                ", ".join("%s=%r" % kv for kv in stripped.items()),),
+        "updatedInput": patched,
+    }}, sys.stdout)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        # A hook that crashes must never take the session with it: failing
+        # open here just means the dispatch proceeds unmodified.
+        pass
+    sys.exit(0)

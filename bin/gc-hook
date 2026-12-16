@@ -1,0 +1,1087 @@
+#!/usr/bin/env python3
+"""Ground Control PreToolUse hook — the physical gates (rules H1-H7).
+
+Receives Claude Code's hook JSON on stdin. Exit 0 = allow; exit 2 with a
+message on stderr = block (the message is shown to the model and should
+teach the correct path, not just refuse).
+
+Registered in .claude/settings.json for Edit|Write|NotebookEdit|Bash.
+"""
+import json
+import os
+import re
+import shlex
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import gclib  # noqa: E402
+
+GATE_CMDS = ("round", "approve", "override", "apply-proposal", "new", "reopen",
+             "add-reference", "update", "launch", "promote", "push", "refresh",
+             "commit", "record", "done", "ui", "create", "token",
+             "trial")
+# `gc backlog <sub>` subcommands that are human keystrokes. List-style
+# read-only subcommands (future) are not blanket-blocked; key on the
+# sub-verb explicitly.
+BACKLOG_HUMAN_SUBCMDS = ("add", "supersede")
+
+
+def block(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def allow():
+    sys.exit(0)
+
+
+def get_binding(root, session_id):
+    return gclib.load_bindings(root).get(session_id)
+
+
+def check_write(root, path, binding, policies):
+    """Rules H0 + H2-H7 for a single target path.
+
+    Every rule below judges the RESOLVED path, which is the right default:
+    what matters is where the bytes land, not what the agent typed. The one
+    place that needs the name as WRITTEN is the backlog identity rule, so
+    the unresolved form is kept rather than re-derived — asking `is_symlink`
+    of an already-resolved path is a check that can never fire, which is how
+    it was first written here and what the test caught."""
+    raw = Path(path)
+    p = raw.resolve()
+
+    # H6 — never-touch paths (domain policy). Absolute, no override.
+    for never in policies["never_touch_paths"]:
+        if gclib.is_under(p, never):
+            block(
+                "BLOCKED (H6, domain policy): %s is under the never-touch path %s.\n"
+                "This path is hands-off by standing policy (see the domain's "
+                "policy.yaml). There is no override — if you believe this is "
+                "wrong, raise it with the operator in conversation." % (p, never)
+            )
+
+    # Work-repo writes (H2) — checked against the SESSION's task repos.
+    repos = []
+    if binding:
+        task_dir = root / binding["task_dir"]
+        try:
+            repos = gclib.task_repos(gclib.load_state(task_dir))
+        except Exception:
+            repos = []
+    hit = gclib.match_work_repo(p, repos)
+    if hit is None and gclib.match_work_repo(p, gclib.all_work_repos(root)):
+        block(
+            "BLOCKED (H2): %s is inside a declared work repo, but this session "
+            "is %s. Work-repo writes are only allowed from a session bound to "
+            "this task. Launch the right stage skill (e.g. /gc-build <task>), "
+            "which binds the session via `gc bind`." % (
+                p, "not bound to a task that declares it" if binding else "not bound to any task")
+        )
+    if hit:
+        repo, scope = hit
+        state = gclib.load_state(root / binding["task_dir"])
+        build_gate = gclib.BUILD_GATE[state.get("lane") or "full"]
+        # No spike exception here any more. It used to allow a pre-build
+        # write anywhere under a path component starting with "spike",
+        # which was an ALLOWLIST inside the work repo — the shape this
+        # whole task removes — and it could not be expressed at the mount
+        # tier, where pre-build repos are simply read-only. Prototypes now
+        # live in temp: writable for every stage, private to the container,
+        # and destroyed with it, so spike code cannot become product code
+        # by construction rather than by a rule.
+        if binding["stage"] != "build":
+            block(
+                "BLOCKED (H2): this session is bound to the '%s' stage, which "
+                "cannot write product code in %s. Only a build session with an "
+                "approved %s gate may. To prototype, work in temp — it is "
+                "writable from any stage and is thrown away with the session; "
+                "record what you LEARNED in facts.md, with the evidence. Your "
+                "job is your stage's artifact — write that instead."
+                % (binding["stage"], repo, build_gate)
+            )
+        gates = state.get("gates") or {}
+        if not (gates.get(build_gate) or {}):
+            block(
+                "BLOCKED (H2): the %s gate for task '%s' is not approved yet. "
+                "Product-code writes unlock when the operator stamps it "
+                "(`gc round close ... --verdict approve` on the %s stage). "
+                "Until then, work on the build round doc or raise what's "
+                "blocking." % (build_gate, binding["task"], build_gate)
+            )
+        if scope and not gclib.is_under(p, repo / scope):
+            block(
+                "BLOCKED (H2): task '%s' declares write scope '%s' within %s; "
+                "%s is outside it. If the blast radius has legitimately grown, "
+                "ask the operator to widen the scope in state.yaml (gc-managed)."
+                % (binding["task"], scope, repo, p)
+            )
+        return  # allowed work-repo write
+
+    # Claude Code's harness gives every session a persistent memory dir
+    # under ~/.claude/projects/*/memory/ and instructs the model to write
+    # to it. In gc instances that instruction loses, BY DESIGN: memory is
+    # unreviewed self-instruction loaded into every future session —
+    # functionally a governance file no one reads. Say so, instead of a
+    # generic zone denial, or every agent in every instance re-derives
+    # this the hard way.
+    if re.search(r"/\.claude/projects/[^/]+/memory(/|$)", str(p)):
+        block(
+            "BLOCKED (H0): agent memory is by-design unwritable in Ground "
+            "Control instances — persistent memory here IS the layered "
+            "context (CLAUDE.md > domain.md > project.md > playbooks > "
+            "facts.md), composed per task, each layer reviewed. What you "
+            "wanted to remember goes in one of those instead: task/project "
+            "knowledge -> facts.md or the round doc; a durable working "
+            "preference or lesson -> a proposal in proposals/ against the "
+            "right layer; a future work item -> a backlog candidate in the "
+            "round doc. Session ephemera is meant to die with the session."
+        )
+
+    # H0 — deny-by-default: beyond work repos (handled above with specific
+    # messages), writes may only land in the instance, temp, or the
+    # harness's own plan directory (gclib.HARNESS_ZONES). Reference repos
+    # are read-only by construction (never in the write zones).
+    zones = [root] + gclib.TEMP_ZONES + gclib.HARNESS_ZONES
+    if not gclib.in_zones(p, zones):
+        block(
+            "BLOCKED (H0, deny-by-default): %s is outside every writable zone "
+            "(instance, this task's declared work repos, temp). Reference "
+            "repos are read-only. If this task legitimately needs to write "
+            "here, ask the operator — a work repo can be declared on the task, or a "
+            "reference added read-only via `! gc add-reference`." % p
+        )
+
+    # H3 — state.yaml is gc-managed.
+    if gclib.is_state_yaml(p) and gclib.rel_to_root(root, p):
+        block(
+            "BLOCKED (H3): state.yaml is written only by gc commands (the operator's "
+            "keystrokes). Gate stamps, rounds, and bindings are not yours to "
+            "edit. If state looks wrong, tell the operator."
+        )
+
+    check_freeze(root, p)
+
+    # H5 — governance is propose-only.
+    if gclib.is_governance(root, p):
+        block(
+            "BLOCKED (H5): %s is a governance file (it shapes future "
+            "sessions), so it is propose-only. Write the proposal in your "
+            "task's shared/proposals/ (YYYY-MM-DD-<target>-<slug>.md: what / "
+            "where / why + origin task) — that directory is writable from "
+            "here. The operator publishes it with `gc promote <task> <name>` and "
+            "applies it with `gc apply-proposal`. Propose freely — the gate "
+            "is on applying, not proposing." % (gclib.rel_to_root(root, p))
+        )
+
+    # Backlog items — creation is the operator's keystroke (`! gc backlog add`),
+    # and editing is only allowed for the task that SPAWNED the item.
+    # TEMPLATE.md / README.md in backlog/ are governance-ish (never writable
+    # by agents); real items live in the same folder next to them.
+    # Location rule is gclib's is_backlog_item_path — ONE grammar shared
+    # with the clash checks and `gc new --from-backlog`, any depth under
+    # backlog/ (an item moved into a status subfolder previously stopped
+    # matching a private copy here and silently left write protection,
+    # GC-003 F19; a third stale copy in `gc new` was review r3 S4).
+    rel = gclib.rel_to_root(root, p)
+    if rel and gclib.is_backlog_item_path(rel):
+        if gclib.is_backlog_governance_name(p.name):
+            block(
+                "BLOCKED: %s is a governance file for backlog/ — the template "
+                "and index don't change per-task. Propose changes in "
+                "proposals/ if the shape needs to evolve." % p.name
+            )
+        if not p.exists():
+            block(
+                "BLOCKED: publishing a backlog item is the operator's keystroke. "
+                "Write the full item into your task's "
+                "shared/backlog-candidates/<name>.md instead — that "
+                "directory is writable from here, and the operator publishes it "
+                "with `! gc promote <task> <name>`, which stamps "
+                "spawned_by from the task they name. Summarise it in your "
+                "round doc's 'Backlog candidates' section so it is read at "
+                "the gate."
+            )
+        # Asked of `raw`, the name as WRITTEN — `p` is already resolved, so
+        # `p.is_symlink()` would be False by construction. Backlog items are
+        # plain files: `ln` is a recognised writer, so an item a task
+        # legitimately spawned can be swapped for a link, and the spawned_by
+        # rule below would then decide about a file the agent chose rather
+        # than the one being written.
+        if raw.is_symlink():
+            block(
+                "BLOCKED: %s is a symlink. Backlog items are plain files — a "
+                "link makes the `spawned_by` rule decide about one file while "
+                "the write lands in another. Replace it with a real file."
+                % gclib.rel_to_root(root, p))
+        # Existing item: only the task that spawned it may flesh out the body.
+        # read_frontmatter goes through the guarded door and DIES (exit 1) on
+        # a path it refuses — a FIFO, a link mid-path. In hook semantics only
+        # exit 2 blocks; anything else fails OPEN, so convert the refusal.
+        try:
+            fm = gclib.read_frontmatter(p)
+        except SystemExit:
+            block(
+                "BLOCKED: %s could not be read safely to check its "
+                "spawned_by (not a regular file, a link is in the way, or "
+                "it changed while gc read it). Backlog items are plain "
+                "files — if it is mid-save, retry; otherwise restore it "
+                "before editing." % gclib.rel_to_root(root, p))
+        sb = fm.get("spawned_by")
+        bound_task = binding.get("task") if binding else None
+        if not bound_task or not sb or sb != bound_task:
+            block(
+                "BLOCKED: agents may only edit a backlog item their own bound "
+                "task spawned (frontmatter `spawned_by: %s`). This item's "
+                "spawned_by is %r; your session is bound to %r. Park additions "
+                "in your round doc's 'Backlog candidates' section for the operator."
+                % (bound_task or "<your-task>", sb, bound_task)
+            )
+        return  # allowed edit of own-spawned backlog item
+
+    # H7 — everything else (task artifacts, proposals/, scratch): allowed.
+    return
+
+
+def check_freeze(root, p):
+    """H4 — frozen rounds are append-only history. Path-only: no binding,
+    no zones, so it is also the one arm that survives in a contained
+    session (GC_HOOK_MODE=freeze-only, see main). The freeze matrix covers
+    the round doc (round.md), the contract (handoff.md), later versions
+    (v<K>.md) and the gate log (gate.md) inside `rounds/rN/`, plus the
+    round directory itself and anything stray under `rounds/` — see
+    gclib.frozen_round_reason."""
+    reason = gclib.frozen_round_reason(root, p)
+    if reason:
+        block(
+            "BLOCKED (H4): %s (%s). History is never rewritten — what the "
+            "gate conversation changes goes in handoff.md (the contract, "
+            "writable until the round closes) beside round.md in the SAME "
+            "round directory, and new rounds are opened by `gc round close "
+            "--verdict rework` (or `next`, between build slices)."
+            % (p.name, reason)
+        )
+    # Version-order guard: a version must come out of a logged gate
+    # conversation, and versions are created in order.
+    ver_problem = gclib.version_order_problem(root, p)
+    if ver_problem:
+        block("BLOCKED (H4): %s" % ver_problem)
+
+    check_gate_open_lint(root, p)
+
+    # Final stage docs are promotions performed by gc.
+    if gclib.is_final_stage_doc(root, p):
+        block(
+            "BLOCKED (H4): %s is a promoted final stage doc — gc writes it at "
+            "gate approval by promoting the winning round. Write your round "
+            "doc under rounds/ instead." % p.name
+        )
+
+
+def check_gate_open_lint(root, p):
+    """H4-lint — creating gate.md runs the approve-time artifact lint on
+    the round it would freeze. Creation only: gate.md's later edits are
+    the conversation log, and round.md is frozen by then anyway. Lives in
+    check_freeze so freeze-only (in-container) mode runs it — that is
+    where stage work happens. A quality gate, not a wall: any failure to
+    COMPUTE the verdict (unreadable state, a shape the parser does not
+    know) fails OPEN, because a false refusal here is exactly the friction
+    that makes agents route around hooks, and the close still lints."""
+    try:
+        parsed = gclib._parse_round_artifact(root, p)
+        if not parsed or parsed[3] != "gate" or p.exists():
+            return
+        task_dir, stage, rnd = parsed[0], parsed[1], parsed[2]
+        state = gclib.load_state(task_dir)
+        if stage != state.get("stage") or rnd != state.get("round"):
+            return  # not the open round — the freeze arm owns that answer
+        problems, _round_doc = gclib.lint_open_round(task_dir, state)
+    except SystemExit:
+        raise
+    except Exception:
+        return
+    if problems:
+        block(
+            "BLOCKED (H4-lint): creating gate.md would freeze a round doc "
+            "that fails the %s-stage artifact lint — the same check `gc round "
+            "close --verdict approve` runs, met here while round.md is still "
+            "editable:\n  - %s\nFix round.md (or draft handoff.md), then "
+            "create gate.md. `gc lint %s` runs this check on demand."
+            % (stage, "\n  - ".join(problems), task_dir.name))
+
+
+def check_env_credential(root, path):
+    """The one read rule that holds for EVERY session — bound or not, host
+    or container, exact-path tool or Bash: an instance .env is never read.
+
+    Credentials are INJECTED at launch — `gc launch` reads .env host-side
+    and passes keys by `-e KEY`; the agent never needs to read the file.
+    It holds GH_TOKEN in cleartext and GC_AWS_PROFILE, which selects which
+    AWS role's credentials enter a container (GC-001 review, C3).
+    Scoped to the INSTANCE's own .env files (they are governance, so
+    is_governance identifies exactly those): a work repo's .env is that
+    project's business, and blocking it with this message would be a lie.
+    Exact name match: .env.example is a secret-free template, stays readable.
+
+    Unconditional on purpose: the H8 zone rule below is a BOUND-session
+    rule (setup and ad-hoc sessions read freely), but nothing about an
+    unbound session makes it need a token file. In-container the files
+    are masked to zero bytes by the launcher (gclib.env_mask_targets);
+    this arm is the belt to that brace, and the only read rule the
+    freeze-only mode keeps. `.claude/settings.json` carries the same rule
+    as a permissions deny, which Claude Code enforces ahead of any hook."""
+    p = Path(path).resolve()
+    if p.name == ".env" and gclib.is_governance(root, p):
+        block(
+            "BLOCKED (H8, credentials): %s holds injected credentials "
+            "(GH_TOKEN) and the profile that selects which AWS role reaches "
+            "a container. Credentials are injected at launch by `gc launch`, "
+            "never read by the agent. If you need to know which keys are "
+            "configured, ask the operator in conversation — or read .env.example." % p
+        )
+
+
+def check_env_paths(root, tool, tool_input, cwd):
+    """Run check_env_credential over every path a tool call names: the
+    exact-path tools' target, or every path-shaped token of a Bash
+    command (extract_paths — the H1 extractor, best-effort by design;
+    `cat domains/x/.env` is the honest mistake this catches, and the
+    kernel-level mask covers the rest in-container)."""
+    if tool in ("Read", "Grep", "Glob"):
+        target = tool_input.get("file_path") or tool_input.get("path")
+        paths = [target] if target else []
+    elif tool == "Bash":
+        try:
+            paths = extract_paths(tool_input.get("command", ""), cwd)
+        except Exception:
+            paths = []
+    else:
+        return
+    for x in paths:
+        p = Path(x)
+        if not p.is_absolute():
+            p = Path(cwd) / p
+        check_env_credential(root, p)
+
+
+def check_read(root, path, binding):
+    """Read scoping (H8): a BOUND session reads only within its zones —
+    instance, declared work repos, declared references, temp. Unbound
+    sessions (setup, help, ad-hoc) are not read-restricted. (The .env
+    credential rule is check_env_credential, applied by main for every
+    session ahead of this.)"""
+    if not binding:
+        return
+    p = Path(path).resolve()
+    task_dir = root / binding["task_dir"]
+    try:
+        zones = gclib.read_zones(root, task_dir)
+    except Exception:
+        return
+    if not gclib.in_zones(p, zones):
+        block(
+            "BLOCKED (H8, read scoping): %s is outside this task's declared "
+            "world (instance + work repos + references + temp). Consult the "
+            "domain's repos.yaml catalog — if a repo there (or one found via "
+            "`gh repo list`/`gh search`) is genuinely needed, say so in "
+            "conversation and the operator can grant it: `! gc add-reference %s "
+            "<path>` (read-only, task-scoped)." % (p, binding["task"])
+        )
+
+
+# `gh` classification looks for `gh` at a COMMAND POSITION (start of a
+# pipeline, after &&/;/||/|/&, or immediately after an env-var prefix or a
+# pass-through wrapper). This keeps prose in heredoc bodies / quoted strings
+# that HAPPENS to mention `gh pr create` from being classified as a call.
+# `rtk` execs unrecognized commands verbatim, so it is a pass-through
+# wrapper too — `timeout 5 rtk gh …` must classify like bare `gh …`
+# (_split_subcommands already drops a LEADING rtk; this covers rtk behind
+# another wrapper).
+_GH_WRAPPERS = {"env", "command", "xargs", "rtk"}
+# `gh` appearing inside command substitution — $(gh ...) or `gh ...` — is
+# invisible to shlex (it tokenizes the substitution as an opaque string), so
+# a naive command-position walk would miss it. Detect the substitution
+# BEFORE the shlex path and fall back to the conservative raw scan.
+_GH_SUBSTITUTION_RE = re.compile(r"\$\([^)]*\bgh\s|`[^`]*\bgh\s")
+
+
+def _classify_gh(after_tokens, api_check_text):
+    """Given the tokens AFTER `gh` in a command-position occurrence, apply
+    the read-only allowlist. `api_check_text` is the space-joined tokens
+    used for the `gh api` method/field regex (kept as text so the existing
+    regex — with its whitespace anchors — works unchanged)."""
+    group = sub = None
+    i = 0
+    while i < len(after_tokens):
+        tok = after_tokens[i]
+        if tok.startswith("-"):
+            i += 1 if "=" in tok else 2  # flag with =value vs flag value
+            continue
+        if group is None:
+            group = tok
+            i += 1
+        else:
+            sub = tok
+            break
+    if group is None or group == "help":
+        return
+    if group not in gclib.GH_ALLOWED:
+        block("BLOCKED (H9): `gh %s` is not in the read-only allowlist. "
+              "GitHub mutations (PRs, pushes, releases, comments) are "
+              "the operator's keystrokes — propose the action in your round doc "
+              "instead." % group)
+    allowed = gclib.GH_ALLOWED[group]
+    if group == "api":
+        if re.search(r"(-X|--method)\s*(?!GET\b)\S+|(?<!-)-[fF]\s|--field|--input|--raw-field", api_check_text):
+            block("BLOCKED (H9): `gh api` is allowed for GET only — this "
+                  "call sets a method or request fields. Mutations are "
+                  "the operator's keystrokes.")
+    elif allowed is not None and sub not in allowed:
+        block("BLOCKED (H9): `gh %s %s` is not read-only (allowed: %s). "
+              "Propose the action in your round doc for the operator instead."
+              % (group, sub, ", ".join(sorted(allowed))))
+
+
+def _check_gh_raw(command):
+    """Conservative raw-string scan: any `\\bgh\\s+…` in the command is
+    treated as a call. Used ONLY as a fallback when we can't safely
+    tokenize the command (command substitution containing `gh`, or shlex
+    failure). May over-block a heredoc that ALSO contains `$(gh …)`, but
+    that's the correct trade — the substitution is a real call."""
+    for m in re.finditer(r"\bgh\s+([^|;&]+)", command):
+        _classify_gh(m.group(1).split(), command)
+
+
+def check_gh(command):
+    """gh allowlist (H9): read-only discovery only. GitHub mutations are
+    the operator's keystrokes on the host — and in contained mode the token can't
+    mutate anyway; this keeps desktop sessions to the same contract."""
+    # Fail-closed: `gh` inside $(...) or backticks — shlex would hide it,
+    # so fall back to the raw scan over the whole command.
+    if _GH_SUBSTITUTION_RE.search(command):
+        _check_gh_raw(command)
+        return
+    try:
+        tokens = _shell_tokens(command)
+    except ValueError:
+        _check_gh_raw(command)
+        return
+    for sub in _split_subcommands(tokens):
+        idx = 0
+        # Step past env-var prefixes (FOO=bar) and pass-through wrappers
+        # (env, command, xargs, timeout <n>) until we land on the real
+        # command word.
+        while idx < len(sub):
+            tok = sub[idx]
+            if _ENV_VAR_RE.match(tok):
+                idx += 1
+                continue
+            base = tok.split("/")[-1]
+            if base in _GH_WRAPPERS:
+                idx += 1
+                continue
+            if base == "timeout" and idx + 1 < len(sub):
+                idx += 2  # timeout DURATION cmd …
+                continue
+            break
+        if idx >= len(sub):
+            continue
+        if sub[idx].split("/")[-1] != "gh":
+            continue  # `gh` only appears as an argument / in prose — skip
+        after = sub[idx + 1:]
+        _classify_gh(after, " ".join(after))
+
+
+def extract_paths(command, cwd):
+    """Best-effort path extraction from a bash command — used by the H1 git
+    check to find repo targets referenced anywhere in the command line
+    (arguments, cd targets, etc.). NOT for write-rule scoping: see
+    extract_write_targets for that."""
+    paths = []
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+    for tok in tokens:
+        tok = tok.strip("\"'")
+        if tok.startswith("-"):
+            continue
+        if "/" in tok or tok.endswith((
+                ".md", ".yaml", ".yml", ".py", ".go", ".json", ".ts", ".tsx",
+                ".js", ".rs", ".rb", ".c", ".h", ".sh", ".rego", ".tf",
+                ".sql", ".txt", ".toml", ".mod", ".sum")) or tok in (
+                "Makefile", "Dockerfile", "CLAUDE.md", "README.md"):
+            p = Path(tok)
+            if not p.is_absolute():
+                p = Path(cwd) / p
+            paths.append(p)
+    return paths
+
+
+# Writers whose DESTINATION is the last non-flag positional arg (sources
+# preceding it are reads).
+_WRITER_LAST_ARG = ("cp", "mv", "install", "rsync", "ln")
+# Writers whose non-flag args are ALL write targets.
+_WRITER_ALL_ARGS = ("tee", "touch", "rm", "mkdir", "patch")
+
+
+def _writer_targets(cmd, args):
+    """For a recognized writer command, return the subset of its args that
+    are write DESTINATIONS. Read-source args (cp/mv sources, sed expressions,
+    etc.) are not returned."""
+    non_flag = [a for a in args if a and not a.startswith("-")]
+    if cmd == "sed":
+        # sed only writes when -i is present. Skip -e/-f VALUE pairs; -i has
+        # no separate value in the token stream (POSIX -iEXT is inline).
+        # First non-flag arg is the inline expression (unless every
+        # expression came via -e/-f) — everything after that is a file.
+        if not any(a.startswith("-i") for a in args):
+            return []
+        out, skip, saw_ef = [], False, False
+        first_non_flag = None
+        for a in args:
+            if skip:
+                skip = False
+                continue
+            if a in ("-e", "-f"):
+                skip = True
+                saw_ef = True
+                continue
+            if not a or a.startswith("-"):
+                continue
+            if first_non_flag is None and not saw_ef:
+                first_non_flag = a  # inline expression, not a file
+                continue
+            out.append(a)
+        return out
+    if cmd == "truncate":
+        out, skip = [], False
+        for a in args:
+            if skip:
+                skip = False
+                continue
+            if a in ("-s", "--size"):
+                skip = True
+                continue
+            if not a or a.startswith("-"):
+                continue
+            out.append(a)
+        return out
+    if cmd in ("chmod", "chown"):
+        # first non-flag is the mode/user, rest are the files it mutates.
+        return non_flag[1:] if len(non_flag) >= 2 else []
+    if cmd == "dd":
+        return [a[3:] for a in args if a.startswith("of=") and len(a) > 3]
+    if cmd in _WRITER_LAST_ARG:
+        return non_flag[-1:] if len(non_flag) >= 2 else []
+    if cmd in _WRITER_ALL_ARGS:
+        return non_flag
+    return []
+
+
+_CONNECTORS = (";", "&&", "||", "|", "&", "|&", ";;")
+
+
+def _shell_tokens(command):
+    """Split a bash command into words the way shlex.split(posix=True) does,
+    except that an unquoted connector (; & && | || |&) is always its own
+    token, even when it touches a word. shlex.split leaves `>/dev/null;`
+    as ONE word, so the write-target walk saw `/dev/null;` (not a device
+    sink, refused as an H0 write) and the sub-command split missed the
+    `;` (setup-single-path try-out 3). A redirect keeps its glue:
+    `2>&1`, `>&2`, `&>file` and `>|file` stay single words.
+    Raises ValueError on an unclosed quote, like shlex.split."""
+    tokens, cur = [], []
+    have = False     # a word is open (even an empty quoted one: "")
+    last_raw = ""    # the last UNQUOTED char appended to the open word
+    i, n = 0, len(command)
+
+    def flush():
+        nonlocal have, last_raw
+        if have:
+            tokens.append("".join(cur))
+        cur.clear()
+        have, last_raw = False, ""
+
+    while i < n:
+        c = command[i]
+        if c == "'":
+            j = command.find("'", i + 1)
+            if j < 0:
+                raise ValueError("No closing quotation")
+            cur.append(command[i + 1:j])
+            have, last_raw, i = True, "", j + 1
+            continue
+        if c == '"':
+            i += 1
+            while True:
+                if i >= n:
+                    raise ValueError("No closing quotation")
+                d = command[i]
+                if d == '"':
+                    break
+                if d == "\\" and i + 1 < n and command[i + 1] in '$`"\\\n':
+                    cur.append(command[i + 1])
+                    i += 2
+                    continue
+                cur.append(d)
+                i += 1
+            have, last_raw, i = True, "", i + 1
+            continue
+        if c == "\\":
+            if i + 1 >= n:
+                # shlex raises here, and the callers fail closed on it.
+                raise ValueError("No escaped character")
+            cur.append(command[i + 1])
+            have, last_raw, i = True, "", i + 2
+            continue
+        # shlex's whitespace set, not str.isspace(): a no-break space is
+        # part of a word to bash, so `cp a /etc/x<NBSP>b` writes /etc/x…
+        if c in " \t\r\n":
+            flush()
+            i += 1
+            continue
+        if c in ";&|":
+            # Redirect glue, not a connector: `>&` / `<&` (fd dup), `>|`.
+            if (c == "&" and last_raw in (">", "<")) or (
+                    c == "|" and last_raw == ">"):
+                cur.append(c)
+                last_raw, i = c, i + 1
+                continue
+            flush()
+            if c == "&" and command[i + 1:i + 2] == ">":
+                cur.append(c)  # `&>file`: starts a redirect word
+                have, last_raw, i = True, c, i + 1
+                continue
+            op = command[i:i + 2]
+            op = op if op in _CONNECTORS else c
+            tokens.append(op)
+            i += len(op)
+            continue
+        cur.append(c)
+        have, last_raw, i = True, c, i + 1
+    flush()
+    return tokens
+
+
+def _split_subcommands(tokens):
+    """Split a token list at shell connectors (;, &&, ||, |, &, |&) into a
+    list of sub-command token-lists.
+
+    `rtk` (the token-compression proxy) is a pass-through wrapper: it execs
+    its arguments — including commands it does not recognize — so
+    `rtk gc round close` IS `gc round close`. Dropping it here, at the one
+    place every command-position walk tokenizes through, keeps the gh
+    classifier, the gc-bind chain check, and the write-target walk honest
+    against an explicit `rtk` prefix; the raw-regex checks (H1 git, H6
+    patterns, interpreter-inline) see through the prefix already."""
+    subs, current = [], []
+    for tok in tokens:
+        if tok in _CONNECTORS:
+            if current:
+                subs.append(current)
+                current = []
+        elif (tok.split("/")[-1] == "rtk"
+                and all(_ENV_VAR_RE.match(t) for t in current)):
+            continue  # `rtk` at command position — transparent wrapper
+        else:
+            current.append(tok)
+    if current:
+        subs.append(current)
+    return subs
+
+
+_ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def _analyze_sub(tokens, targets):
+    """Walk one sub-command's tokens, appending write-target strings to
+    `targets`. Redirection into `>`/`>>` names the target directly; a
+    recognized writer command's destination arg is the target."""
+    i = 0
+    cmd = None
+    args = []
+    while i < len(tokens):
+        tok = tokens[i]
+        # Redirection into a file: `> file` or `>> file`. `>&N` fd-dup is not
+        # a file target.
+        if tok in (">", ">>"):
+            if i + 1 < len(tokens) and not tokens[i + 1].startswith("&"):
+                targets.append(tokens[i + 1])
+            i += 2
+            continue
+        # `&>file` / `&>>file` (stdout and stderr) and `>|file`
+        # (noclobber override) are file writes too.
+        if tok in ("&>", "&>>", ">|", ">>|"):
+            if i + 1 < len(tokens):
+                targets.append(tokens[i + 1])
+            i += 2
+            continue
+        if tok.startswith("&>") and len(tok) > 2:
+            targets.append(tok.lstrip("&>"))
+            i += 1
+            continue
+        if (tok.startswith(">") and len(tok) > 1
+                and not tok.startswith(">&")
+                and not re.match(r"^\d*>&", tok)):
+            targets.append(tok.lstrip(">").lstrip("|"))
+            i += 1
+            continue
+        # Read redirection (`< file`, `<< HEREDOC`, `<<< str`) — never a
+        # write. Consume without recording.
+        if tok == "<":
+            i += 2
+            continue
+        if tok.startswith("<") and len(tok) > 1:
+            i += 1
+            continue
+        # Env-var prefix (FOO=bar) before the command word.
+        if cmd is None and _ENV_VAR_RE.match(tok):
+            i += 1
+            continue
+        if cmd is None:
+            cmd = tok.split("/")[-1]  # strip any path prefix
+            i += 1
+            continue
+        args.append(tok)
+        i += 1
+    if cmd is not None:
+        targets.extend(_writer_targets(cmd, args))
+
+
+_DEVICE_SINKS = ("/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty")
+
+
+def extract_write_targets(command, cwd):
+    """Return the list of paths this bash command actually WRITES to, or
+    None if the command cannot be safely parsed. A read command with no
+    writer keywords and no `>`/`>>` returns []. Heredoc bodies never
+    contribute — targets key off the redirection TARGET (word after > /
+    >>), not off tokens anywhere in the line."""
+    try:
+        tokens = _shell_tokens(command)
+    except ValueError:
+        return None
+    raw_targets = []
+    for sub in _split_subcommands(tokens):
+        _analyze_sub(sub, raw_targets)
+    resolved = []
+    for t in raw_targets:
+        # Device sinks write no file: `>/dev/null` was refused as a write
+        # outside every zone (H0), which a newcomer's setup session hit on
+        # its first `docker info >/dev/null` (setup-single-path try-out).
+        if not t or t in _DEVICE_SINKS or t.startswith("/dev/fd/"):
+            continue
+        p = Path(t)
+        if not p.is_absolute():
+            p = Path(cwd) / p
+        resolved.append(p)
+    return resolved
+
+
+def _mentions_gc_bind(command):
+    """True if any sub-command's first non-env-var token is `gc` followed
+    by `bind` — i.e. `gc bind` appears at a command position (start of a
+    pipeline, after &&/;/|). Tokens inside quoted strings or heredoc bodies
+    do not count, because they never occupy a command position."""
+    try:
+        tokens = _shell_tokens(command)
+    except ValueError:
+        return False
+    for sub in _split_subcommands(tokens):
+        idx = 0
+        while idx < len(sub) and _ENV_VAR_RE.match(sub[idx]):
+            idx += 1  # step past FOO=bar prefixes
+        if idx + 1 < len(sub):
+            first = sub[idx].split("/")[-1]
+            if first == "gc" and sub[idx + 1] == "bind":
+                return True
+    return False
+
+
+def check_bash(root, command, cwd, session_id, policies):
+    stripped = command.strip()
+
+    # `gc bind` — the hook performs the actual binding (it knows the session
+    # id), then lets the command run for its confirmation output. --force
+    # (rebinding) is a human keystroke: the model may not run it.
+    # `rtk` is a transparent pass-through prefix (see _split_subcommands) —
+    # these anchored keystroke checks must see `rtk gc …` as `gc …`.
+    stripped = re.sub(r"^rtk\s+", "", stripped)
+
+    m = re.match(r"^(?:\S*/)?gc\s+bind\s+(\S+)\s+(\S+)(\s+--force)?\s*$", stripped)
+    if m:
+        if m.group(3):
+            block("BLOCKED: `gc bind --force` (rebinding a session) is a "
+                  "human keystroke. Ask the operator to run it, or finish this "
+                  "session's stage and let them launch a fresh one.")
+        try:
+            err = gclib.bind_session(root, session_id, m.group(1), m.group(2))
+        except OSError as e:
+            # .gc/ is mounted read-only in a contained session, so a bind
+            # that needs to WRITE (a session id the launcher didn't
+            # pre-bind — after /clear, --resume, or --fork-session) cannot
+            # succeed. Fail CLOSED and loudly: letting the tool proceed
+            # would leave the session unbound, and an unbound session is
+            # not read-scoped at all (F22/F23).
+            block("BLOCKED: gc bind could not record the binding (%s). In a "
+                  "contained session the binding is written by `gc launch` "
+                  "before the container starts and .gc/ is read-only, so a "
+                  "session id the launcher didn't bind cannot bind itself. "
+                  "Relaunch the container for this task/stage." % e)
+        if err:
+            block("BLOCKED: gc bind failed: %s" % err)
+        allow()
+
+    # `gc bind` chained with anything else — the hook won't perform the bind
+    # in that case, so silently letting the command run is worse than
+    # refusing. Block loudly instead.
+    if _mentions_gc_bind(command):
+        block(
+            "BLOCKED: gc bind must run on its own line — chaining it (with "
+            "&&, ;, |, etc.) silently skips the bind and leaves the session "
+            "unbound. Run `gc bind <task> <stage>` alone, then run the rest "
+            "in a follow-up command."
+        )
+
+    # Gate-mutating gc commands are the operator's keystrokes, not the model's.
+    m = re.match(r"^(?:\S*/)?gc\s+(\S+)", stripped)
+    if m and m.group(1) == "token":
+        block(
+            "BLOCKED: `gc token` is a human keystroke, and it runs only in a "
+            "terminal window of its own — never as a `!` line, where the "
+            "token would land in this conversation. Ask the operator to run "
+            "`gc token <domain>` in a separate terminal."
+        )
+    if m and m.group(1) == "launch":
+        block(
+            "BLOCKED: `gc launch` is a human keystroke, and it opens an "
+            "interactive session, so it needs a real terminal — a `!` line "
+            "has none. Ask the operator to run `gc launch <task> <stage>` in a "
+            "separate terminal."
+        )
+    if m and m.group(1) in GATE_CMDS:
+        block(
+            "BLOCKED: `gc %s` is a human keystroke — verdicts, gates, scaffolds "
+            "and proposal application belong to the operator. Ask them to run it "
+            "(e.g. `! gc %s ...`). You may run: gc status, gc help, gc lint, "
+            "gc bind, gc witness."
+            % (m.group(1), m.group(1))
+        )
+
+    # `gc backlog add` is a human keystroke (mirror of `gc new`): the item's
+    # frontmatter and provenance are set by the CLI. `gc backlog list`-style
+    # future subcommands are read-only and NOT blanket-blocked — key on the
+    # sub-verb.
+    m = re.match(r"^(?:\S*/)?gc\s+backlog\s+(\S+)", stripped)
+    if m and m.group(1) in BACKLOG_HUMAN_SUBCMDS:
+        block(
+            "BLOCKED: `gc backlog %s` is a human keystroke — what the backlog "
+            "holds, and what still reads as live work, is the operator's call, "
+            "and they type it in a HOST terminal. Park a new item in the "
+            "current round doc's 'Backlog candidates' section for them to "
+            "spawn from; "
+            "raise a supersession at the gate." % m.group(1)
+        )
+
+    # H6 — never-mutate patterns (org slugs etc.) in mutating HTTP calls.
+    is_mutating_call = bool(
+        gclib.MUTATING_HTTP.search(command)
+        or gclib.IMPLICIT_POST.search(command)
+    )
+    for pat in policies["never_mutate_patterns"]:
+        if re.search(pat, command) and is_mutating_call:
+            block(
+                "BLOCKED (H6, domain policy): this command looks like a "
+                "mutating call touching '%s', which is protected by domain "
+                "policy (never-mutate). Read-only calls may be fine — mutation "
+                "is not, ever, regardless of stage or approvals." % pat
+            )
+
+    # H9 — gh is read-only discovery; GitHub mutations are the operator's.
+    if re.search(r"\bgh\s", command):
+        check_gh(command)
+
+    # H10 — Codex sign-in and sign-out are the operator's, on the host. `codex
+    # login` (every form but `login status`) and `codex logout` begin by
+    # REVOKING the grant in $CODEX_HOME server-side (codex 0.163
+    # clear_existing_auth_before_login / logout_with_revoke post the
+    # refresh token to the revoke endpoint before the file is touched). In
+    # a contained Codex session that grant is the container's own in the
+    # gc-codex-config volume — every later launch refuses until the operator
+    # reseeds it (`gc codex-login --mint --replace`) — and under
+    # --share-host-login it is the host's as well (oob43). The whole
+    # command is scanned, so a chained form is caught too.
+    if re.search(r"\bcodex\s+(login(?!\s+status\b)|logout)\b", command):
+        block(
+            "BLOCKED (H10): `codex login` / `codex logout` revoke the ChatGPT "
+            "grant in $CODEX_HOME before anything else — the grant every "
+            "contained Codex session runs on, and the host's own when it "
+            "was shared. Codex sign-in is the operator's keystroke on the host "
+            "(`gc codex-login --mint`); `codex login status` is fine."
+        )
+
+    # H1 — git mutations inside declared work repos or never-touch paths.
+    if re.search(r"\bgit\b", command):
+        verbs = "|".join(gclib.GIT_MUTATION_VERBS)
+        # (?<![-\w]): a verb inside a flag is not a verb — `--branch` in
+        # a read-only `git status --short --branch` matched `branch`.
+        # (?<=git-): git's dashed forms (`git-push`, libexec's git-commit)
+        # are verbs, though a `-` precedes them (critique, setup-single-path).
+        if re.search(r"\bgit\b[^|;&]*(?:(?<![-\w])|(?<=git-))(%s)\b"
+                     % verbs, command):
+            # Non-literal cd (cd $VAR, cd "$(...)") hides the target from
+            # path extraction — block conservatively when combined with a
+            # git mutation verb (RT N3).
+            if re.search(r"\b(cd|pushd)\s+[\"']?\$", command):
+                block(
+                    "BLOCKED (H1): git state-change combined with a "
+                    "variable/subshell `cd` — the hook cannot prove the "
+                    "target repo. Use `git -C <literal-path> ...` for "
+                    "read-only git, and never mutate git state in work "
+                    "repos (gc checkpoints at round close)."
+                )
+            repo_paths = [r for r, _ in gclib.all_work_repos(root)]
+            targets = [Path(cwd)] + extract_paths(command, cwd)
+            mC = re.search(r"-C\s+(\S+)", command)
+            if mC:
+                targets.append(Path(mC.group(1)))
+            for t in targets:
+                for never in policies["never_touch_paths"]:
+                    if gclib.is_under(t, never):
+                        block(
+                            "BLOCKED (H6, domain policy): git state changes "
+                            "under the never-touch path %s are hands-off in "
+                            "every session. No override." % never
+                        )
+                for repo in repo_paths:
+                    if gclib.is_under(t, repo):
+                        block(
+                            "BLOCKED (H1): git state changes in work repos are "
+                            "never made by agents — no stage or override "
+                            "unlocks this. gc makes checkpoint commits at "
+                            "round close (and pushes the task branch home as "
+                            "part of that keystroke); the operator keys everything "
+                            "else. "
+                            "Your deliverable is the working tree plus a "
+                            "proposed commit message in the round doc."
+                        )
+
+    # Interpreter inline-code is an un-analyzable write vector for BOUND
+    # sessions (python -c "open(...,'w')" bypasses path checks). Bound
+    # sessions must use the structured tools or plain shell instead.
+    if gclib.INTERPRETER_INLINE.search(command):
+        if gclib.load_bindings(root).get(session_id):
+            block(
+                "BLOCKED (H2-defense): interpreter inline code (-c/-e) can "
+                "write files invisibly to the hook, so bound sessions may not "
+                "use it. Use the Edit/Write tools, a script file under temp, "
+                "or plain shell commands instead."
+            )
+
+    # Bash-mediated file writes: run the same H2-H7 checks as Edit/Write —
+    # but ONLY for tokens the command actually writes (redirection targets
+    # or destination args of known writers). Path tokens that appear only
+    # as read sources, in quoted content, or in heredoc bodies must not
+    # trigger write-rule checks (they'd bogusly block plain reads).
+    if gclib.BASH_MUTATION_MARKERS.search(command):
+        targets = extract_write_targets(command, cwd)
+        if targets is None:
+            # Unparseable: fail closed — fall back to path extraction so
+            # ambiguous mutation-looking commands still get blocked by the
+            # write rules the operator would expect.
+            binding = get_binding(root, session_id)
+            for p in extract_paths(command, cwd):
+                check_write(root, p, binding, policies)
+        elif targets:
+            binding = get_binding(root, session_id)
+            for p in targets:
+                check_write(root, p, binding, policies)
+
+    allow()
+
+
+def main():
+    try:
+        payload = json.load(sys.stdin)
+    except Exception:
+        allow()  # malformed input: fail open for non-GC tooling noise
+
+    # Resolve the instance root from the hook binary's OWN location FIRST
+    # (D3). cwd came first before, and a writable work repo carrying the
+    # three find_root markers — CLAUDE.md, domains/, bin/gc-hook — became
+    # "the instance" for any Bash call whose cwd was inside it. The engine's
+    # own template legitimately carries all three, so a session could plant
+    # a .gc/bindings.yaml and a fake state.yaml in the repo it is allowed to
+    # write, run a command with cwd there, and have H2 read a FORGED binding
+    # claiming an approved build gate (F8/F29/F33).
+    #
+    # This file is the enforcement; the instance it belongs to is the one it
+    # was installed into. Falling back to cwd and CLAUDE_PROJECT_DIR keeps
+    # the hook working when it is invoked from outside any instance.
+    #
+    # NOT claimed closed: the harness invokes this as
+    # "$CLAUDE_PROJECT_DIR"/bin/gc-hook, so __file__ derives from the same
+    # variable — this closes cwd capture, not the environment vector (AC8).
+    # In a container the mounts retire the vector anyway: work repos are
+    # mounted rw only in a gated build stage (AC10b), so a forged binding
+    # buys nothing the kernel will honour.
+    root = (
+        gclib.find_root(Path(__file__).resolve().parent)
+        or gclib.find_root(payload.get("cwd"))
+        or gclib.find_root(os.environ.get("CLAUDE_PROJECT_DIR"))
+    )
+    if root is None:
+        allow()  # not inside a ground-control instance: hook is a no-op
+
+    session_id = payload.get("session_id", "unknown-session")
+    tool = payload.get("tool_name", "")
+    tool_input = payload.get("tool_input") or {}
+
+    # GC_HOOK_MODE=freeze-only — set by .claude/settings.json inside the
+    # container. There the mounts already enforce every zone rule (H0/H2/H3/
+    # H5/H8), the .git seal covers H1 and the read-only token covers H9; the
+    # one rule the kernel cannot express is H4, because the current round
+    # directory is mounted rw. So in-container the hook runs ONLY the freeze
+    # arm, and only for the tools that hand it an exact path — the Bash
+    # write-target guesswork, which is where every false positive lived,
+    # never runs there. Advisory by the trust model (project.md Direction);
+    # it catches the honest mistake, not a determined `cat >>`.
+    cwd = payload.get("cwd") or os.getcwd()
+    # The .env credential rule runs FIRST and in EVERY mode: it is
+    # name-exact and governance-scoped, so it has no false-positive surface
+    # to speak of, and a session's binding does not change whether it
+    # needs a token file (it never does).
+    check_env_paths(root, tool, tool_input, cwd)
+
+    if os.environ.get("GC_HOOK_MODE") == "freeze-only":
+        if tool in ("Edit", "Write", "NotebookEdit"):
+            path = tool_input.get("file_path") or tool_input.get("notebook_path")
+            if path:
+                check_freeze(root, Path(path).resolve())
+        allow()
+
+    policies = gclib.load_policies(root)
+
+    if tool == "Bash":
+        check_bash(root, tool_input.get("command", ""), cwd, session_id,
+                   policies)
+    elif tool in ("Edit", "Write", "NotebookEdit"):
+        path = tool_input.get("file_path") or tool_input.get("notebook_path")
+        if path:
+            binding = get_binding(root, session_id)
+            check_write(root, path, binding, policies)
+        allow()
+    elif tool in ("Read", "Grep", "Glob"):
+        binding = get_binding(root, session_id)
+        target = (tool_input.get("file_path") or tool_input.get("path"))
+        if target and binding:
+            check_read(root, target, binding)
+        allow()
+    else:
+        allow()
+
+
+if __name__ == "__main__":
+    main()

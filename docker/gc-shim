@@ -1,0 +1,14 @@
+#!/bin/sh
+# `gc` for contained sessions: on the host, `gc` is a shell function that
+# never rides into the container. Walk up from cwd to the instance root —
+# checking all THREE markers, matching gclib.find_root (bin/gc alone would
+# resolve in any repo that happens to carry one) — and exec its bin/gc.
+d=$(pwd -P)   # physical path: find_root resolves symlinks, so must this
+while [ "$d" != "/" ]; do
+    if [ -f "$d/CLAUDE.md" ] && [ -d "$d/domains" ] && [ -f "$d/bin/gc-hook" ]; then
+        exec "$d/bin/gc" "$@"
+    fi
+    d=$(dirname "$d")
+done
+echo "gc: not inside a ground-control instance (no CLAUDE.md + domains/ + bin/gc-hook found upward from $PWD)" >&2
+exit 1

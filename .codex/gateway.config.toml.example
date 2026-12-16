@@ -1,0 +1,90 @@
+# Codex mode file — the twin of .claude/settings.gateway.json.example for
+# CONTAINED sessions run on Codex CLI (`gc launch --cli codex`, or
+# GC_AGENT_CLI=codex in the domain/project .env). Copy to
+# .codex/gateway.config.toml (git-ignored). Same mode NAME as the Claude file,
+# same billing account, Codex-native keys — nothing is translated.
+#
+# What `gc launch` does with it: merges [gc.stages.<stage>] over the top
+# level, drops [gc], adds its own keys (the instance root trusted so the
+# stage skills and CLAUDE.md load; approval "never" and sandbox
+# "danger-full-access" unless set here — the container's mounts are the
+# wall, and bwrap cannot run inside docker; update checks off; one
+# [agents.<role>] registration per .claude/agents/*.md), writes the result
+# to .gc/launch-settings/codex.<mode>.<stage>.config.toml and mounts it
+# read-only as the container's ~/.codex/config.toml.
+model_provider = "gateway"
+model = "anthropic.claude-fable-5-2"
+model_reasoning_effort = "high"
+model_context_window = 1000000
+model_auto_compact_token_limit = 500000
+web_search = "disabled"
+# Codex caps the project-doc chain (CLAUDE.md, via the fallback below) at
+# 32768 bytes by default and truncates silently past it — the constitution
+# alone is ~48k. The launcher sets this when the mode file does not.
+project_doc_max_bytes = 262144
+# Per-model metadata for the gateway's Claude ids (window, efforts). Without
+# it Codex assumes a small window and drops the effort. Generate it on the
+# host (the standalone codex's `debug models` catalog plus one entry per id
+# below) and keep it at .codex/model-catalog.json, git-ignored; a relative
+# path resolves against the instance root, which the container sees.
+# model_catalog_json = ".codex/model-catalog.json"
+
+[features]
+# The gateway's /models endpoint is not a Codex catalog; stop the retries.
+api_key_model_discovery = false
+
+[model_providers.gateway]
+name = "Gateway"
+base_url = "https://gateway.example.com/v1"
+wire_api = "responses"
+# The launcher forwards this mode's credential under this variable name
+# (sent as a bearer token). A [model_providers.gateway.auth] command block
+# is refused: a credential command runs on the host, not in the container.
+env_key = "ANTHROPIC_API_KEY"
+
+[agents]
+default_subagent_model = "anthropic.claude-sonnet-5-5"
+default_subagent_reasoning_effort = "medium"
+
+[gc]
+# Host command that prints this mode's credential (a command, never the
+# secret). Absent: the Claude mode file's gcTokenHelper, then the .env's
+# GC_TOKEN_HELPER.
+token_helper = "security find-generic-password -s gateway-token -a $USER -w"
+
+# Roster roles (.claude/agents/*.md) name model ALIASES; map each to the
+# provider's id. A role whose alias is missing here refuses the launch.
+[gc.models]
+opus = "anthropic.claude-opus-5-5"
+sonnet = "anthropic.claude-sonnet-5-5"
+haiku = "anthropic.claude-haiku-4-5-20251001-v1:0"
+fable = "anthropic.claude-fable-5-2"
+
+# Per-stage overrides: any top-level key (model, model_reasoning_effort, …)
+# and [gc.stages.<stage>.agents.<role>] with model / model_reasoning_effort.
+# Mode-wide role overrides go in [gc.agents.<role>].
+[gc.stages.scoping]
+model = "anthropic.claude-fable-5-2"
+model_reasoning_effort = "medium"
+
+[gc.stages.design]
+model = "anthropic.claude-fable-5-2"
+model_reasoning_effort = "high"
+[gc.stages.design.agents.critic]
+model_reasoning_effort = "xhigh"
+
+[gc.stages.plan]
+model = "anthropic.claude-fable-5-2"
+model_reasoning_effort = "medium"
+
+[gc.stages.build]
+model = "anthropic.claude-opus-5-5"
+model_reasoning_effort = "high"
+
+[gc.stages.review]
+model = "anthropic.claude-opus-5-5"
+model_reasoning_effort = "xhigh"
+
+[gc.stages.patch]
+model = "anthropic.claude-opus-5-5"
+model_reasoning_effort = "medium"

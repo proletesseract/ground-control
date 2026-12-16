@@ -1,0 +1,85 @@
+# Codex mode file for CONTAINED sessions that run on Codex's own ChatGPT
+# login (`gc launch` with `.gc/settings.json` "cli": "codex" and
+# "launchMode": "chatgpt", or --cli codex --mode chatgpt). Copy to
+# .codex/chatgpt.config.toml (git-ignored). No Claude twin is needed: a mode
+# with no .claude/settings.<mode>.json is a plain (non-Bedrock, non-gateway)
+# mode to the launcher, and a Codex launch reads only this file.
+#
+# What `gc launch` does with it is what it does with every Codex mode file
+# (see .codex/gateway.config.toml.example): merges [gc.stages.<stage>] over
+# the top level, drops [gc], adds its own keys, writes the result to
+# .gc/launch-settings/codex.<mode>.<stage>.config.toml and mounts it
+# read-only as the container's ~/.codex/config.toml. Under this kind it
+# also pins `forced_login_method = "chatgpt"`.
+#
+# The credential: NOTHING is forwarded. Codex authenticates from
+# $CODEX_HOME/auth.json in the gc-codex-config volume — a grant of the
+# container's OWN, minted once with `gc codex-login --mint` (a browser
+# sign-in on the host into the instance's private .gc/codex-home, copied
+# into the volume) and refreshed by Codex itself. Never the host's own
+# ~/.codex/auth.json: a `codex login` or `codex logout` on either side
+# revokes a shared grant for both (docker/README.md). A launch refuses
+# while the volume holds no login, naming that keystroke; reseeding a
+# populated volume needs --replace.
+model = "gpt-6-astra"
+model_reasoning_effort = "high"
+# Codex's own default; only a gateway that broke it needed "disabled".
+web_search = "cached"
+# Codex truncates project docs at 32 KB by default; CLAUDE.md (the
+# constitution) is ~48 KB. The launcher sets this when the mode file does not.
+project_doc_max_bytes = 262144
+
+# The footer carries the account's weekly meter and this thread's credits;
+# the tab title the thread and project. Every id here is one `codex doctor`
+# accepts (a title item it does not know renders nothing).
+[tui]
+status_line = ["model-with-reasoning", "context-remaining", "weekly-limit", "thread-credits", "project-name", "thread-title"]
+terminal_title = ["spinner", "thread-title", "project-name"]
+
+[agents]
+default_subagent_model = "gpt-5.6-terra"
+default_subagent_reasoning_effort = "medium"
+
+[gc]
+# The credential kind. "chatgpt": the login above — no model_provider, no
+# [model_providers.*], no token_helper (each is refused as dead config).
+# Absent or "api_key": a gateway reached with a key under the provider's
+# env_key, resolved host-side (the gateway example).
+auth = "chatgpt"
+
+# Roster roles (.claude/agents/*.md) name model ALIASES; map each to the
+# account's model id. A role whose alias is missing here refuses the launch.
+[gc.models]
+opus = "gpt-6.1-sol"
+sonnet = "gpt-5.6-terra"
+haiku = "gpt-6-luna"
+fable = "gpt-6-astra"
+
+# Per-stage overrides: any top-level key (model, model_reasoning_effort, …)
+# and [gc.stages.<stage>.agents.<role>] with model / model_reasoning_effort.
+# Mode-wide role overrides go in [gc.agents.<role>].
+[gc.stages.scoping]
+model = "gpt-6-astra"
+model_reasoning_effort = "medium"
+
+[gc.stages.design]
+model = "gpt-6-astra"
+model_reasoning_effort = "high"
+[gc.stages.design.agents.critic]
+model_reasoning_effort = "xhigh"
+
+[gc.stages.plan]
+model = "gpt-6-astra"
+model_reasoning_effort = "medium"
+
+[gc.stages.build]
+model = "gpt-6.1-sol"
+model_reasoning_effort = "high"
+
+[gc.stages.review]
+model = "gpt-6.1-sol"
+model_reasoning_effort = "xhigh"
+
+[gc.stages.patch]
+model = "gpt-6.1-sol"
+model_reasoning_effort = "medium"

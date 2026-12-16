@@ -1,0 +1,16 @@
+#!/bin/sh
+# hook-ask — the command a Codex PreToolUse hook's "ask" is rewritten into
+# (see claude-hook-shim). A decision="prompt" rule for this path makes Codex
+# prompt the human before anything starting with it runs — on the host
+# ~/.codex/rules/hook-ask.rules for ~/.codex/bin/hook-ask, in the image
+# [rules] in /etc/codex/requirements.toml for /usr/local/bin/hook-ask — so
+# by the time this script runs, the operator has approved it. It only drops the
+# reason and runs the original command.
+#
+# Usage: hook-ask --why <reason> -- <command> [args...]
+if [ "$1" != "--why" ] || [ "$#" -lt 4 ] || [ "$3" != "--" ]; then
+    echo "usage: hook-ask --why <reason> -- <command> [args...]" >&2
+    exit 2
+fi
+shift 3
+exec "$@"

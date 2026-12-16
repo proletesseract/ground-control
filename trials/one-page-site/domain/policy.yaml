@@ -1,0 +1,5 @@
+# Hard safety rules for this domain. A trial has none. A real domain lists
+# paths that must never be written (never_touch_paths) and identifiers that
+# must never appear in a mutating call (never_mutate_patterns); see
+# .claude/skills/gc-new-domain/SKILL.md.
+{}

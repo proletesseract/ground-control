@@ -1,0 +1,47 @@
+.DS_Store
+__pycache__/
+*.pyc
+# crash-stranded halves of gc's atomic writes (.<name>.gc-tmp.<pid>): a
+# later directory-pathspec commit must never sweep one in (GC-005 F22).
+# Leading dot required — gc's tmps are always dotfiles, and the wider
+# `*.gc-tmp.*` would swallow a promotable name (build r1 rederive #3).
+.*.gc-tmp.*
+# same hazard, the backlog UI's atomic-write tmps (.<name>.md.tmp)
+.*.md.tmp
+# machine-local secrets — never committed (GH_TOKEN, GC_AWS_PROFILE, ...)
+**/.env
+**/.env.*
+!**/.env.example
+# per-machine Claude Code settings — shared permissions (settings.local.json)
+# plus per-mode auth files (settings.<mode>.json: env, model, keys). The
+# committed governance file settings.json is NOT matched; the .example
+# templates (settings.<mode>.json.example) are NOT matched, so they ship.
+.claude/settings.*.json
+# the Codex twins (.codex/<mode>.config.toml: provider, model, credential
+# helper) and the generated model catalog; the .example templates ship.
+.codex/*.config.toml
+!.codex/*.config.toml.example
+.codex/model-catalog.json
+# runtime state + session exports (bindings, lock, transcripts). Ignore the
+# CONTENTS rather than the dir itself, so the negation below can re-include the
+# one committed example (git won't re-include a file under an excluded dir).
+.gc/*
+# …except the documented shape of the launch-mode file
+!.gc/settings.json.example
+# backlog UI frontend deps (GC-003, Vite + React). ui/dist/ is deliberately
+# NOT ignored: the built bundle is committed so instances stay zero-install.
+ui/frontend/node_modules/
+# Playwright's default output dirs, for a suite run directly rather than via
+# ui/check.py (which sends them to its --out run folder instead)
+ui/frontend/test-results/
+ui/frontend/playwright-report/
+# host-session handover prompts (/handover) — machine paths and transient
+# branch state, never committed
+handovers/
+# files the operator drops into a contained session (bin/gc-drop-hint's cp target):
+# working material, never the task record
+domains/*/projects/*/tasks/*/shared/inbox/
+# what a contained session hands back to the operator (check-command runs:
+# logs, reports, screenshots, traces — GC-010 D2): working material,
+# never the task record
+domains/*/projects/*/tasks/*/shared/outbox/

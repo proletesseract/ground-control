@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""gc-codex-empty-turn — retry ONCE when the gateway hands Codex an empty
+reply (docker/requirements.toml, a managed Stop hook).
+
+Seen on an instance's first Codex launch behind a model gateway: the
+model read a file, the next response from the gateway was ONE
+message item with output_text "" and zero output/reasoning tokens, and
+Codex took that as the turn's answer — no error, no retry, "Worked for
+10s". The same step did not reproduce on the host, so it is a transient
+gateway reply, and the lever Codex gives a hook is the Stop decision
+`block`: the reason becomes a new user prompt and the turn continues
+(measured on 0.163: same turn_id, and the retry's Stop payload carries
+`stop_hook_active: true`).
+
+Three conditions, all required, so a GENUINE empty answer can never loop:
+  1. `stop_hook_active` is false — this is not already the retry. ONE
+     retry per turn, by construction.
+  2. The payload's `last_assistant_message` is empty.
+  3. The rollout (`transcript_path`) confirms the shape: the LAST assistant
+     message record carries no text, and a function_call_output precedes
+     it in the same turn — the reply that went missing was the one after
+     a tool result. An unreadable rollout, or a payload that merely lacks
+     the field, is NOT a retry: a hook that retried on a missing field
+     would double the cost of every turn.
+Exit 0 and no output on every other path; never block a session over
+bookkeeping.
+"""
+import json
+import sys
+
+REASON = ("The model provider returned an EMPTY response to your last tool "
+          "result (zero output tokens — a transient gateway reply, not a "
+          "decision of yours). Continue exactly where you were, using the "
+          "tool output you already have.")
+
+
+def empty_after_tool_output(path):
+    """True when the rollout's last assistant message is textless and a
+    function_call_output precedes it since the last user message."""
+    last_assistant_empty, tool_output_since_user = None, False
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(rec, dict) or rec.get("type") != "response_item":
+                continue
+            p = rec.get("payload")
+            if not isinstance(p, dict):
+                continue
+            kind = p.get("type")
+            if kind == "function_call_output":
+                tool_output_since_user = True
+            elif kind == "message":
+                role = p.get("role")
+                if role == "user":
+                    tool_output_since_user = False
+                    last_assistant_empty = None
+                elif role == "assistant":
+                    content = p.get("content")
+                    texts = [c.get("text", "") for c in content
+                             if isinstance(c, dict)] if isinstance(content, list) else []
+                    last_assistant_empty = (not any(t.strip() for t in texts),
+                                            tool_output_since_user)
+    return bool(last_assistant_empty) and all(last_assistant_empty)
+
+
+def main():
+    try:
+        payload = json.load(sys.stdin)
+    except Exception:
+        return
+    if not isinstance(payload, dict) or payload.get("stop_hook_active"):
+        return
+    if (payload.get("last_assistant_message") or "").strip():
+        return
+    path = payload.get("transcript_path")
+    if not path:
+        return
+    try:
+        if not empty_after_tool_output(path):
+            return
+    except OSError:
+        return
+    print(json.dumps({"decision": "block", "reason": REASON}))
+
+
+if __name__ == "__main__":
+    main()

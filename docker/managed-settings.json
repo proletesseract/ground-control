@@ -1,0 +1,7 @@
+{
+  "awsCredentialExport": "cat /run/gc/creds.json",
+  "awsAuthRefresh": "true",
+  "permissions": {
+    "defaultMode": "auto"
+  }
+}

@@ -1,0 +1,960 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ground Control</title>
+<meta name="claude:search" content="A one-page explainer of Ground Control, a gated multi-stage engineering pipeline for coding agents. Technical diagrams show the task lifecycle, the round loop, container mounts, the sub-agent roster, the critique loop and the written record. Styled as an engineering drawing set in deep petrol and sand, with marigold reserved for human keystrokes.">
+<meta name="description" content="Ground Control is a gated engineering pipeline for coding agents. Largely autonomous, deliberately not fully: agents plan, test, build and review on their own, and stop at each gate for the decisions that need a human.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{
+  /* Layout: a drawing set. Each section is a numbered plate; the figure leads and the text is its caption.
+     Colour rule: --human marks a human keystroke and nothing else; --agent marks agent work.
+     Colour tokens are light-dark(light, dark) pairs. */
+  color-scheme:light dark;
+  --display:"Archivo","Arial Narrow",system-ui,sans-serif;
+  --body:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+
+  /* Petrol: sand, deep petrol, marigold */
+  --paper:light-dark(#f0ebdf,#0a1a1e); --sheet:light-dark(#faf7f0,#11262b); --ink:light-dark(#112529,#eef0e6); --muted:light-dark(#566a6c,#9db0b0); --rule:light-dark(#d6cfbe,#213c42);
+  --agent:light-dark(#0f6474,#6cc3d1); --tint:light-dark(#d8e8e7,#143840); --on-agent:light-dark(#ffffff,#06262c);
+  --human:light-dark(#ffa51f,#ffb347); --human-deep:light-dark(#b96a00,#a86a12); --on-human:#2b1600; --human-line:light-dark(#c06f00,#ffb347);
+  --field:light-dark(#0d3b45,#0f3a44); --field-2:light-dark(#165463,#175260); --field-ink:#f6f1e4;
+  --night:light-dark(#0c2c33,#0e2f37); --night-2:light-dark(#143d46,#164049); --night-ink:#eef0e6; --night-agent:#7fd0dc; --night-human:#ffb347;
+
+  /* Derived. A palette overrides these only when its hero field needs different keys or grid lines. */
+  --field-human:var(--human); --field-human-deep:var(--human-deep); --field-on-human:var(--on-human); --field-human-line:var(--field-human);
+  --field-grid:color-mix(in srgb,var(--field-ink) 8%,transparent);
+}
+:root[data-theme="light"]{color-scheme:light}
+:root[data-theme="dark"]{color-scheme:dark}
+
+
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth;scroll-padding-top:72px}
+body{margin:0;background:var(--paper);color:var(--ink);font:400 17px/1.55 var(--body);overflow-x:clip;-webkit-font-smoothing:antialiased}
+h1,h2,h3{font-family:var(--display);margin:0;text-wrap:balance}
+h1{font-size:clamp(44px,7.6vw,108px);font-weight:800;font-stretch:118%;line-height:.9;letter-spacing:-.02em;text-transform:uppercase}
+h2{font-size:clamp(30px,4.2vw,54px);font-weight:750;font-stretch:112%;line-height:1.02;letter-spacing:-.015em;max-width:19ch}
+h3{font-size:19px;font-weight:700;font-stretch:108%;line-height:1.2}
+p{margin:0;max-width:62ch}
+a{color:inherit;text-underline-offset:3px}
+code{font:500 .88em var(--mono);background:var(--tint);padding:1px 5px;border-radius:3px;overflow-wrap:anywhere}
+pre code{background:none;padding:0;border-radius:0;font:inherit}
+.band{padding:clamp(48px,7vw,104px) max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+.alt{background:var(--sheet)}
+.lede{font-size:clamp(17px,1.5vw,19.5px);line-height:1.5;max-width:52ch}
+.muted{color:var(--muted)}
+.fine{font-size:14px;color:var(--muted);margin-top:22px;max-width:80ch}
+
+/* scopes: the same drawing classes re-colour inside these grounds */
+.bp{--ink:var(--field-ink);--muted:color-mix(in srgb,var(--field-ink) 78%,var(--field));--rule:color-mix(in srgb,var(--field-ink) 30%,var(--field));--sheet:var(--field-2);--paper:var(--field);--tint:color-mix(in srgb,var(--field-ink) 14%,var(--field));--agent:var(--field-ink);--on-agent:var(--field);
+  --human:var(--field-human);--human-deep:var(--field-human-deep);--on-human:var(--field-on-human);--human-line:var(--field-human-line);
+  color:var(--field-ink);background-color:var(--field);
+  background-image:linear-gradient(var(--field-grid) 1px,transparent 1px),linear-gradient(90deg,var(--field-grid) 1px,transparent 1px);background-size:28px 28px}
+.night{--paper:var(--night);--sheet:var(--night-2);--ink:var(--night-ink);--muted:color-mix(in srgb,var(--night-ink) 66%,var(--night));--rule:color-mix(in srgb,var(--night-ink) 20%,var(--night));--agent:var(--night-agent);--tint:color-mix(in srgb,var(--night-agent) 22%,var(--night));--on-agent:var(--night);--human:var(--night-human);--human-line:var(--night-human);background:var(--night);color:var(--night-ink)}
+.tintband{background:var(--tint)}
+
+nav{position:sticky;top:0;z-index:5;background:var(--paper);border-bottom:1px solid var(--rule)}
+nav .wrap{display:flex;gap:24px;align-items:center;padding:10px max(5vw,16px);white-space:nowrap}
+nav .mark{display:flex;align-items:center;gap:10px;margin-right:auto;flex:none;font:800 14px var(--display);font-stretch:118%;letter-spacing:.08em;text-transform:uppercase;text-decoration:none}
+nav .mark svg{width:22px;height:22px}
+nav a.l{text-decoration:none;font-size:14.5px;color:var(--muted);flex:none;padding-block:10px}
+nav a.l:hover,nav a.l:focus-visible{color:var(--ink)}
+a:focus-visible,button:focus-visible{outline:3px solid var(--human-line);outline-offset:3px}
+@media(max-width:900px){nav{position:static}nav .wrap{flex-wrap:wrap;gap:0 18px;white-space:normal}nav .mark{width:100%;margin-bottom:2px}}
+
+.hero{padding:clamp(36px,5vw,72px) max(5vw,16px) clamp(40px,5vw,72px)}
+.hero-top{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:clamp(20px,4vw,56px);align-items:end;margin-bottom:clamp(28px,4vw,52px)}
+@media(max-width:900px){.hero-top{grid-template-columns:minmax(0,1fr)}}
+.hero .lede{font-size:clamp(17px,1.55vw,20px)}
+.tag{font:500 13px/1.5 var(--mono);margin-top:14px;color:var(--muted)}
+.eyebrow{font:500 12.5px/1.4 var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--muted);margin-bottom:14px}
+.prop{font:750 clamp(24px,2.5vw,34px)/1.08 var(--display);font-stretch:110%;letter-spacing:-.012em;margin-bottom:14px;max-width:none}
+.head>div{justify-self:end}
+.btns{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}
+.btn{display:inline-flex;align-items:center;min-height:46px;padding:0 20px;border-radius:5px;border:1.5px solid currentColor;text-decoration:none;font:600 15px var(--body);color:inherit;background:none;cursor:pointer}
+.btn.go{background:var(--human);border-color:var(--human);color:var(--on-human)}
+
+.plate{margin:0;background:var(--sheet);border:1px solid var(--rule);border-radius:6px;position:relative}
+.alt .plate,.tintband .plate{background:var(--paper)}
+.tintband .plate{background:var(--sheet)}
+.bp .plate{background:none}
+.plate{container-type:inline-size}
+.plate .fig{padding:clamp(14px,2.4vw,32px)}
+/* every figure has a wide drawing and a tall one; the plate's own width picks which shows, so nothing scrolls sideways */
+.v-n{display:none;max-width:520px;margin-inline:auto}
+.v-n.sm{max-width:340px}
+@container (max-width:860px){.bk-l>.v-w{display:none}.bk-l>.v-n{display:block}}
+@container (max-width:600px){.bk-m>.v-w{display:none}.bk-m>.v-n{display:block}}
+@container (max-width:460px){.bk-s>.v-w{display:none}.bk-s>.v-n{display:block}}
+.nv .t-s{font-size:13.5px}.nv .t-m{font-size:11.5px}.nv .t-b{font-size:14.5px}
+.plate figcaption{display:flex;gap:14px;align-items:baseline;border-top:1px solid var(--rule);padding:10px clamp(14px,2.4vw,32px);font:500 12px/1.4 var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.plate figcaption b{color:var(--ink);font-weight:500;flex:none}
+.plate::before,.plate::after{content:"";position:absolute;width:10px;height:10px;border:1.5px solid var(--ink);pointer-events:none}
+.plate::before{top:-5px;left:-5px;border-right:0;border-bottom:0}
+.plate::after{bottom:-5px;right:-5px;border-left:0;border-top:0}
+
+.head{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:clamp(16px,4vw,64px);align-items:end;margin-bottom:clamp(24px,3.4vw,44px)}
+.head .lede{justify-self:end}
+@media(max-width:820px){.head{grid-template-columns:minmax(0,1fr)}.head .lede,.head>div{justify-self:start}}
+.notes{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:clamp(18px,2.6vw,40px);margin-top:clamp(22px,3vw,36px)}
+.notes>div{border-top:2px solid var(--ink);padding-top:12px}
+.notes p{font-size:15.5px;color:var(--muted);margin-top:6px}
+.icon{width:56px;height:56px;margin-bottom:10px}
+.split{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,5fr);gap:clamp(24px,4vw,56px);align-items:start;margin-top:clamp(28px,4vw,56px)}
+.split.even{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+@media(max-width:940px){.split,.split.even{grid-template-columns:minmax(0,1fr)}}
+.side{display:grid;gap:24px}
+.side p{font-size:16px;color:var(--muted);margin-top:6px}
+.stack{display:grid;gap:clamp(20px,3vw,36px)}
+
+.stages{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border:1px solid var(--rule);border-radius:6px;overflow:hidden}
+.stages>div{padding:18px 20px 20px;border-left:1px solid var(--rule);background:var(--paper)}
+.stages>div:first-child{border-left:0}
+.stages p{font-size:15px;color:var(--muted);margin-top:6px}
+.stages .opt{font:500 11px var(--mono);letter-spacing:.1em;text-transform:uppercase;color:var(--muted);margin-left:8px}
+.stages .hot{background:var(--agent);color:var(--on-agent)}
+.stages .hot p{color:inherit;opacity:.92}
+@media(max-width:900px){.stages{grid-template-columns:repeat(2,minmax(0,1fr))}.stages>div:nth-child(3){border-left:0}.stages>div:nth-child(n+3){border-top:1px solid var(--rule)}}
+@media(max-width:520px){.stages{grid-template-columns:minmax(0,1fr)}.stages>div{border-left:0;border-top:1px solid var(--rule)}.stages>div:first-child{border-top:0}}
+
+.term{margin:10px 0 0;background:var(--night);color:var(--night-ink);border-radius:6px;padding:16px 18px;white-space:pre-wrap;overflow-wrap:anywhere;font:400 clamp(12px,3.3vw,13.5px)/1.6 var(--mono)}
+.term .c{color:color-mix(in srgb,var(--night-ink) 58%,var(--night))}
+.term .p{color:var(--night-human)}
+.tree{margin:0;padding:clamp(12px,2.4vw,28px);white-space:pre-wrap;overflow-wrap:anywhere;font:400 clamp(9px,3.05cqw,13px)/1.65 var(--mono)}
+.tree .c{color:var(--muted)}
+.tree b{font-weight:500;color:var(--agent)}
+.codehead{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-top:22px}
+.chain{display:flex;flex-wrap:wrap;gap:8px 0;list-style:none;padding:0;margin:14px 0 0;font:500 12px var(--mono)}
+.chain li{display:flex;align-items:center}
+.chain li+li::before{content:"\203A";margin:0 8px;color:var(--muted)}
+.chain span{border:1px solid currentColor;border-radius:4px;padding:4px 8px}
+footer{border-top:1px solid var(--rule);padding:26px max(5vw,16px)}
+footer .wrap{display:flex;flex-wrap:wrap;gap:10px 28px;justify-content:space-between;font-size:15px}
+
+/* drawing vocabulary */
+svg{display:block;width:100%;height:auto;overflow:visible}
+svg text{font-family:var(--body);fill:var(--ink)}
+.s-ln{fill:none;stroke:var(--ink);stroke-width:1.5;stroke-linecap:round;stroke-linejoin:round}
+.s-hair{fill:none;stroke:var(--muted);stroke-width:1}
+.s-rule{fill:none;stroke:var(--rule);stroke-width:1}
+.s-arc{fill:none;stroke:var(--agent);stroke-width:2;stroke-linecap:round}
+.s-rew{stroke:var(--human-line)}
+.s-node{fill:var(--sheet);stroke:var(--ink);stroke-width:1.5}
+.s-blue{fill:var(--tint);stroke:var(--agent);stroke-width:1.5}
+.s-solid{fill:var(--agent);stroke:var(--agent);stroke-width:1.5}
+.s-hot{fill:var(--ink);stroke:var(--ink);stroke-width:1.5}
+.s-hum{fill:var(--sheet);stroke:var(--human-line);stroke-width:2.5}
+.s-ghost{fill:none;stroke:var(--muted);stroke-width:1;stroke-dasharray:3 4}
+.s-chip{fill:var(--tint)}
+.s-zig{fill:none;stroke:var(--sheet);stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+.s-dash{stroke-dasharray:6 6}
+.w2{stroke-width:2}
+.w5{stroke-width:5}
+.f-blue{fill:var(--agent)}.f-ink{fill:var(--ink)}.f-stamp{fill:var(--human-line)}.f-paper{fill:var(--paper)}.f-sheet{fill:var(--sheet)}
+.ic{color:var(--muted)}.ic-ink{color:var(--ink)}.ic-on{color:var(--on-agent)}.ic-hot{color:var(--paper)}
+.t-h{font-family:var(--display);font-weight:700;font-size:17px;font-stretch:108%}
+.t-xl{font-size:21px}
+.t-n{font-family:var(--display);font-weight:700;font-size:16px}
+.t-b{font-weight:600;font-size:13.5px}
+.t-r{font-size:14.5px}
+.t-s{font-size:12.5px;fill:var(--muted)}
+.t-m{font-family:var(--mono);font-size:11px;letter-spacing:.04em}
+.t-on{fill:var(--on-agent)}
+.t-hot{fill:var(--paper)}
+.t-mut{fill:var(--muted)}
+.big .t-b{font-size:15.5px}.big .t-s{font-size:13.5px}
+
+/* the one moving part: a task waits at each gate until the key is pressed */
+.tok{opacity:0;animation:tok 14s linear infinite}
+.gk{transform-box:fill-box;transform-origin:center}
+.g1{animation:g1 14s infinite}.g2{animation:g2 14s infinite}.g3{animation:g3 14s infinite}
+@keyframes tok{0%{transform:translateX(226px);opacity:0}3%{opacity:1}9%,24%{transform:translateX(262px)}36%{transform:translateX(520px)}44%{transform:translateX(700px)}48%,62%{transform:translateX(742px)}67%{transform:translateX(840px)}75%{transform:translateX(1020px)}78%,91%{transform:translateX(1052px)}97%{transform:translateX(1126px);opacity:1}100%{transform:translateX(1126px);opacity:0}}
+@keyframes g1{0%,19%,25%,100%{transform:scale(1)}22%{transform:scale(1.3)}}
+@keyframes g2{0%,57%,63%,100%{transform:scale(1)}60%{transform:scale(1.3)}}
+@keyframes g3{0%,86%,92%,100%{transform:scale(1)}89%{transform:scale(1.3)}}
+@media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}.tok,.gk{animation:none}}
+</style></head>
+<body>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs>
+<symbol id="i-key" viewBox="0 0 30 30"><rect x="1.5" y="4.5" width="27" height="24" rx="6" fill="var(--human-deep)"/><rect x="1.5" y="1.5" width="27" height="23.5" rx="6" fill="var(--human)"/><path d="M20 8v4a2.5 2.5 0 0 1-2.5 2.5H10m0 0 3-3m-3 3 3 3" fill="none" stroke="var(--on-human)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="i-lock" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/></g></symbol>
+<symbol id="i-pen" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l1-4L16 5l3 3L8 19z"/><path d="M14 7l3 3"/></g></symbol>
+<symbol id="i-eye" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12S6 6 12 6s9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z"/><circle cx="12" cy="12" r="2.6"/></g></symbol>
+<symbol id="i-mask" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 12S6 6 12 6s9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6z"/><path d="M4.5 4.5l15 15"/></g></symbol>
+<symbol id="i-temp" viewBox="0 0 24 24"><g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13.5" r="7"/><path d="M12 10v3.5l2.4 1.8M9.5 3.5h5"/></g></symbol>
+<pattern id="hatch" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><line x1="0" y1="0" x2="0" y2="7" stroke="var(--muted)" stroke-width="1.4"/></pattern>
+</defs></svg>
+
+<nav><div class="wrap">
+<a class="mark" href="#top"><svg viewBox="0 0 30 30" aria-hidden="true"><use href="#i-key"/></svg>Ground Control</a>
+<a class="l" href="#why">Why</a><a class="l" href="#workflow">Workflow</a><a class="l" href="#containment">Containment</a><a class="l" href="#agents">Sub-agents</a><a class="l" href="#record">The record</a><a class="l" href="#start">Get started</a>
+</div></nav>
+
+<header class="hero bp" id="top"><div class="wrap">
+<div class="hero-top">
+<div>
+<p class="eyebrow">A gated engineering pipeline for coding agents</p>
+<h1>Ground<br>Control</h1>
+</div>
+<div>
+<p class="prop">Agents do the work.<br>You make the calls.</p>
+<p class="lede">Largely autonomous, deliberately not fully. Agents plan, test, build and review on their own, then stop at each gate for the decisions that need your judgement and taste. Nothing moves forward until you close the gate.</p>
+<div class="btns">
+<a class="btn go" href="https://github.com/proletesseract/ground-control">The repository</a>
+<a class="btn" href="#start">Quickstart</a>
+</div>
+</div>
+</div>
+
+<figure class="plate">
+<div class="fig bk-l"><svg class="v-w" viewBox="0 0 1200 430" role="img" aria-label="Task lifecycle: plan, an optional spike, build, review, then closed. A gate that only the operator can close sits between every stage. At the plan gate the operator chooses the route: build, spike or decompose. Review can reopen build.">
+<defs><marker id="m1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--ink)"/></marker></defs>
+<g class="s-ln w2">
+<path d="M220 150H275"/><path d="M305 150H514" marker-end="url(#m1)"/>
+<path d="M700 150H755"/><path d="M785 150H834" marker-end="url(#m1)"/>
+<path d="M1020 150H1065"/><path d="M1095 150H1129" marker-end="url(#m1)"/>
+<path d="M290 165V268q0 17 17 17h21" marker-end="url(#m1)"/>
+<path d="M506 285h27"/><path d="M563 285h30q17 0 17-17V194" marker-end="url(#m1)"/>
+<path d="M930 110V78q0-18-18-18H785"/><path d="M755 60H628q-18 0-18 18v28" marker-end="url(#m1)"/>
+<path class="s-dash" d="M290 268V368q0 17 17 17h21" marker-end="url(#m1)"/>
+</g>
+<g class="tok"><circle cy="150" r="11" fill="var(--ink)" opacity=".28"/><circle cy="150" r="5.5" fill="var(--ink)"/></g>
+
+<rect class="s-node w2" x="40" y="110" width="180" height="80" rx="10"/>
+<text class="t-h t-xl" x="130" y="143" text-anchor="middle">Plan</text>
+<text class="t-s" x="130" y="162" text-anchor="middle">options, critique,</text>
+<text class="t-s" x="130" y="177" text-anchor="middle">route chosen</text>
+
+<rect class="s-hot" x="520" y="110" width="180" height="80" rx="10"/>
+<text class="t-h t-xl t-hot" x="610" y="143" text-anchor="middle">Build</text>
+<text class="t-s t-hot" x="610" y="162" text-anchor="middle">the only stage</text>
+<text class="t-s t-hot" x="610" y="177" text-anchor="middle">that writes code</text>
+
+<rect class="s-node w2" x="840" y="110" width="180" height="80" rx="10"/>
+<text class="t-h t-xl" x="930" y="143" text-anchor="middle">Review</text>
+<text class="t-s" x="930" y="162" text-anchor="middle">re-derive +</text>
+<text class="t-s" x="930" y="177" text-anchor="middle">operator try-out</text>
+
+<rect class="s-node w2 s-dash" x="330" y="250" width="176" height="70" rx="10"/>
+<text class="t-m t-mut" x="418" y="240" text-anchor="middle">OPTIONAL</text>
+<text class="t-h t-xl" x="418" y="281" text-anchor="middle">Spike</text>
+<text class="t-s" x="418" y="302" text-anchor="middle">test assumptions in temp</text>
+
+<rect class="s-node" x="330" y="355" width="210" height="60" rx="10"/>
+<text class="t-h" x="435" y="381" text-anchor="middle">Backlog items</text>
+<text class="t-s" x="435" y="401" text-anchor="middle">under an epic · task closes</text>
+
+<circle class="s-node w2" cx="1150" cy="150" r="18"/><circle class="f-ink" cx="1150" cy="150" r="8"/>
+<text class="t-h" x="1150" y="196" text-anchor="middle">Closed</text>
+
+<g transform="translate(290 150)"><use class="gk g1" href="#i-key" x="-15" y="-15" width="30" height="30"/></g>
+<g transform="translate(548 285)"><use href="#i-key" x="-15" y="-15" width="30" height="30"/></g>
+<g transform="translate(770 150)"><use class="gk g2" href="#i-key" x="-15" y="-15" width="30" height="30"/></g>
+<g transform="translate(1080 150)"><use class="gk g3" href="#i-key" x="-15" y="-15" width="30" height="30"/></g>
+<g transform="translate(770 60)"><use href="#i-key" x="-15" y="-15" width="30" height="30"/></g>
+
+<text class="t-m" x="410" y="138" text-anchor="middle">ROUTE: BUILD</text>
+<text class="t-m" x="302" y="222">ROUTE: SPIKE</text>
+<text class="t-m" x="302" y="345">ROUTE: DECOMPOSE</text>
+<text class="t-m" x="770" y="30" text-anchor="middle">REOPEN BUILD · CODE + TRY-OUT FINDINGS AS ONE BRIEF</text>
+
+<use href="#i-key" x="700" y="375" width="30" height="30"/>
+<text class="t-s" x="742" y="395">Gate: the operator types <tspan class="t-m">gc round close</tspan> in a host terminal</text>
+</svg>
+<svg class="v-n nv" viewBox="0 0 400 596" role="img" aria-label="Task lifecycle, top to bottom: plan, an optional spike, build, review, closed, with an operator gate between every stage. The plan gate picks the route: build, spike or decompose. Review can reopen build.">
+<defs><marker id="n1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--ink)"/></marker></defs>
+<g class="s-ln w2">
+<path d="M150 84V101"/><path d="M150 131V248" marker-end="url(#n1)"/>
+<path d="M150 314V331"/><path d="M150 361V378" marker-end="url(#n1)"/>
+<path d="M150 444V461"/><path d="M150 491V500" marker-end="url(#n1)"/>
+<path d="M165 116H310q17 0 17 17V150" marker-end="url(#n1)"/>
+<path d="M327 206V213"/><path d="M327 243V251q0 17-17 17H257" marker-end="url(#n1)"/>
+<path d="M250 412H363q17 0 17-17V362"/><path d="M380 332V315q0-17-17-17H257" marker-end="url(#n1)"/>
+<path class="s-dash" d="M135 116H85q-17 0-17 17V158" marker-end="url(#n1)"/>
+</g>
+<rect class="s-node w2" x="50" y="20" width="200" height="64" rx="10"/>
+<text class="t-h t-xl" x="150" y="47" text-anchor="middle">Plan</text><text class="t-s" x="150" y="68" text-anchor="middle">options · critique · route</text>
+<rect class="s-hot" x="50" y="250" width="200" height="64" rx="10"/>
+<text class="t-h t-xl t-hot" x="150" y="277" text-anchor="middle">Build</text><text class="t-s t-hot" x="150" y="298" text-anchor="middle">only stage that writes code</text>
+<rect class="s-node w2" x="50" y="380" width="200" height="64" rx="10"/>
+<text class="t-h t-xl" x="150" y="407" text-anchor="middle">Review</text><text class="t-s" x="150" y="428" text-anchor="middle">re-derive + operator try-out</text>
+<rect class="s-node w2 s-dash" x="262" y="152" width="130" height="54" rx="10"/>
+<text class="t-h" x="327" y="176" text-anchor="middle">Spike</text><text class="t-s" x="327" y="194" text-anchor="middle">tests assumptions</text>
+<text class="t-m t-mut" x="337" y="144" style="font-size:10px">OPTIONAL</text>
+<rect class="s-node" x="8" y="160" width="120" height="70" rx="10"/>
+<text class="t-h" x="68" y="184" text-anchor="middle" style="font-size:15px">Backlog items</text><text class="t-s" x="68" y="203" text-anchor="middle">under an epic,</text><text class="t-s" x="68" y="219" text-anchor="middle">task closes</text>
+<circle class="s-node w2" cx="150" cy="520" r="18"/><circle class="f-ink" cx="150" cy="520" r="8"/>
+<text class="t-h" x="178" y="526">Closed</text>
+<use href="#i-key" x="135" y="101" width="30" height="30"/><use href="#i-key" x="312" y="213" width="30" height="30"/>
+<use href="#i-key" x="135" y="331" width="30" height="30"/><use href="#i-key" x="135" y="461" width="30" height="30"/>
+<use href="#i-key" x="365" y="332" width="30" height="30"/>
+<text class="t-m" x="160" y="190">ROUTE: BUILD</text>
+<text class="t-m" x="172" y="108">ROUTE: SPIKE</text>
+<text class="t-m" x="130" y="108" text-anchor="end">ROUTE: DECOMPOSE</text>
+<text class="t-s" x="262" y="350">Reopen build:</text><text class="t-s" x="262" y="366">code + try-out</text><text class="t-s" x="262" y="382">findings in</text><text class="t-s" x="262" y="398">one brief</text>
+<use href="#i-key" x="16" y="552" width="28" height="28"/>
+<text class="t-s" x="54" y="565">Gate: the operator types <tspan class="t-m">gc round close</tspan></text><text class="t-s" x="54" y="582">in a host terminal</text>
+</svg></div>
+<figcaption><b>Fig. 1</b><span>Task lifecycle. Every key is a human keystroke.</span></figcaption>
+</figure>
+</div></header>
+
+<section class="band alt" id="why"><div class="wrap">
+<div class="head">
+<h2>Nobody writes the perfect brief</h2>
+<p class="lede">A fully autonomous software factory would work if you could specify every last detail before anything is built. Real software is never one-shot: the decisions that matter turn up along the way. Ground Control keeps you in the loop on purpose, and spends your attention only at the gates.</p>
+</div>
+<figure class="plate">
+<div class="fig bk-l"><svg class="v-w" viewBox="0 0 1100 536" role="img" aria-label="Three ways to work with agents over the same stretch of time. One long chat: you are in every turn while the context decays. Fully autonomous: you write one brief, agents iterate among themselves, and you find the result off target at the end. Ground Control: short fresh stages with an operator gate after each, and the record committed at every close.">
+<defs><linearGradient id="decay" x1="0" x2="1" y1="0" y2="0"><stop offset="0" style="stop-color:var(--agent);stop-opacity:.95"/><stop offset=".55" style="stop-color:var(--agent);stop-opacity:.5"/><stop offset="1" style="stop-color:var(--agent);stop-opacity:.05"/></linearGradient><marker id="m2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--ink)"/></marker><marker id="m2h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--human-line)"/></marker></defs>
+<text class="t-h" x="30" y="97" style="font-size:16px">One long chat</text>
+<rect x="190" y="70" width="850" height="42" rx="6" fill="url(#decay)"/>
+<path class="s-zig" d="M470 103l15-22 15 22 15-22 15 22 15-22 15 22 15-22 15 22 15-22 15 22"/>
+<path class="s-ln w2" d="M1054 83l16 16m0-16-16 16"/>
+<g class="s-hair"><path d="M228 24V70"/><path d="M498 24V70"/><path d="M728 24V70"/><path d="M1062 58V76"/></g>
+<circle class="f-ink" cx="228" cy="70" r="3"/><circle class="f-ink" cx="498" cy="70" r="3"/><circle class="f-ink" cx="728" cy="70" r="3"/>
+<text class="t-b" x="238" y="36">First idea gets built</text><text class="t-s" x="238" y="53">no alternative ever existed</text>
+<text class="t-b" x="508" y="36">Patch on patch</text><text class="t-s" x="508" y="53">nobody stepped back</text>
+<text class="t-b" x="738" y="36">Rules fall out of context</text><text class="t-s" x="738" y="53">the session grew too long</text>
+<text class="t-b" x="1085" y="36" text-anchor="end">Reasoning lost at exit</text><text class="t-s" x="1085" y="53" text-anchor="end">and the abandoned attempts</text>
+<path class="s-arc s-rew" style="stroke-width:4" d="M190 128H1040"/>
+<text class="t-s" x="190" y="149">you, in every turn</text>
+<path class="s-rule" d="M30 168H1070"/>
+
+<text class="t-h" x="30" y="257" style="font-size:16px">Fully autonomous</text>
+<g class="s-hair"><path d="M205 219V234"/><path d="M508 186V230"/><path d="M1015 219V234"/></g>
+<circle class="f-ink" cx="508" cy="230" r="3"/>
+<text class="t-b" x="190" y="196">One brief has to be perfect</text><text class="t-s" x="190" y="213">every detail, decided up front</text>
+<text class="t-b" x="518" y="196">Decisions get guessed</text><text class="t-s" x="518" y="213">no one to ask along the way</text>
+<text class="t-b" x="1085" y="196" text-anchor="end">Off target, found at the end</text><text class="t-s" x="1085" y="213" text-anchor="end">then the whole run again</text>
+<rect class="s-solid" x="230" y="230" width="760" height="42" rx="6"/><text class="t-h t-on" x="244" y="257" style="font-size:16px">Agents iterate among themselves</text>
+<use href="#i-key" x="190" y="236" width="30" height="30"/><use href="#i-key" x="1000" y="236" width="30" height="30"/>
+<path class="s-ln w2" d="M1054 243l16 16m0-16-16 16"/>
+<path class="s-arc s-rew s-dash" d="M1015 270V288q0 10-10 10H215q-10 0-10-10V272" marker-end="url(#m2h)"/>
+<text class="t-s" x="610" y="317" text-anchor="middle">rework from the brief</text>
+<path class="s-rule" d="M30 334H1070"/>
+
+<text class="t-h" x="30" y="405" style="font-size:16px">Ground Control</text>
+<text class="t-b" x="190" y="364">Options before code</text>
+<text class="t-b" x="410" y="364">Short sessions, each freshly briefed</text>
+<text class="t-b" x="860" y="364">Re-derived from scratch</text>
+<rect class="s-solid" x="190" y="378" width="180" height="42" rx="6"/><text class="t-h t-on" x="204" y="405">Plan</text>
+<rect class="s-blue s-dash" x="410" y="378" width="150" height="42" rx="6"/><text class="t-h" x="424" y="405">Spike</text>
+<rect class="s-solid" x="600" y="378" width="220" height="42" rx="6"/><text class="t-h t-on" x="614" y="405">Build</text>
+<rect class="s-solid" x="860" y="378" width="170" height="42" rx="6"/><text class="t-h t-on" x="874" y="405">Review</text>
+<g class="s-hair s-dash"><path d="M390 416V482"/><path d="M580 416V482"/><path d="M840 416V482"/><path d="M1050 416V482"/></g>
+<use href="#i-key" x="375" y="384" width="30" height="30"/><use href="#i-key" x="565" y="384" width="30" height="30"/><use href="#i-key" x="825" y="384" width="30" height="30"/><use href="#i-key" x="1035" y="384" width="30" height="30"/>
+<path class="s-ln w2" d="M190 488H1080" marker-end="url(#m2)"/>
+<circle class="f-ink" cx="390" cy="488" r="5"/><circle class="f-ink" cx="580" cy="488" r="5"/><circle class="f-ink" cx="840" cy="488" r="5"/><circle class="f-ink" cx="1050" cy="488" r="5"/>
+<text class="t-b" x="190" y="518">The record</text><text class="t-s" x="272" y="518">reasoning, dropped options and a code checkpoint, committed at every close</text>
+</svg>
+<svg class="v-n nv" viewBox="0 0 400 590" role="img" aria-label="Three ways to work with agents over the same stretch of time. One long chat: you are in every turn while the context decays. Fully autonomous: you write one brief, agents iterate among themselves, and you find the result off target at the end. Ground Control: short fresh stages with an operator gate after each, and the record committed at every close.">
+<defs><linearGradient id="decayn" x1="0" x2="1" y1="0" y2="0"><stop offset="0" style="stop-color:var(--agent);stop-opacity:.95"/><stop offset=".55" style="stop-color:var(--agent);stop-opacity:.5"/><stop offset="1" style="stop-color:var(--agent);stop-opacity:.05"/></linearGradient><marker id="n2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--ink)"/></marker><marker id="n2h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--human-line)"/></marker></defs>
+<text class="t-h" x="16" y="24" style="font-size:15px">One long chat</text>
+<rect x="16" y="36" width="344" height="30" rx="6" fill="url(#decayn)"/>
+<path class="s-zig" d="M150 60l10-16 10 16 10-16 10 16 10-16 10 16"/>
+<path class="s-ln w2" d="M367 44l14 14m0-14-14 14"/>
+<path class="s-arc s-rew" style="stroke-width:4" d="M16 78H360"/>
+<text class="t-s" x="16" y="97">you, in every turn</text>
+<text class="t-b" x="16" y="124">First idea built</text><text class="t-s" x="16" y="140">no alternatives</text>
+<text class="t-b" x="206" y="124">Patch on patch</text><text class="t-s" x="206" y="140">nobody stepped back</text>
+<text class="t-b" x="16" y="166">Rules drop out</text><text class="t-s" x="16" y="182">the session got long</text>
+<text class="t-b" x="206" y="166">Reasoning lost</text><text class="t-s" x="206" y="182">at session end</text>
+<path class="s-rule" d="M16 200H384"/>
+
+<text class="t-h" x="16" y="230" style="font-size:15px">Fully autonomous</text>
+<rect class="s-solid" x="52" y="242" width="296" height="30" rx="6"/><text class="t-s t-on" x="200" y="261.5" text-anchor="middle" style="font-size:12.5px">agents iterate among themselves</text>
+<use href="#i-key" x="16" y="242" width="30" height="30"/><use href="#i-key" x="354" y="242" width="30" height="30"/>
+<path class="s-arc s-rew s-dash" d="M369 276V288q0 8-8 8H39q-8 0-8-8V278" marker-end="url(#n2h)"/>
+<text class="t-s" x="200" y="315" text-anchor="middle">rework from the brief</text>
+<text class="t-b" x="16" y="342">One perfect brief</text><text class="t-s" x="16" y="358">every detail, up front</text>
+<text class="t-b" x="206" y="342">Off target at the end</text><text class="t-s" x="206" y="358">decisions were guessed</text>
+<path class="s-rule" d="M16 376H384"/>
+
+<text class="t-h" x="16" y="406" style="font-size:15px">Ground Control</text>
+<g class="s-hair s-dash"><path d="M91 446V486"/><path d="M183 446V486"/><path d="M275 446V486"/><path d="M367 446V486"/></g>
+<rect class="s-solid" x="16" y="418" width="58" height="30" rx="6"/><text class="t-h t-on" x="22" y="438" style="font-size:13.5px">Plan</text>
+<rect class="s-blue s-dash" x="108" y="418" width="58" height="30" rx="6"/><text class="t-h" x="114" y="438" style="font-size:13.5px">Spike</text>
+<rect class="s-solid" x="200" y="418" width="58" height="30" rx="6"/><text class="t-h t-on" x="206" y="438" style="font-size:13.5px">Build</text>
+<rect class="s-solid" x="292" y="418" width="58" height="30" rx="6"/><text class="t-h t-on" x="298" y="438" style="font-size:13.5px">Review</text>
+<use href="#i-key" x="78" y="420" width="26" height="26"/><use href="#i-key" x="170" y="420" width="26" height="26"/><use href="#i-key" x="262" y="420" width="26" height="26"/><use href="#i-key" x="354" y="420" width="26" height="26"/>
+<path class="s-ln w2" d="M16 492H386" marker-end="url(#n2)"/>
+<circle class="f-ink" cx="91" cy="492" r="5"/><circle class="f-ink" cx="183" cy="492" r="5"/><circle class="f-ink" cx="275" cy="492" r="5"/><circle class="f-ink" cx="367" cy="492" r="5"/>
+<text class="t-b" x="16" y="518">The record</text><text class="t-s" x="100" y="518">committed at every close</text>
+<text class="t-b" x="16" y="550">Options before code</text><text class="t-b" x="206" y="550">Short, fresh sessions</text>
+<text class="t-b" x="16" y="574">Re-derived from scratch</text><text class="t-b" x="206" y="574">You, only at the gates</text>
+</svg></div>
+<figcaption><b>Fig. 2</b><span>Three ways to work with agents. The keys and the accent line show where your attention goes.</span></figcaption>
+</figure>
+<div class="notes">
+<div><h3>Course-correct early</h3><p>The plan is checked before any code exists, and so is every stage after it. A wrong turn is caught at the next gate, before anything is built on top of it.</p></div>
+<div><h3>Taste stays yours</h3><p>Production software has house rules and nuance that an agent cannot guess. The gates are where you apply them.</p></div>
+<div><h3>Bounded cost</h3><p>Critique loops run on a budget set by the task's bar, and the gate settles what is left. Agents never loop among themselves with nobody deciding.</p></div>
+<div><h3>You stay the engineer</h3><p>You see the options, the trade-offs and the dropped paths, so you keep learning the system you are responsible for.</p></div>
+</div>
+</div></section>
+
+<section class="band"><div class="wrap">
+<div class="notes" style="margin-top:0">
+<div>
+<svg class="icon" viewBox="0 0 56 56" aria-hidden="true"><path class="s-ln w2" d="M6 28h12c9 0 9-14 18-14h8"/><path class="s-ln s-dash" d="M18 28c9 0 9 14 18 14h8"/><circle class="f-ink" cx="6" cy="28" r="3.5"/><circle class="f-stamp" cx="48" cy="14" r="5"/><circle class="s-ghost" cx="48" cy="42" r="4.5"/></svg>
+<h3>Options before code</h3><p>No product code is written until at least two genuinely different approaches have been compared and one approved at a gate.</p></div>
+<div>
+<svg class="icon" viewBox="0 0 56 56" aria-hidden="true"><rect class="s-ln w5" x="9" y="9" width="38" height="38" rx="7"/><use class="ic-ink" href="#i-lock" x="17" y="16" width="22" height="22"/></svg>
+<h3>Walls, not willpower</h3><p>A stage's container sees only what is mounted. The code stays read-only until the gate that allows writing has been stamped.</p></div>
+<div>
+<svg class="icon" viewBox="0 0 56 56" aria-hidden="true"><rect class="s-ln" x="9" y="7" width="28" height="36" rx="3"/><rect class="s-node" x="14" y="11" width="28" height="36" rx="3"/><rect class="s-node w2" x="19" y="15" width="28" height="36" rx="3"/><path class="s-ln" d="M25 25h16M25 32h16M25 39h10"/></svg>
+<h3>Nothing is lost</h3><p>Findings, dropped options, the operator's words at each gate and the code at each checkpoint are committed to a private record.</p></div>
+</div>
+</div></section>
+
+<section class="band" id="workflow"><div class="wrap">
+<div class="head">
+<h2>One workflow, sized when it is understood</h2>
+<p class="lede">A task always starts at plan. How big it is gets decided at the plan gate, once the work is understood, not when the task is created.</p>
+</div>
+<div class="stages">
+<div><h3>Plan</h3><p>Frame the problem, do the recon, compare genuinely distinct options and critique them. Ends in a build plan and a route: build, spike or decompose.</p></div>
+<div><h3>Spike<span class="opt">optional</span></h3><p>Test the plan's assumptions with throwaway prototypes in temp storage. What comes back is evidence, never a patch.</p></div>
+<div class="hot"><h3>Build</h3><p>The only stage whose container can write the code. It implements the contract and runs its own test-and-critique loop, one slice per round.</p></div>
+<div><h3>Review</h3><p>A fresh session re-derives the work and proposes simplifications it cannot make itself, while the operator tries the build out.</p></div>
+</div>
+
+<div class="split">
+<figure class="plate">
+<div class="fig bk-m"><svg class="v-w big" viewBox="0 0 800 470" role="img" aria-label="One round, seven steps in a loop: brief, read-back, work, round doc, critique, gate, verdict. The verdict is the operator's keystroke. Approve hands the contract to the next stage; rework opens round N plus one of the same stage.">
+<defs>
+<marker id="m3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--agent)"/></marker>
+<marker id="m3s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--human-line)"/></marker>
+</defs>
+<g class="s-arc">
+<path d="M422.96 101.61A165 165 0 0 1 510.25 142.24" marker-end="url(#m3)"/>
+<path d="M542.07 181.08A165 165 0 0 1 564.72 274.66" marker-end="url(#m3)"/>
+<path d="M554.19 323.74A165 165 0 0 1 495.15 399.81" marker-end="url(#m3)"/>
+<path d="M450.21 422.17A165 165 0 0 1 353.92 423.43" marker-end="url(#m3)"/>
+<path d="M308.41 402.25A165 165 0 0 1 247.41 327.77" marker-end="url(#m3)"/>
+<path d="M235.59 278.97A165 165 0 0 1 255.79 184.83" marker-end="url(#m3)"/>
+<path class="s-rew s-dash" d="M295.2 137.6A165 165 0 0 1 372.77 102.26" marker-end="url(#m3s)"/>
+<path class="s-rew" d="M249.1 144.6L196.7 102.9" marker-end="url(#m3s)"/>
+</g>
+<circle class="s-blue" cx="400" cy="100" r="20"/><text class="t-n" x="400" y="106" text-anchor="middle">1</text>
+<circle class="s-blue" cx="529" cy="162.1" r="20"/><text class="t-n" x="529" y="168" text-anchor="middle">2</text>
+<circle class="s-blue" cx="560.9" cy="301.7" r="20"/><text class="t-n" x="560.9" y="307.5" text-anchor="middle">3</text>
+<circle class="s-blue" cx="471.6" cy="413.7" r="20"/><text class="t-n" x="471.6" y="419.5" text-anchor="middle">4</text>
+<circle class="s-blue" cx="328.4" cy="413.7" r="20"/><text class="t-n" x="328.4" y="419.5" text-anchor="middle">5</text>
+<circle class="s-hum" cx="239.1" cy="301.7" r="20"/><text class="t-n" x="239.1" y="307.5" text-anchor="middle">6</text>
+<use href="#i-key" x="249" y="140" width="44" height="44"/>
+
+<text class="t-b" x="400" y="50" text-anchor="middle">Brief</text><text class="t-s" x="400" y="68" text-anchor="middle">frozen: the previous contract</text>
+<text class="t-b" x="557" y="158">Read-back</text><text class="t-s" x="557" y="176">restated to the brief's author</text>
+<text class="t-b" x="589" y="298">Work</text><text class="t-s" x="589" y="316">orchestrator + sub-agents</text>
+<text class="t-b" x="500" y="414">Round doc</text><text class="t-s" x="500" y="432">findings, options, dropped paths</text>
+<text class="t-b" x="300" y="414" text-anchor="end">Critique</text><text class="t-s" x="300" y="432" text-anchor="end">adopt or rebut, in writing</text>
+<text class="t-b" x="211" y="298" text-anchor="end">Gate</text><text class="t-s" x="211" y="316" text-anchor="end">one item at a time, verbatim</text>
+<text class="t-b" x="241" y="172" text-anchor="end">Verdict</text><text class="t-s" x="241" y="190" text-anchor="end">the operator's keystroke</text>
+<text class="t-b" x="188" y="88" text-anchor="end">approve</text><text class="t-s" x="188" y="106" text-anchor="end">contract → next stage</text>
+<text class="t-b" x="336" y="150">rework</text><text class="t-s" x="336" y="167">opens round N+1</text>
+
+<text class="t-m t-mut" x="400" y="222" text-anchor="middle">EVERY ROUND LEAVES</text>
+<rect class="s-node" x="318" y="232" width="164" height="26" rx="5"/><text class="t-m" x="330" y="249">round.md</text>
+<rect class="s-node" x="318" y="262" width="164" height="26" rx="5"/><text class="t-m" x="330" y="279">critique-&lt;lens&gt;.md</text>
+<rect class="s-node" x="318" y="292" width="164" height="26" rx="5"/><text class="t-m" x="330" y="309">gate.md</text>
+<rect class="s-hot" x="318" y="322" width="164" height="26" rx="5"/><text class="t-m t-hot" x="330" y="339">handoff.md</text>
+</svg>
+<svg class="v-n nv" viewBox="0 0 400 624" role="img" aria-label="One round, seven steps: brief, read-back, work, round doc, critique, gate, verdict. The verdict is the operator keystroke. Approve sends the contract to the next stage; rework opens round N plus one and returns to the brief.">
+<defs><marker id="n3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--agent)"/></marker><marker id="n3s" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--human-line)"/></marker></defs>
+<g class="s-arc"><path d="M40 58V82" marker-end="url(#n3)"/><path d="M40 120V144" marker-end="url(#n3)"/><path d="M40 182V206" marker-end="url(#n3)"/><path d="M40 244V268" marker-end="url(#n3)"/><path d="M40 306V330" marker-end="url(#n3)"/><path d="M40 368V390" marker-end="url(#n3)"/></g>
+<g class="s-arc s-rew"><path d="M40 432V488"/><path d="M40 468H62" marker-end="url(#n3s)"/><path d="M40 488H62" marker-end="url(#n3s)"/>
+<path class="s-dash" d="M40 488V504q0 10 10 10H366q10 0 10-10V16q0-10-10-10H50q-10 0-10 10V20" marker-end="url(#n3s)"/></g>
+<circle class="s-blue" cx="40" cy="40" r="18"/><text class="t-n" x="40" y="46" text-anchor="middle">1</text><text class="t-b" x="72" y="38">Brief</text><text class="t-s" x="72" y="55">frozen: the previous contract</text>
+<circle class="s-blue" cx="40" cy="102" r="18"/><text class="t-n" x="40" y="108" text-anchor="middle">2</text><text class="t-b" x="72" y="100">Read-back</text><text class="t-s" x="72" y="117">restated to the brief's author</text>
+<circle class="s-blue" cx="40" cy="164" r="18"/><text class="t-n" x="40" y="170" text-anchor="middle">3</text><text class="t-b" x="72" y="162">Work</text><text class="t-s" x="72" y="179">orchestrator + sub-agents</text>
+<circle class="s-blue" cx="40" cy="226" r="18"/><text class="t-n" x="40" y="232" text-anchor="middle">4</text><text class="t-b" x="72" y="224">Round doc</text><text class="t-s" x="72" y="241">findings, options, dropped paths</text>
+<circle class="s-blue" cx="40" cy="288" r="18"/><text class="t-n" x="40" y="294" text-anchor="middle">5</text><text class="t-b" x="72" y="286">Critique</text><text class="t-s" x="72" y="303">adopt or rebut, in writing</text>
+<circle class="s-hum" cx="40" cy="350" r="18"/><text class="t-n" x="40" y="356" text-anchor="middle">6</text><text class="t-b" x="72" y="348">Gate</text><text class="t-s" x="72" y="365">one item at a time, verbatim</text>
+<use href="#i-key" x="20" y="392" width="40" height="40"/><text class="t-b" x="72" y="410">Verdict</text><text class="t-s" x="72" y="427">the operator's keystroke</text>
+<text class="t-b" x="70" y="472">approve</text><text class="t-s" x="132" y="472">contract goes to the next stage</text>
+<text class="t-b" x="70" y="492">rework</text><text class="t-s" x="124" y="492">opens round N+1</text>
+<text class="t-m t-mut" x="16" y="546">EVERY ROUND LEAVES</text>
+<rect class="s-node" x="16" y="556" width="180" height="26" rx="5"/><text class="t-m" x="28" y="573">round.md</text>
+<rect class="s-node" x="204" y="556" width="180" height="26" rx="5"/><text class="t-m" x="216" y="573">critique-&lt;lens&gt;.md</text>
+<rect class="s-node" x="16" y="588" width="180" height="26" rx="5"/><text class="t-m" x="28" y="605">gate.md</text>
+<rect class="s-hot" x="204" y="588" width="180" height="26" rx="5"/><text class="t-m t-hot" x="216" y="605">handoff.md</text>
+</svg></div>
+<figcaption><b>Fig. 3</b><span>One round. The ringed gate and the key are the operator's; the rest is the agent's.</span></figcaption>
+</figure>
+
+<div class="side">
+<div><h3>Inside every stage: rounds</h3>
+<p>A stage is worked in one or more rounds. Each follows the same seven steps and leaves the same files. Round numbers never reset and nothing frozen is overwritten.</p></div>
+<div><h3>Every transition is a keystroke</h3>
+<p>Agents cannot advance a task: inside a container its state file is mounted read-only. The operator types every state change in a plain host terminal.</p>
+<pre class="term"><code><span class="p">$</span> gc launch &lt;task&gt; plan
+<span class="p">$</span> gc round close &lt;task&gt; --verdict approve --route spike
+<span class="p">$</span> gc round close &lt;task&gt; --verdict rework --note "…"
+<span class="p">$</span> gc reopen build &lt;task&gt; --reason "…"</code></pre></div>
+<div><h3>The review loop has a human in it</h3>
+<p>At review the agent hands over run commands and a numbered try-list, then stops. The operator's findings are logged verbatim and go back to build with the code findings, as one brief.</p></div>
+</div>
+</div>
+</div></section>
+
+<section class="band alt" id="containment"><div class="wrap">
+<div class="head">
+<h2>The mount table is the wall</h2>
+<p class="lede"><code>gc launch</code> starts a container with a fixed set of mounts, each at its real host path. Anything not mounted does not exist inside it.</p>
+</div>
+<figure class="plate">
+<div class="fig bk-l"><svg class="v-w" viewBox="0 0 1100 500" role="img" aria-label="What a stage container can see. Other projects, the home directory, other repos, the host Claude login and shell credentials are not mounted. Inside: the instance is read-only, the task's shared ledgers and the current round directory are writable, the task clone is read-only until the build gate is stamped, its git internals are sealed, reference repos are read-only, env files are masked, and temp storage is writable and destroyed on exit.">
+<defs><marker id="m4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--ink)"/></marker></defs>
+<rect class="s-ghost f-sheet" x="10" y="10" width="1080" height="480" rx="16"/>
+<text class="t-m t-mut" x="34" y="44">YOUR MACHINE</text>
+<g class="s-ghost"><rect x="34" y="70" width="220" height="40" rx="8"/><rect x="34" y="126" width="220" height="40" rx="8"/><rect x="34" y="182" width="220" height="40" rx="8"/><rect x="34" y="238" width="220" height="40" rx="8"/><rect x="34" y="294" width="220" height="40" rx="8"/>
+<path d="M254 90H338"/><path d="M254 146H338"/><path d="M254 202H338"/><path d="M254 258H338"/><path d="M254 314H338"/></g>
+<g class="s-ln w2"><path d="M342 83v14"/><path d="M342 139v14"/><path d="M342 195v14"/><path d="M342 251v14"/><path d="M342 307v14"/></g>
+<text class="t-s" x="144" y="95" text-anchor="middle">other projects</text>
+<text class="t-s" x="144" y="151" text-anchor="middle">home directory</text>
+<text class="t-s" x="144" y="207" text-anchor="middle">other repos</text>
+<text class="t-s" x="144" y="263" text-anchor="middle">host Claude login</text>
+<text class="t-s" x="144" y="319" text-anchor="middle">shell credentials</text>
+<text class="t-s" x="34" y="364">Not mounted, so it does not</text>
+<text class="t-s" x="34" y="381">exist inside the container.</text>
+<use href="#i-key" x="34" y="428" width="30" height="30"/>
+<text class="t-m" x="74" y="447" style="font-size:12.5px">gc launch &lt;task&gt; &lt;stage&gt;</text>
+<path class="s-ln w2" d="M300 443H349" marker-end="url(#m4)"/>
+
+<rect class="f-paper" x="360" y="56" width="710" height="420" rx="14"/>
+<path class="f-blue" d="M360 106V70a14 14 0 0 1 14-14h682a14 14 0 0 1 14 14v36z"/>
+<rect class="s-ln w5" x="360" y="56" width="710" height="420" rx="14"/>
+<text class="t-h t-on" x="388" y="88">Stage container</text>
+<text class="t-m t-on" x="1044" y="87" text-anchor="end">ONE TASK · ONE STAGE</text>
+<g class="s-rule"><path d="M384 149H1046"/><path d="M384 191H1046"/><path d="M384 233H1046"/><path d="M384 275H1046"/><path d="M384 317H1046"/><path d="M384 359H1046"/><path d="M384 401H1046"/></g>
+
+<use class="ic" href="#i-eye" x="386" y="118" width="20" height="20"/><text class="t-r" x="420" y="133">Instance: rules, skills, other tasks</text>
+<rect class="s-ghost" x="760" y="114" width="286" height="28" rx="14" style="stroke-dasharray:none"/><text class="t-s" x="903" y="132.5" text-anchor="middle">read-only</text>
+
+<use class="ic-ink" href="#i-pen" x="386" y="160" width="20" height="20"/><text class="t-r" x="420" y="175">This task's shared/ ledgers</text>
+<rect class="s-solid" x="760" y="156" width="286" height="28" rx="14"/><text class="t-s t-on" x="903" y="174.5" text-anchor="middle">writable</text>
+
+<use class="ic-ink" href="#i-pen" x="386" y="202" width="20" height="20"/><text class="t-r" x="420" y="217">This round's directory</text>
+<rect class="s-solid" x="760" y="198" width="286" height="28" rx="14"/><text class="t-s t-on" x="903" y="216.5" text-anchor="middle">writable</text>
+
+<use class="ic" href="#i-eye" x="386" y="244" width="20" height="20"/><text class="t-r" x="420" y="259">Task clone of the work repo</text>
+<rect class="s-ghost" x="760" y="240" width="286" height="28" rx="14" style="stroke-dasharray:none"/>
+<path class="f-blue" d="M903 240H1032a14 14 0 0 1 0 28H903z"/>
+<text class="t-s" x="826" y="258.5" text-anchor="middle">read-only</text><text class="t-s t-on" x="978" y="258.5" text-anchor="middle">writable in build</text>
+<use href="#i-key" x="890" y="241" width="26" height="26"/>
+
+<use class="ic" href="#i-lock" x="406" y="286" width="20" height="20"/><text class="t-r" x="440" y="301">its .git hooks and object store</text>
+<rect class="s-hot" x="760" y="282" width="286" height="28" rx="14"/><text class="t-s t-hot" x="903" y="300.5" text-anchor="middle">sealed</text>
+
+<use class="ic" href="#i-eye" x="386" y="328" width="20" height="20"/><text class="t-r" x="420" y="343">Declared reference repos</text>
+<rect class="s-ghost" x="760" y="324" width="286" height="28" rx="14" style="stroke-dasharray:none"/><text class="t-s" x="903" y="342.5" text-anchor="middle">read-only</text>
+
+<use class="ic" href="#i-mask" x="386" y="370" width="20" height="20"/><text class="t-r" x="420" y="385">.env files</text>
+<rect class="s-hot" x="760" y="366" width="286" height="28" rx="14"/><text class="t-s t-hot" x="903" y="384.5" text-anchor="middle">masked (empty)</text>
+
+<use class="ic-ink" href="#i-temp" x="386" y="412" width="20" height="20"/><text class="t-r" x="420" y="427">Temp storage</text>
+<rect class="s-blue s-dash" x="760" y="408" width="286" height="28" rx="14"/><text class="t-s" x="903" y="426.5" text-anchor="middle" style="fill:var(--ink)">private · destroyed on exit</text>
+</svg>
+<svg class="v-n nv" viewBox="0 0 400 726" role="img" aria-label="What a stage container can see. Other projects, the home directory, other repos, the host Claude login and shell credentials are not mounted. Inside: the instance is read-only, the shared ledgers and the round directory are writable, the task clone is read-only until the build gate is stamped, its git internals are sealed, reference repos are read-only, env files are masked, and temp storage is destroyed on exit.">
+<defs><marker id="n4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--ink)"/></marker></defs>
+<rect class="s-ghost f-sheet" x="4" y="6" width="392" height="714" rx="14"/>
+<text class="t-m t-mut" x="16" y="30">YOUR MACHINE</text>
+<g class="s-ghost"><rect x="16" y="42" width="178" height="32" rx="8"/><rect x="206" y="42" width="178" height="32" rx="8"/><rect x="16" y="82" width="178" height="32" rx="8"/><rect x="206" y="82" width="178" height="32" rx="8"/><rect x="16" y="122" width="178" height="32" rx="8"/></g>
+<text class="t-s" x="105" y="63" text-anchor="middle">other projects</text><text class="t-s" x="295" y="63" text-anchor="middle">home directory</text>
+<text class="t-s" x="105" y="103" text-anchor="middle">other repos</text><text class="t-s" x="295" y="103" text-anchor="middle">host Claude login</text>
+<text class="t-s" x="105" y="143" text-anchor="middle">shell credentials</text>
+<text class="t-s" x="206" y="136">Not mounted, so it does</text><text class="t-s" x="206" y="152">not exist inside.</text>
+<use href="#i-key" x="16" y="176" width="28" height="28"/>
+<text class="t-m" x="54" y="195">gc launch &lt;task&gt; &lt;stage&gt;</text>
+<path class="s-ln w2" d="M30 210V237" marker-end="url(#n4)"/>
+<rect class="f-paper" x="12" y="244" width="376" height="470" rx="12"/>
+<path class="f-blue" d="M12 290V256a12 12 0 0 1 12-12h352a12 12 0 0 1 12 12v34z"/>
+<rect class="s-ln w5" x="12" y="244" width="376" height="470" rx="12"/>
+<text class="t-h t-on" x="30" y="274">Stage container</text>
+<text class="t-m t-on" x="372" y="273" text-anchor="end" style="font-size:10px">ONE TASK · ONE STAGE</text>
+<use class="ic" href="#i-eye" x="28" y="297" width="20" height="20"/><text class="t-r" x="58" y="312">Instance: rules, skills, other tasks</text><rect class="s-ghost" x="58" y="319" width="150" height="20" rx="10" style="stroke-dasharray:none"/><text class="t-s" x="133" y="333.5" text-anchor="middle" style="font-size:12px">read-only</text>
+<path class="s-rule" d="M28 342H372"/><use class="ic-ink" href="#i-pen" x="28" y="349" width="20" height="20"/><text class="t-r" x="58" y="364">This task's shared/ ledgers</text><rect class="s-solid" x="58" y="371" width="150" height="20" rx="10"/><text class="t-s t-on" x="133" y="385.5" text-anchor="middle" style="font-size:12px">writable</text>
+<path class="s-rule" d="M28 394H372"/><use class="ic-ink" href="#i-pen" x="28" y="401" width="20" height="20"/><text class="t-r" x="58" y="416">This round's directory</text><rect class="s-solid" x="58" y="423" width="150" height="20" rx="10"/><text class="t-s t-on" x="133" y="437.5" text-anchor="middle" style="font-size:12px">writable</text>
+<path class="s-rule" d="M28 446H372"/><use class="ic" href="#i-eye" x="28" y="453" width="20" height="20"/><text class="t-r" x="58" y="468">Task clone of the work repo</text><rect class="s-ghost" x="58" y="475" width="270" height="20" rx="10" style="stroke-dasharray:none"/><path class="f-blue" d="M159 475H318a10 10 0 0 1 0 20H159z"/><text class="t-s" x="106" y="489.5" text-anchor="middle" style="font-size:12px">read-only</text><text class="t-s t-on" x="246" y="489.5" text-anchor="middle" style="font-size:12px">writable in build</text><use href="#i-key" x="148" y="474" width="22" height="22"/>
+<path class="s-rule" d="M28 498H372"/><use class="ic" href="#i-lock" x="48" y="505" width="20" height="20"/><text class="t-r" x="78" y="520">its .git hooks and object store</text><rect class="s-hot" x="78" y="527" width="150" height="20" rx="10"/><text class="t-s t-hot" x="153" y="541.5" text-anchor="middle" style="font-size:12px">sealed</text>
+<path class="s-rule" d="M28 550H372"/><use class="ic" href="#i-eye" x="28" y="557" width="20" height="20"/><text class="t-r" x="58" y="572">Declared reference repos</text><rect class="s-ghost" x="58" y="579" width="150" height="20" rx="10" style="stroke-dasharray:none"/><text class="t-s" x="133" y="593.5" text-anchor="middle" style="font-size:12px">read-only</text>
+<path class="s-rule" d="M28 602H372"/><use class="ic" href="#i-mask" x="28" y="609" width="20" height="20"/><text class="t-r" x="58" y="624">.env files</text><rect class="s-hot" x="58" y="631" width="150" height="20" rx="10"/><text class="t-s t-hot" x="133" y="645.5" text-anchor="middle" style="font-size:12px">masked (empty)</text>
+<path class="s-rule" d="M28 654H372"/><use class="ic-ink" href="#i-temp" x="28" y="661" width="20" height="20"/><text class="t-r" x="58" y="676">Temp storage</text><rect class="s-blue s-dash" x="58" y="683" width="196" height="20" rx="10"/><text class="t-s" x="156" y="697.5" text-anchor="middle" style="font-size:12px;fill:var(--ink)">private · destroyed on exit</text>
+</svg></div>
+<figcaption><b>Fig. 4</b><span>What a stage container can see. The key marks the one mount a gate controls.</span></figcaption>
+</figure>
+<div class="notes">
+<div><h3>Nothing to assume from</h3><p>An agent that can see your other projects starts assuming things from them. Here it sees the task's repo and the references the project declares.</p></div>
+<div><h3>Read-only until build</h3><p>The task's code is a private clone. It becomes writable only in build, once the gate before it has been stamped.</p></div>
+<div><h3>Agents never commit</h3><p>The clone's git hooks and object store stay sealed. A checkpoint commit is made when the round closes, and the operator pushes.</p></div>
+<div><h3>Clean credentials</h3><p>Provider credentials are stripped from the shell before launch and <code>.env</code> files are masked, so billing follows the launch mode.</p></div>
+</div>
+<div class="head" style="margin-top:clamp(40px,6vw,72px)">
+<h2 style="font-size:clamp(26px,3vw,38px)">It cannot rewrite its own rules</h2>
+<p class="lede">A coding agent running directly on your machine can edit its own rules file, its memory and its settings, and nothing stops it. In a stage container the rules, the backlog and every earlier round are mounted read-only, so a session can never quietly amend the brief it was given.</p>
+</div>
+<figure class="plate">
+<div class="fig bk-l"><svg class="v-w" viewBox="0 0 1100 290" role="img" aria-label="What an agent can rewrite. A session running on your host can rewrite its own rules, the brief it was given and the backlog. In a stage container all three are read-only: rules change only through a proposal the operator applies, earlier rounds are frozen, and backlog items are published only by the operator.">
+<text class="t-h" x="430" y="34">Agent session on your host</text>
+<text class="t-h" x="730" y="34">Stage session in its container</text>
+<path class="s-ln" d="M30 48H1070"/>
+<text class="t-h" x="30" y="91">Its own rules</text><text class="t-s" x="30" y="111">constitution, skills, playbooks, settings</text><rect class="s-ghost" x="430" y="80" width="150" height="30" rx="15"/><use class="ic-ink" href="#i-pen" x="442" y="85" width="20" height="20"/><text class="t-s" x="470" y="99.5" style="fill:var(--ink)">can rewrite</text><rect class="s-hot" x="730" y="80" width="130" height="30" rx="15"/><use class="ic-hot" href="#i-lock" x="742" y="85" width="20" height="20"/><text class="t-s t-hot" x="770" y="99.5">read-only</text><use href="#i-key" x="874" y="82" width="26" height="26"/><text class="t-s" x="908" y="91" style="fill:var(--ink)">it writes a proposal;</text><text class="t-s" x="908" y="108" style="fill:var(--ink)">the operator applies it</text>
+<path class="s-rule" d="M30 132H1070"/><text class="t-h" x="30" y="165">The brief it was given</text><text class="t-s" x="30" y="185">earlier rounds, the prior stage's contract</text><rect class="s-ghost" x="430" y="154" width="150" height="30" rx="15"/><use class="ic-ink" href="#i-pen" x="442" y="159" width="20" height="20"/><text class="t-s" x="470" y="173.5" style="fill:var(--ink)">can rewrite</text><rect class="s-hot" x="730" y="154" width="130" height="30" rx="15"/><use class="ic-hot" href="#i-lock" x="742" y="159" width="20" height="20"/><text class="t-s t-hot" x="770" y="173.5">frozen</text><text class="t-s" x="874" y="165" style="fill:var(--ink)">frozen when its round closed;</text><text class="t-s" x="874" y="182" style="fill:var(--ink)">nothing can amend it</text>
+<path class="s-rule" d="M30 206H1070"/><text class="t-h" x="30" y="239">The backlog</text><text class="t-s" x="30" y="259">what gets worked on next</text><rect class="s-ghost" x="430" y="228" width="150" height="30" rx="15"/><use class="ic-ink" href="#i-pen" x="442" y="233" width="20" height="20"/><text class="t-s" x="470" y="247.5" style="fill:var(--ink)">can rewrite</text><rect class="s-hot" x="730" y="228" width="130" height="30" rx="15"/><use class="ic-hot" href="#i-lock" x="742" y="233" width="20" height="20"/><text class="t-s t-hot" x="770" y="247.5">read-only</text><use href="#i-key" x="874" y="230" width="26" height="26"/><text class="t-s" x="908" y="239" style="fill:var(--ink)">it drafts a candidate;</text><text class="t-s" x="908" y="256" style="fill:var(--ink)">the operator publishes it</text>
+</svg>
+<svg class="v-n nv" viewBox="0 0 400 426" role="img" aria-label="What an agent can rewrite. A session running on your host can rewrite its own rules, the brief it was given and the backlog. In a stage container all three are read-only: rules change only through a proposal the operator applies, earlier rounds are frozen, and backlog items are published only by the operator.">
+<text class="t-h" x="16" y="36">Its own rules</text><text class="t-s" x="16" y="55">constitution, skills, playbooks, settings</text><text class="t-m t-mut" x="16" y="87" style="font-size:10.5px">HOST</text><rect class="s-ghost" x="96" y="70" width="140" height="26" rx="13"/><use class="ic-ink" href="#i-pen" x="106" y="74" width="18" height="18"/><text class="t-s" x="132" y="87.5" style="font-size:12.5px;fill:var(--ink)">can rewrite</text><text class="t-m t-mut" x="16" y="121" style="font-size:10.5px">CONTAINER</text><rect class="s-hot" x="96" y="104" width="120" height="26" rx="13"/><use class="ic-hot" href="#i-lock" x="106" y="108" width="18" height="18"/><text class="t-s t-hot" x="132" y="121.5" style="font-size:12.5px">read-only</text><text class="t-s" x="226" y="114" style="font-size:12.5px;fill:var(--ink)">writes a proposal;</text><text class="t-s" x="226" y="130" style="font-size:12.5px;fill:var(--ink)">operator applies it</text>
+<path class="s-rule" d="M16 144H384"/><text class="t-h" x="16" y="174">The brief it was given</text><text class="t-s" x="16" y="193">earlier rounds, the prior stage's contract</text><text class="t-m t-mut" x="16" y="225" style="font-size:10.5px">HOST</text><rect class="s-ghost" x="96" y="208" width="140" height="26" rx="13"/><use class="ic-ink" href="#i-pen" x="106" y="212" width="18" height="18"/><text class="t-s" x="132" y="225.5" style="font-size:12.5px;fill:var(--ink)">can rewrite</text><text class="t-m t-mut" x="16" y="259" style="font-size:10.5px">CONTAINER</text><rect class="s-hot" x="96" y="242" width="120" height="26" rx="13"/><use class="ic-hot" href="#i-lock" x="106" y="246" width="18" height="18"/><text class="t-s t-hot" x="132" y="259.5" style="font-size:12.5px">frozen</text><text class="t-s" x="226" y="252" style="font-size:12.5px;fill:var(--ink)">frozen when its</text><text class="t-s" x="226" y="268" style="font-size:12.5px;fill:var(--ink)">round closed</text>
+<path class="s-rule" d="M16 282H384"/><text class="t-h" x="16" y="312">The backlog</text><text class="t-s" x="16" y="331">what gets worked on next</text><text class="t-m t-mut" x="16" y="363" style="font-size:10.5px">HOST</text><rect class="s-ghost" x="96" y="346" width="140" height="26" rx="13"/><use class="ic-ink" href="#i-pen" x="106" y="350" width="18" height="18"/><text class="t-s" x="132" y="363.5" style="font-size:12.5px;fill:var(--ink)">can rewrite</text><text class="t-m t-mut" x="16" y="397" style="font-size:10.5px">CONTAINER</text><rect class="s-hot" x="96" y="380" width="120" height="26" rx="13"/><use class="ic-hot" href="#i-lock" x="106" y="384" width="18" height="18"/><text class="t-s t-hot" x="132" y="397.5" style="font-size:12.5px">read-only</text><text class="t-s" x="226" y="390" style="font-size:12.5px;fill:var(--ink)">drafts a candidate;</text><text class="t-s" x="226" y="406" style="font-size:12.5px;fill:var(--ink)">operator publishes it</text>
+</svg></div>
+<figcaption><b>Fig. 5</b><span>What an agent can rewrite, on your host and in a stage container</span></figcaption>
+</figure>
+<p class="fine">Host-side hooks still exist, but they are advisory: they catch honest mistakes and are not the guarantee. Outbound network from the container is open in this release.</p>
+</div></section>
+
+<section class="band night" id="agents"><div class="wrap">
+<div class="head">
+<h2>Sub-agents do the reading. Critics do the doubting.</h2>
+<p class="lede">The stage session is an orchestrator, and its context is the most expensive in the pipeline. So it hands work to named roles. Each reads once, works at its own model tier and returns a digest.</p>
+</div>
+<div class="stack">
+<figure class="plate">
+<div class="fig bk-l"><svg class="v-w" viewBox="0 0 1100 440" role="img" aria-label="The stage session, the orchestrator, sends a brief through a dispatch hook to six roles and gets a digest back: explorer, researcher, implementer, tester, triage and critic. The hook strips any model override, so each role's tier comes from configuration.">
+<defs><marker id="m5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--agent)"/></marker></defs>
+<g class="s-arc">
+<path d="M236 220H313"/>
+<path d="M327 220C400 220 400 45 468 45" marker-end="url(#m5)"/>
+<path d="M327 220C400 220 400 115 468 115" marker-end="url(#m5)"/>
+<path d="M327 220C400 220 400 185 468 185" marker-end="url(#m5)"/>
+<path d="M327 220C400 220 400 255 468 255" marker-end="url(#m5)"/>
+<path d="M327 220C400 220 400 325 468 325" marker-end="url(#m5)"/>
+<path d="M327 220C400 220 400 395 468 395" marker-end="url(#m5)"/>
+</g>
+<rect class="s-solid" x="26" y="160" width="210" height="120" rx="12"/>
+<text class="t-h t-xl t-on" x="131" y="214" text-anchor="middle">Stage session</text>
+<text class="t-s t-on" x="131" y="237" text-anchor="middle">the orchestrator</text>
+<text class="t-s" x="131" y="306" text-anchor="middle">Its context is the costliest:</text>
+<text class="t-s" x="131" y="323" text-anchor="middle">all it reads is re-sent every turn.</text>
+<text class="t-m t-mut" x="274" y="209" text-anchor="middle" style="font-size:10.5px;letter-spacing:0">brief →</text>
+<text class="t-m t-mut" x="274" y="239" text-anchor="middle" style="font-size:10.5px;letter-spacing:0">← digest</text>
+<rect class="s-node" x="313" y="196" width="14" height="48" rx="4"/>
+<path class="s-hair" d="M320 244V352"/>
+<text class="t-m" x="320" y="370" text-anchor="middle">DISPATCH HOOK</text>
+<text class="t-s" x="320" y="388" text-anchor="middle">strips any model override</text>
+
+<rect class="s-node" x="470" y="18" width="600" height="54" rx="10"/><text class="t-h" x="492" y="51">explorer</text><text class="t-s" x="630" y="50">Codebase recon: how the machinery really works</text><rect class="s-chip" x="916" y="32" width="136" height="26" rx="13"/><text class="t-m" x="984" y="49" text-anchor="middle">SONNET · LOW</text>
+<rect class="s-node" x="470" y="88" width="600" height="54" rx="10"/><text class="t-h" x="492" y="121">researcher</text><text class="t-s" x="630" y="120">Outward search: how others solved it</text><rect class="s-chip" x="916" y="102" width="136" height="26" rx="13"/><text class="t-m" x="984" y="119" text-anchor="middle">SONNET · MEDIUM</text>
+<rect class="s-node" x="470" y="158" width="600" height="54" rx="10"/><text class="t-h" x="492" y="191">implementer</text><text class="t-s" x="630" y="190">Writes a specified change; designs nothing</text><rect class="s-chip" x="916" y="172" width="136" height="26" rx="13"/><text class="t-m" x="984" y="189" text-anchor="middle">OPUS · MEDIUM</text>
+<rect class="s-node" x="470" y="228" width="600" height="54" rx="10"/><text class="t-h" x="492" y="261">tester</text><text class="t-s" x="630" y="260">Runs tests; reports failures verbatim</text><rect class="s-chip" x="916" y="242" width="136" height="26" rx="13"/><text class="t-m" x="984" y="259" text-anchor="middle">SONNET · LOW</text>
+<rect class="s-node" x="470" y="298" width="600" height="54" rx="10"/><text class="t-h" x="492" y="331">triage</text><text class="t-s" x="630" y="330">Digests logs and long output</text><rect class="s-chip" x="916" y="312" width="136" height="26" rx="13"/><text class="t-m" x="984" y="329" text-anchor="middle">HAIKU</text>
+<rect class="s-blue w2" x="470" y="368" width="600" height="54" rx="10"/><text class="t-h" x="492" y="401">critic</text><text class="t-s" x="630" y="400" style="fill:var(--ink)">Fresh-context adversary</text><rect class="s-solid" x="916" y="382" width="136" height="26" rx="13"/><text class="t-m t-on" x="984" y="399" text-anchor="middle">OPUS · HIGH</text>
+</svg>
+<svg class="v-n nv" viewBox="0 0 400 610" role="img" aria-label="The stage session, the orchestrator, sends a brief through a dispatch hook to six roles and gets a digest back: explorer, researcher, implementer, tester, triage and critic. The hook strips model overrides, so each tier comes from configuration.">
+<defs><marker id="n5" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--agent)"/></marker></defs>
+<g class="s-arc"><path d="M200 104V132"/><path d="M200 146V152q0 8-8 8H28q-8 0-8 8V567"/><path d="M20 207H37" marker-end="url(#n5)"/><path d="M20 279H37" marker-end="url(#n5)"/><path d="M20 351H37" marker-end="url(#n5)"/><path d="M20 423H37" marker-end="url(#n5)"/><path d="M20 495H37" marker-end="url(#n5)"/><path d="M20 567H37" marker-end="url(#n5)"/></g>
+<rect class="s-solid" x="20" y="12" width="360" height="92" rx="12"/>
+<text class="t-h t-xl t-on" x="200" y="44" text-anchor="middle">Stage session</text>
+<text class="t-s t-on" x="200" y="65" text-anchor="middle">the orchestrator</text>
+<text class="t-s t-on" x="200" y="84" text-anchor="middle">all it reads is re-sent every turn</text>
+<text class="t-m t-mut" x="190" y="124" text-anchor="end" style="font-size:10.5px;letter-spacing:0">brief ↓</text>
+<text class="t-m t-mut" x="210" y="124" style="font-size:10.5px;letter-spacing:0">↑ digest</text>
+<rect class="s-node" x="176" y="132" width="48" height="14" rx="4"/>
+<text class="t-m" x="168" y="143" text-anchor="end">DISPATCH HOOK</text>
+<text class="t-s" x="232" y="143">strips model overrides</text>
+<rect class="s-node" x="40" y="176" width="348" height="62" rx="10"/><text class="t-h" x="56" y="203">explorer</text><rect class="s-chip" x="258" y="186" width="118" height="24" rx="12"/><text class="t-m" x="317" y="202" text-anchor="middle" style="font-size:10.5px">SONNET · LOW</text><text class="t-s" x="56" y="224">Codebase recon: how the machinery really works</text>
+<rect class="s-node" x="40" y="248" width="348" height="62" rx="10"/><text class="t-h" x="56" y="275">researcher</text><rect class="s-chip" x="258" y="258" width="118" height="24" rx="12"/><text class="t-m" x="317" y="274" text-anchor="middle" style="font-size:10.5px">SONNET · MEDIUM</text><text class="t-s" x="56" y="296">Outward search: how others solved it</text>
+<rect class="s-node" x="40" y="320" width="348" height="62" rx="10"/><text class="t-h" x="56" y="347">implementer</text><rect class="s-chip" x="258" y="330" width="118" height="24" rx="12"/><text class="t-m" x="317" y="346" text-anchor="middle" style="font-size:10.5px">OPUS · MEDIUM</text><text class="t-s" x="56" y="368">Writes a specified change; designs nothing</text>
+<rect class="s-node" x="40" y="392" width="348" height="62" rx="10"/><text class="t-h" x="56" y="419">tester</text><rect class="s-chip" x="258" y="402" width="118" height="24" rx="12"/><text class="t-m" x="317" y="418" text-anchor="middle" style="font-size:10.5px">SONNET · LOW</text><text class="t-s" x="56" y="440">Runs tests; reports failures verbatim</text>
+<rect class="s-node" x="40" y="464" width="348" height="62" rx="10"/><text class="t-h" x="56" y="491">triage</text><rect class="s-chip" x="258" y="474" width="118" height="24" rx="12"/><text class="t-m" x="317" y="490" text-anchor="middle" style="font-size:10.5px">HAIKU</text><text class="t-s" x="56" y="512">Digests logs and long output</text>
+<rect class="s-blue w2" x="40" y="536" width="348" height="62" rx="10"/><text class="t-h" x="56" y="563">critic</text><rect class="s-solid" x="258" y="546" width="118" height="24" rx="12"/><text class="t-m t-on" x="317" y="562" text-anchor="middle" style="font-size:10.5px">OPUS · HIGH</text><text class="t-s" x="56" y="584" style="fill:var(--ink)">Fresh-context adversary</text>
+</svg></div>
+<figcaption><b>Fig. 6</b><span>The roster, with default tiers. Each instance sets its own.</span></figcaption>
+</figure>
+
+<figure class="plate">
+<div class="fig bk-l"><svg class="v-w" viewBox="0 0 1100 320" role="img" aria-label="The critique loop. When the author says a round is done, fresh-context critics re-derive, refute and simplify it. Every finding is adopted or rebutted in writing before the gate. The task's bar sets the budget: ship gets one pass with one lens, solid at most two passes with two lenses, hardened three lenses until a pass comes back dry.">
+<defs><marker id="m6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--agent)"/></marker></defs>
+<g class="s-arc">
+<path d="M180 160C220 160 220 70 258 70" marker-end="url(#m6)"/><path d="M180 160H258" marker-end="url(#m6)"/><path d="M180 160C220 160 220 250 258 250" marker-end="url(#m6)"/>
+<path d="M420 70C462 70 458 160 498 160" marker-end="url(#m6)"/><path d="M420 160H498" marker-end="url(#m6)"/><path d="M420 250C462 250 458 160 498 160"/>
+<path d="M660 160H721" marker-end="url(#m6)"/>
+<path class="s-dash" d="M580 120V44q0-16-16-16H121q-16 0-16 16v72" marker-end="url(#m6)"/>
+</g>
+<text class="t-m t-mut" x="340" y="18" text-anchor="middle">ANOTHER PASS, WHILE THE BAR ALLOWS</text>
+<rect class="s-node" x="30" y="120" width="150" height="80" rx="10"/><text class="t-h" x="105" y="156" text-anchor="middle">Round doc</text><text class="t-s" x="105" y="177" text-anchor="middle">author says it is done</text>
+<rect class="s-blue" x="260" y="45" width="160" height="50" rx="25"/><text class="t-h" x="340" y="76" text-anchor="middle">re-derive</text>
+<rect class="s-blue" x="260" y="135" width="160" height="50" rx="25"/><text class="t-h" x="340" y="166" text-anchor="middle">refute</text>
+<rect class="s-blue" x="260" y="225" width="160" height="50" rx="25"/><text class="t-h" x="340" y="256" text-anchor="middle">simplify</text>
+<text class="t-m t-mut" x="340" y="300" text-anchor="middle">CRITICS · FRESH CONTEXT</text>
+<rect class="s-node" x="500" y="120" width="160" height="80" rx="10"/><text class="t-h" x="580" y="156" text-anchor="middle">Every finding</text><text class="t-s" x="580" y="177" text-anchor="middle">answered in writing</text>
+<rect class="s-chip" x="500" y="212" width="76" height="26" rx="13"/><text class="t-m" x="538" y="229" text-anchor="middle">ADOPT</text>
+<rect class="s-chip" x="584" y="212" width="76" height="26" rx="13"/><text class="t-m" x="622" y="229" text-anchor="middle">REBUT</text>
+<use href="#i-key" x="725" y="145" width="30" height="30"/>
+<text class="t-s" x="740" y="112" text-anchor="middle">Leftovers go to the</text><text class="t-s" x="740" y="129" text-anchor="middle">gate as open findings</text>
+
+<text class="t-m t-mut" x="830" y="22">THE BAR SETS THE BUDGET</text>
+<path class="s-rule" d="M820 262H1100"/>
+<rect class="f-blue" x="830" y="202" width="70" height="60" rx="4" opacity=".4"/>
+<rect class="f-blue" x="925" y="137" width="70" height="125" rx="4" opacity=".7"/>
+<rect class="f-blue" x="1020" y="72" width="70" height="190" rx="4"/>
+<text class="t-m" x="865" y="180" text-anchor="middle">1 PASS</text><text class="t-m" x="865" y="194" text-anchor="middle">1 LENS</text>
+<text class="t-m" x="960" y="115" text-anchor="middle">≤ 2 PASSES</text><text class="t-m" x="960" y="129" text-anchor="middle">≤ 2 LENSES</text>
+<text class="t-m" x="1055" y="50" text-anchor="middle">3 LENSES</text><text class="t-m" x="1055" y="64" text-anchor="middle">UNTIL DRY</text>
+<text class="t-h" x="865" y="286" text-anchor="middle" style="font-size:15px">ship</text>
+<text class="t-h" x="960" y="286" text-anchor="middle" style="font-size:15px">solid</text>
+<text class="t-h" x="1055" y="286" text-anchor="middle" style="font-size:15px">hardened</text>
+</svg>
+<svg class="v-n nv" viewBox="0 0 400 656" role="img" aria-label="The critique loop. When the author says a round is done, fresh-context critics re-derive, refute and simplify it. Every finding is adopted or rebutted in writing before the gate, and leftovers go to the operator. The bar sets the budget: ship gets one pass with one lens, solid at most two of each, hardened three lenses until a pass comes back dry.">
+<defs><marker id="n6" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--agent)"/></marker></defs>
+<g class="s-arc">
+<path d="M200 96C200 124 88 118 88 144" marker-end="url(#n6)"/><path d="M200 96V144" marker-end="url(#n6)"/><path d="M200 96C200 124 312 118 312 144" marker-end="url(#n6)"/>
+<path d="M88 204C88 236 200 232 200 262"/><path d="M200 204V262" marker-end="url(#n6)"/><path d="M312 204C312 236 200 232 200 262"/>
+<path d="M200 332V386" marker-end="url(#n6)"/>
+<path class="s-dash" d="M290 299H374q12 0 12-12V75q0-12-12-12H297" marker-end="url(#n6)"/>
+</g>
+<rect class="s-node" x="110" y="30" width="180" height="66" rx="10"/><text class="t-h" x="200" y="58" text-anchor="middle">Round doc</text><text class="t-s" x="200" y="78" text-anchor="middle">author says it is done</text>
+<text class="t-s" x="298" y="20">another pass,</text><text class="t-s" x="298" y="36">while the bar</text><text class="t-s" x="298" y="52">allows</text>
+<rect class="s-blue" x="36" y="150" width="104" height="54" rx="27"/><text class="t-h" x="88" y="174" text-anchor="middle" style="font-size:15px">re-derive</text><text class="t-s" x="88" y="191" text-anchor="middle" style="font-size:12px">fresh context</text>
+<rect class="s-blue" x="148" y="150" width="104" height="54" rx="27"/><text class="t-h" x="200" y="174" text-anchor="middle" style="font-size:15px">refute</text><text class="t-s" x="200" y="191" text-anchor="middle" style="font-size:12px">fresh context</text>
+<rect class="s-blue" x="260" y="150" width="104" height="54" rx="27"/><text class="t-h" x="312" y="174" text-anchor="middle" style="font-size:15px">simplify</text><text class="t-s" x="312" y="191" text-anchor="middle" style="font-size:12px">fresh context</text>
+<rect class="s-node" x="110" y="266" width="180" height="66" rx="10"/><text class="t-h" x="200" y="294" text-anchor="middle">Every finding</text><text class="t-s" x="200" y="314" text-anchor="middle">answered in writing</text>
+<rect class="s-chip" x="110" y="342" width="84" height="24" rx="12"/><text class="t-m" x="152" y="358" text-anchor="middle">ADOPT</text>
+<rect class="s-chip" x="206" y="342" width="84" height="24" rx="12"/><text class="t-m" x="248" y="358" text-anchor="middle">REBUT</text>
+<use href="#i-key" x="185" y="390" width="30" height="30"/>
+<text class="t-s" x="226" y="402">Leftovers go to the gate</text><text class="t-s" x="226" y="419">as open findings</text>
+<text class="t-m t-mut" x="16" y="470">THE BAR SETS THE BUDGET</text>
+<path class="s-rule" d="M16 622H384"/>
+<rect class="f-blue" x="40" y="572" width="90" height="50" rx="4" opacity=".4"/>
+<rect class="f-blue" x="155" y="527" width="90" height="95" rx="4" opacity=".7"/>
+<rect class="f-blue" x="270" y="482" width="90" height="140" rx="4"/>
+<text class="t-m" x="85" y="552" text-anchor="middle">1 PASS</text><text class="t-m" x="85" y="566" text-anchor="middle">1 LENS</text>
+<text class="t-m" x="200" y="507" text-anchor="middle">≤ 2 PASSES</text><text class="t-m" x="200" y="521" text-anchor="middle">≤ 2 LENSES</text>
+<text class="t-m" x="315" y="462" text-anchor="middle">3 LENSES</text><text class="t-m" x="315" y="476" text-anchor="middle">UNTIL DRY</text>
+<text class="t-h" x="85" y="644" text-anchor="middle" style="font-size:15px">ship</text><text class="t-h" x="200" y="644" text-anchor="middle" style="font-size:15px">solid</text><text class="t-h" x="315" y="644" text-anchor="middle" style="font-size:15px">hardened</text>
+</svg></div>
+<figcaption><b>Fig. 7</b><span>The critique loop, bounded by the task's bar</span></figcaption>
+</figure>
+</div>
+<div class="notes">
+<div><h3>Belief starts critique</h3><p>When an author believes a round is finished, that belief starts critique. It does not end the round. A gate cannot be stamped until every finding has a written answer.</p></div>
+<div><h3>The operator rules on leftovers</h3><p>Findings left when the budget runs out go to the gate as open findings. The operator rules on them there; another critique pass does not.</p></div>
+<div><h3>Model and effort are configuration</h3><p>Each instance sets the model and reasoning effort per stage and per role in one machine-local settings file. An unknown key refuses the launch. Stages can also run on another agent CLI with <code>gc launch --cli codex</code>.</p></div>
+</div>
+</div></section>
+
+<section class="band" id="record"><div class="wrap">
+<div class="head">
+<h2>The record outlives the session</h2>
+<div><p class="lede">Every task builds a written record, committed to a private instance repository. A round directory is writable only while its round is open, and the kernel freezes it when the next one opens.</p><p class="tag">The conversation is the engine; Ground Control is the flight recorder.</p></div>
+</div>
+<div class="split" style="margin-top:0">
+<figure class="plate">
+<div class="fig bk-m"><svg class="v-w" viewBox="0 0 760 430" role="img" aria-label="Three round directories in sequence. The first two are frozen at close; the third is open and writable. Each holds round.md, a critique file, gate.md and handoff.md. Facts and decisions accumulate in two ledgers across every round, and the instance repo gets a commit at every close.">
+<defs><marker id="m7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--ink)"/></marker></defs>
+<g class="s-hair s-dash"><path d="M250 208V412"/><path d="M510 208V412"/></g>
+
+<rect class="s-node" x="20" y="50" width="200" height="176" rx="8"/><rect x="20" y="50" width="200" height="176" rx="8" fill="url(#hatch)" opacity=".16"/>
+<text class="t-m" x="34" y="76">01-plan / r1</text><use class="ic" href="#i-lock" x="190" y="61" width="18" height="18"/>
+<rect class="s-node" x="30" y="92" width="180" height="24" rx="4"/><text class="t-m" x="40" y="108">round.md</text><text class="t-s" x="202" y="108" text-anchor="end" style="font-size:11.5px">the record</text>
+<rect class="s-node" x="30" y="122" width="180" height="24" rx="4"/><text class="t-m" x="40" y="138">critique-refute.md</text>
+<rect class="s-node" x="30" y="152" width="180" height="24" rx="4"/><text class="t-m" x="40" y="168">gate.md</text><text class="t-s" x="202" y="168" text-anchor="end" style="font-size:11.5px">the conversation</text>
+<rect class="s-hot" x="30" y="182" width="180" height="24" rx="4"/><text class="t-m t-hot" x="40" y="198">handoff.md</text><text class="t-s t-hot" x="202" y="198" text-anchor="end" style="font-size:11.5px">the contract</text>
+<text class="t-s" x="120" y="246" text-anchor="middle">frozen at close</text>
+
+<rect class="s-node" x="280" y="50" width="200" height="176" rx="8"/><rect x="280" y="50" width="200" height="176" rx="8" fill="url(#hatch)" opacity=".16"/>
+<text class="t-m" x="294" y="76">03-build / r1</text><use class="ic" href="#i-lock" x="450" y="61" width="18" height="18"/>
+<rect class="s-node" x="290" y="92" width="180" height="24" rx="4"/><text class="t-m" x="300" y="108">round.md</text>
+<rect class="s-node" x="290" y="122" width="180" height="24" rx="4"/><text class="t-m" x="300" y="138">critique-refute.md</text>
+<rect class="s-node" x="290" y="152" width="180" height="24" rx="4"/><text class="t-m" x="300" y="168">gate.md</text>
+<rect class="s-hot" x="290" y="182" width="180" height="24" rx="4"/><text class="t-m t-hot" x="300" y="198">handoff.md</text>
+<text class="t-s" x="380" y="246" text-anchor="middle">frozen at close</text>
+
+<rect class="s-blue w2" x="540" y="50" width="200" height="176" rx="8"/>
+<text class="t-m" x="554" y="76">03-build / r2</text><use class="ic-ink" href="#i-pen" x="710" y="61" width="18" height="18"/>
+<rect class="s-node" x="550" y="92" width="180" height="24" rx="4"/><text class="t-m" x="560" y="108">round.md</text>
+<rect class="s-ghost" x="550" y="122" width="180" height="24" rx="4"/><text class="t-m t-mut" x="560" y="138">critique-…</text>
+<rect class="s-ghost" x="550" y="152" width="180" height="24" rx="4"/><text class="t-m t-mut" x="560" y="168">gate.md</text>
+<rect class="s-ghost" x="550" y="182" width="180" height="24" rx="4"/><text class="t-m t-mut" x="560" y="198">handoff.md</text>
+<text class="t-s" x="640" y="246" text-anchor="middle" style="fill:var(--ink)">open: writable now</text>
+
+<g class="s-ln w2"><path d="M220 194H237"/><path d="M263 194H277" marker-end="url(#m7)"/><path d="M480 194H497"/><path d="M523 194H537" marker-end="url(#m7)"/></g>
+<use href="#i-key" x="238" y="182" width="24" height="24"/><use href="#i-key" x="498" y="182" width="24" height="24"/>
+<text class="t-m" x="250" y="170" text-anchor="middle" style="font-size:9.5px;letter-spacing:0">APPROVE</text>
+<text class="t-m" x="510" y="170" text-anchor="middle" style="font-size:9.5px;letter-spacing:0">REWORK</text>
+
+<text class="t-m" x="20" y="282">shared/facts.md</text><text class="t-s" x="140" y="282">every fact once, with a status and a source</text>
+<path class="s-arc" d="M20 298H740"/>
+<g class="f-blue"><circle cx="40" cy="298" r="5"/><circle cx="76" cy="298" r="5"/><circle cx="112" cy="298" r="5"/><circle cx="152" cy="298" r="5"/><circle cx="198" cy="298" r="5"/><circle cx="302" cy="298" r="5"/><circle cx="342" cy="298" r="5"/><circle cx="388" cy="298" r="5"/><circle cx="442" cy="298" r="5"/><circle cx="572" cy="298" r="5"/><circle cx="622" cy="298" r="5"/></g>
+<text class="t-m t-mut" x="40" y="318" text-anchor="middle" style="font-size:10px">F1</text><text class="t-m t-mut" x="622" y="318" text-anchor="middle" style="font-size:10px">F11</text>
+
+<text class="t-m" x="20" y="342">shared/decisions.md</text><text class="t-s" x="168" y="342">each gate choice, citing the facts it rests on</text>
+<path class="s-ln" d="M20 358H740"/>
+<g class="f-stamp"><circle cx="236" cy="358" r="5"/><circle cx="250" cy="358" r="5"/><circle cx="496" cy="358" r="5"/><circle cx="510" cy="358" r="5"/></g>
+<text class="t-m t-mut" x="243" y="378" text-anchor="middle" style="font-size:10px">D1 D2</text><text class="t-m t-mut" x="503" y="378" text-anchor="middle" style="font-size:10px">D3 D4</text>
+
+<text class="t-m" x="20" y="400">instance repo</text><text class="t-s" x="126" y="400">record and code checkpoint, committed in lockstep at every close</text>
+<path class="s-ln w2" d="M20 414H740"/>
+<circle class="f-ink" cx="250" cy="414" r="6.5"/><circle class="f-ink" cx="510" cy="414" r="6.5"/>
+</svg>
+<svg class="v-n nv" viewBox="0 0 400 716" role="img" aria-label="Three round directories, top to bottom. The first two are frozen at close; the third is open and writable. Each holds round.md, a critique file, gate.md and handoff.md. Facts and decisions accumulate in two ledgers beside them, and the instance repo gets a commit at every close.">
+<defs><marker id="n7" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--ink)"/></marker></defs>
+<path class="s-arc" d="M270 20V580"/><path class="s-ln" d="M320 20V580"/><path class="s-ln w2" d="M370 20V580"/>
+<g class="s-hair s-dash"><path d="M128 196H370"/><path d="M128 398H370"/></g>
+<rect class="s-node" x="16" y="20" width="200" height="150" rx="8"/><rect x="16" y="20" width="200" height="150" rx="8" fill="url(#hatch)" opacity=".16"/><text class="t-m" x="30" y="44">01-plan / r1</text><text class="t-s" x="180" y="44" text-anchor="end" style="font-size:11.5px">frozen</text><use class="ic" href="#i-lock" x="186" y="30" width="18" height="18"/><rect class="s-node" x="26" y="56" width="180" height="22" rx="4"/><text class="t-m" x="36" y="71" style="font-size:11px">round.md</text><text class="t-s" x="198" y="71" text-anchor="end" style="font-size:11px">the record</text><rect class="s-node" x="26" y="83" width="180" height="22" rx="4"/><text class="t-m" x="36" y="98" style="font-size:11px">critique-refute.md</text><rect class="s-node" x="26" y="110" width="180" height="22" rx="4"/><text class="t-m" x="36" y="125" style="font-size:11px">gate.md</text><text class="t-s" x="198" y="125" text-anchor="end" style="font-size:11px">the conversation</text><rect class="s-hot" x="26" y="137" width="180" height="22" rx="4"/><text class="t-m t-hot" x="36" y="152" style="font-size:11px">handoff.md</text><text class="t-s t-hot" x="198" y="152" text-anchor="end" style="font-size:11px">the contract</text>
+<rect class="s-node" x="16" y="222" width="200" height="150" rx="8"/><rect x="16" y="222" width="200" height="150" rx="8" fill="url(#hatch)" opacity=".16"/><text class="t-m" x="30" y="246">03-build / r1</text><text class="t-s" x="180" y="246" text-anchor="end" style="font-size:11.5px">frozen</text><use class="ic" href="#i-lock" x="186" y="232" width="18" height="18"/><rect class="s-node" x="26" y="258" width="180" height="22" rx="4"/><text class="t-m" x="36" y="273" style="font-size:11px">round.md</text><rect class="s-node" x="26" y="285" width="180" height="22" rx="4"/><text class="t-m" x="36" y="300" style="font-size:11px">critique-refute.md</text><rect class="s-node" x="26" y="312" width="180" height="22" rx="4"/><text class="t-m" x="36" y="327" style="font-size:11px">gate.md</text><rect class="s-hot" x="26" y="339" width="180" height="22" rx="4"/><text class="t-m t-hot" x="36" y="354" style="font-size:11px">handoff.md</text>
+<rect class="s-blue w2" x="16" y="424" width="200" height="150" rx="8"/><text class="t-m" x="30" y="448">03-build / r2</text><text class="t-s" x="180" y="448" text-anchor="end" style="font-size:11.5px;fill:var(--ink)">open</text><use class="ic-ink" href="#i-pen" x="186" y="434" width="18" height="18"/><rect class="s-node" x="26" y="460" width="180" height="22" rx="4"/><text class="t-m" x="36" y="475" style="font-size:11px">round.md</text><rect class="s-ghost" x="26" y="487" width="180" height="22" rx="4"/><text class="t-m t-mut" x="36" y="502" style="font-size:11px">critique-…</text><rect class="s-ghost" x="26" y="514" width="180" height="22" rx="4"/><text class="t-m t-mut" x="36" y="529" style="font-size:11px">gate.md</text><rect class="s-ghost" x="26" y="541" width="180" height="22" rx="4"/><text class="t-m t-mut" x="36" y="556" style="font-size:11px">handoff.md</text>
+<g class="s-ln w2"><path d="M116 170V182"/><path d="M116 208V216" marker-end="url(#n7)"/><path d="M116 372V384"/><path d="M116 410V418" marker-end="url(#n7)"/></g>
+<use href="#i-key" x="104" y="184" width="24" height="24"/><use href="#i-key" x="104" y="386" width="24" height="24"/>
+<text class="t-m" x="94" y="200" text-anchor="end" style="font-size:10px;letter-spacing:0">APPROVE</text><text class="t-m" x="94" y="402" text-anchor="end" style="font-size:10px;letter-spacing:0">REWORK</text>
+<g class="f-blue"><circle cx="270" cy="44" r="5"/><circle cx="270" cy="70" r="5"/><circle cx="270" cy="96" r="5"/><circle cx="270" cy="122" r="5"/><circle cx="270" cy="150" r="5"/><circle cx="270" cy="250" r="5"/><circle cx="270" cy="280" r="5"/><circle cx="270" cy="310" r="5"/><circle cx="270" cy="345" r="5"/><circle cx="270" cy="450" r="5"/><circle cx="270" cy="490" r="5"/></g>
+<g class="f-stamp"><circle cx="320" cy="189" r="5"/><circle cx="320" cy="203" r="5"/><circle cx="320" cy="391" r="5"/><circle cx="320" cy="405" r="5"/></g>
+<circle class="f-ink" cx="370" cy="196" r="6.5"/><circle class="f-ink" cx="370" cy="398" r="6.5"/>
+<circle class="f-blue" cx="22" cy="606" r="5"/><text class="t-m" x="36" y="610">shared/facts.md</text><text class="t-s" x="36" y="627">every fact once, with a status and a source</text>
+<circle class="f-stamp" cx="22" cy="646" r="5"/><text class="t-m" x="36" y="650">shared/decisions.md</text><text class="t-s" x="36" y="667">each gate choice, citing the facts it rests on</text>
+<circle class="f-ink" cx="22" cy="686" r="6"/><text class="t-m" x="36" y="690">instance repo</text><text class="t-s" x="36" y="707">record + code checkpoint at every close</text>
+</svg></div>
+<figcaption><b>Fig. 8</b><span>Rounds freeze; the ledgers and the commit history run through them</span></figcaption>
+</figure>
+
+<div class="side">
+<figure class="plate">
+<pre class="tree"><code>tasks/&lt;task&gt;/
+  state.yaml            <span class="c">stage, gates, route, bar</span>
+  shared/
+    <b>facts.md</b>            <span class="c">F1, F2, …</span>
+    <b>decisions.md</b>        <span class="c">D1, D2, …</span>
+    backlog-candidates/ <span class="c">out-of-scope ideas</span>
+    proposals/          <span class="c">governance edits</span>
+  stages/
+    01-plan/rounds/r1/
+      round.md          <span class="c">the record</span>
+      critique-refute.md
+      gate.md           <span class="c">the conversation</span>
+      <b>handoff.md</b>        <span class="c">the contract</span>
+    01-plan.md          <span class="c">promoted on approve</span></code></pre>
+<figcaption><b>Fig. 9</b><span>One task on disk</span></figcaption>
+</figure>
+<div><h3>The handoff is the contract</h3><p>The round doc is the full record, dropped options included. The gate doc quotes the operator verbatim. The handoff is the only thing the next stage must read.</p></div>
+<div><h3>Out-of-scope ideas are kept</h3><p>They are not acted on. Each is drafted as a backlog item while the context is fresh, then published or discarded at the gate.</p></div>
+</div>
+</div>
+</div></section>
+
+<section class="band tintband"><div class="wrap">
+<div class="split even" style="margin-top:0">
+<div class="side">
+<h2 style="font-size:clamp(26px,3vw,38px)">Witness sessions</h2>
+<figure class="plate">
+<div class="fig bk-s"><svg class="v-w" viewBox="0 0 520 170" role="img" aria-label="When a round closes its transcript is frozen. The next round's worker forks it into a witness that has no tools and only testifies, asks it questions and gets answers.">
+<defs><marker id="m8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--ink)"/></marker></defs>
+<rect class="s-node" x="6" y="40" width="146" height="90" rx="8"/><rect x="6" y="40" width="146" height="90" rx="8" fill="url(#hatch)" opacity=".16"/>
+<use class="ic" href="#i-lock" x="126" y="48" width="18" height="18"/>
+<text class="t-h" x="79" y="88" text-anchor="middle" style="font-size:14.5px">Frozen transcript</text><text class="t-s" x="79" y="108" text-anchor="middle">of the closed round</text>
+<path class="s-ln w2 s-dash" d="M152 85H196" marker-end="url(#m8)"/><text class="t-m t-mut" x="175" y="76" text-anchor="middle" style="font-size:10px">FORK</text>
+<rect class="s-blue s-dash" x="200" y="40" width="140" height="90" rx="8"/>
+<text class="t-h" x="270" y="88" text-anchor="middle" style="font-size:14.5px">Witness</text><text class="t-s" x="270" y="108" text-anchor="middle">no tools · testifies only</text>
+<path class="s-ln w2" d="M406 70H346" marker-end="url(#m8)"/><path class="s-ln w2" d="M342 102H402" marker-end="url(#m8)"/>
+<text class="t-m t-mut" x="375" y="61" text-anchor="middle" style="font-size:10px;letter-spacing:0">asks</text><text class="t-m t-mut" x="375" y="120" text-anchor="middle" style="font-size:10px;letter-spacing:0">answers</text>
+<rect class="s-solid" x="408" y="40" width="106" height="90" rx="8"/>
+<text class="t-h t-on" x="461" y="88" text-anchor="middle" style="font-size:14.5px">Next worker</text><text class="t-s t-on" x="461" y="108" text-anchor="middle">the new round</text>
+</svg>
+<svg class="v-n nv sm" viewBox="0 0 300 316" role="img" aria-label="When a round closes its transcript is frozen. The next worker forks it into a witness that has no tools and only testifies, asks it questions and gets answers.">
+<defs><marker id="n9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--ink)"/></marker></defs>
+<rect class="s-node" x="40" y="10" width="220" height="70" rx="8"/><rect x="40" y="10" width="220" height="70" rx="8" fill="url(#hatch)" opacity=".16"/>
+<use class="ic" href="#i-lock" x="232" y="18" width="18" height="18"/>
+<text class="t-h" x="150" y="42" text-anchor="middle" style="font-size:15px">Frozen transcript</text><text class="t-s" x="150" y="62" text-anchor="middle">of the closed round</text>
+<path class="s-ln w2 s-dash" d="M150 80V110" marker-end="url(#n9)"/><text class="t-m t-mut" x="160" y="100" style="font-size:10px">FORK</text>
+<rect class="s-blue s-dash" x="40" y="116" width="220" height="70" rx="8"/>
+<text class="t-h" x="150" y="148" text-anchor="middle" style="font-size:15px">Witness</text><text class="t-s" x="150" y="168" text-anchor="middle">no tools · testifies only</text>
+<path class="s-ln w2" d="M120 234V194" marker-end="url(#n9)"/><path class="s-ln w2" d="M180 188V228" marker-end="url(#n9)"/>
+<text class="t-m t-mut" x="112" y="216" text-anchor="end" style="font-size:10.5px;letter-spacing:0">asks</text><text class="t-m t-mut" x="188" y="216" style="font-size:10.5px;letter-spacing:0">answers</text>
+<rect class="s-solid" x="40" y="236" width="220" height="70" rx="8"/>
+<text class="t-h t-on" x="150" y="268" text-anchor="middle" style="font-size:15px">Next worker</text><text class="t-s t-on" x="150" y="288" text-anchor="middle">the new round</text>
+</svg></div>
+<figcaption><b>Fig. 10</b><span>Ask the author; don't guess</span></figcaption>
+</figure>
+<p class="muted" style="font-size:16px">The next round's worker can ask whether a criterion is a hard requirement or a preference, and what was left open on purpose. The frozen documents outrank the witness, and any fact it states is re-verified before it enters the ledger.</p>
+</div>
+<div class="side">
+<h2 style="font-size:clamp(26px,3vw,38px)">Template and instances</h2>
+<figure class="plate">
+<div class="fig bk-s"><svg class="v-w" viewBox="0 0 520 170" role="img" aria-label="The public template holds the engine: constitution, stage skills, the gc CLI, images and tests. You clone it as a private instance holding your domains, projects and tasks. Engine updates arrive with gc update and governance changes arrive as proposals.">
+<defs><marker id="m9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--ink)"/></marker></defs>
+<rect class="s-node" x="14" y="24" width="178" height="124" rx="8"/>
+<text class="t-m t-mut" x="28" y="48">PUBLIC</text>
+<text class="t-h" x="28" y="74">Template</text>
+<text class="t-s" x="28" y="96">constitution · stage skills</text><text class="t-s" x="28" y="113">gc CLI · images · tests</text><text class="t-s" x="28" y="130">no domains</text>
+<g class="s-ln w2"><path d="M192 56H322" marker-end="url(#m9)"/><path d="M192 90H322" marker-end="url(#m9)"/><path d="M192 124H322" marker-end="url(#m9)"/></g>
+<text class="t-m" x="257" y="48" text-anchor="middle" style="font-size:10.5px">git clone</text>
+<text class="t-m" x="257" y="82" text-anchor="middle" style="font-size:10.5px">gc update</text>
+<text class="t-m" x="257" y="116" text-anchor="middle" style="font-size:10.5px">proposals</text>
+<rect class="s-solid" x="328" y="24" width="178" height="124" rx="8"/>
+<text class="t-m t-on" x="342" y="48">PRIVATE</text>
+<text class="t-h t-on" x="342" y="74">Your instance</text>
+<text class="t-s t-on" x="342" y="96">domains · projects · tasks</text><text class="t-s t-on" x="342" y="113">the written record</text>
+</svg>
+<svg class="v-n nv sm" viewBox="0 0 300 300" role="img" aria-label="The public template holds the engine: constitution, stage skills, the gc CLI, images and tests. You clone it as a private instance holding your domains, projects and tasks. Engine updates arrive with gc update and governance changes as proposals.">
+<defs><marker id="n10" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--ink)"/></marker></defs>
+<rect class="s-node" x="30" y="10" width="240" height="112" rx="8"/>
+<text class="t-m t-mut" x="44" y="32">PUBLIC</text><text class="t-h" x="44" y="56">Template</text>
+<text class="t-s" x="44" y="77">constitution · stage skills</text><text class="t-s" x="44" y="94">gc CLI · images · tests</text><text class="t-s" x="44" y="111">no domains</text>
+<g class="s-ln w2"><path d="M46 122V189" marker-end="url(#n10)"/><path d="M136 122V189" marker-end="url(#n10)"/><path d="M226 122V189" marker-end="url(#n10)"/></g>
+<text class="t-m" x="54" y="160" style="font-size:10.5px;letter-spacing:0">git clone</text><text class="t-m" x="144" y="160" style="font-size:10.5px;letter-spacing:0">gc update</text><text class="t-m" x="234" y="160" style="font-size:10.5px;letter-spacing:0">proposals</text>
+<rect class="s-solid" x="30" y="196" width="240" height="94" rx="8"/>
+<text class="t-m t-on" x="44" y="218">PRIVATE</text><text class="t-h t-on" x="44" y="242">Your instance</text>
+<text class="t-s t-on" x="44" y="263">domains · projects · tasks</text><text class="t-s t-on" x="44" y="280">the written record</text>
+</svg></div>
+<figcaption><b>Fig. 11</b><span>One engine upstream, your work downstream</span></figcaption>
+</figure>
+<div>
+<p class="muted" style="font-size:16px">Context loads in scope order, and each layer speaks only at its own scope:</p>
+<ol class="chain"><li><span>constitution</span></li><li><span>how you work</span></li><li><span>stage skill</span></li><li><span>domain</span></li><li><span>project</span></li><li><span>playbook</span></li><li><span>task documents</span></li></ol>
+</div>
+</div>
+</div>
+</div></section>
+
+<section class="band" id="start"><div class="wrap">
+<div class="head">
+<h2>Get started</h2>
+<p class="lede">You need Python 3.11+ with PyYAML, git with an identity, Docker Desktop running, and the Claude Code CLI on a Claude subscription. It runs on Linux, macOS, and Windows inside WSL2. Clone the template as your instance, then start Claude Code in it on <code>/gc-setup</code>: it checks the prerequisites again, walks you through the rest, and offers a throwaway trial if you just want to see it work.</p>
+</div>
+<div class="codehead"><span class="muted" style="font-size:14px">From a fresh clone to your first stage session</span><button class="btn copy" data-for="qs" id="copy-qs">Copy</button></div>
+<pre class="term" id="qs"><code>git clone https://github.com/proletesseract/ground-control.git gc-&lt;name&gt;
+cd gc-&lt;name&gt;
+git remote rename origin upstream
+
+claude '/gc-setup'
+
+<span class="c"># setup explains each step and runs it with you; at the end it gives
+# you one `gc launch` line for a separate terminal, which opens your
+# first stage and mints the token your containers run on</span></code></pre>
+<p class="fine">The full quickstart, the command reference and the launch modes are in the <a href="https://github.com/proletesseract/ground-control#quickstart">README</a>.</p>
+</div></section>
+
+<footer><div class="wrap">
+<span><b style="font:800 14px var(--display);font-stretch:118%;letter-spacing:.08em;text-transform:uppercase">Ground Control</b> <span class="muted">· built with its own pipeline</span></span>
+<a href="https://github.com/proletesseract/ground-control">github.com/proletesseract/ground-control</a>
+</div></footer>
+
+<script>
+for(const b of document.querySelectorAll('button.copy')){
+  b.addEventListener('click',async()=>{
+    const t=document.getElementById(b.dataset.for).innerText;
+    try{await navigator.clipboard.writeText(t);b.textContent='Copied'}catch(e){b.textContent='Select and copy'}
+    setTimeout(()=>b.textContent='Copy',1800);
+  });
+}
+</script>
+</body>
+</html>

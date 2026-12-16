@@ -1,0 +1,53 @@
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://gateway.example.com"
+  },
+  "model": "claude-opus-5-5[1m]",
+  "effortLevel": "high",
+  "apiKeyHelper": "security find-generic-password -s gateway-token -a $USER -w 2>/dev/null || printf %s \"$ANTHROPIC_API_KEY\"",
+  "gcStages": {
+    "scoping": {
+      "model": "claude-fable-5-2[1m]",
+      "effortLevel": "medium"
+    },
+    "design": {
+      "model": "claude-fable-5-2[1m]",
+      "effortLevel": "high",
+      "gcAgents": {
+        "critic": {
+          "effort": "xhigh"
+        }
+      }
+    },
+    "plan": {
+      "model": "claude-fable-5-2[1m]",
+      "effortLevel": "high",
+      "gcAgents": {
+        "critic": {
+          "effort": "xhigh"
+        }
+      }
+    },
+    "spike": {
+      "model": "claude-fable-5-2[1m]",
+      "effortLevel": "high",
+      "gcAgents": {
+        "critic": {
+          "effort": "xhigh"
+        }
+      }
+    },
+    "build": {
+      "model": "claude-opus-5-5[1m]",
+      "effortLevel": "high"
+    },
+    "review": {
+      "model": "claude-opus-5-5[1m]",
+      "effortLevel": "xhigh"
+    },
+    "patch": {
+      "model": "claude-opus-5-5[1m]",
+      "effortLevel": "medium"
+    }
+  }
+}

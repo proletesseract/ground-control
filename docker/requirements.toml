@@ -1,0 +1,168 @@
+# Codex managed policy for contained sessions — the twin of
+# managed-settings.json (`gc launch --cli codex`). Baked root-owned at
+# /etc/codex/requirements.toml, which Codex reads above every other layer.
+#
+# The hook stack lives HERE, as managed hooks, for two measured reasons
+# (codex 0.163): managed hooks are trusted by policy — no /hooks review in
+# a container nobody types into, no --dangerously-bypass-hook-trust on the
+# argv — and `allow_managed_hooks_only` makes Codex skip the instance's own
+# .codex/hooks.json, which is written for HOST sessions (it names a shim
+# under $HOME that does not exist here). The commands are the same bin/
+# scripts .claude/settings.json wires for claude, run through
+# claude-hook-shim (apply_patch -> per-file Edit/Write, spawn_agent ->
+# Agent, PermissionRequest -> Notification). CLAUDE_PROJECT_DIR is the
+# launcher's -e; the shim only fills it in when unset.
+#
+# The host's Codex usage guard rides here too (docker/gc-usage-guard, a
+# no-op unless `gc launch` mounted one — `.gc/settings.json`
+# "codexUsageGuard"), appended LAST in each event it needs.
+#
+# So does the host's write gate (docker/gc-write-gate, a no-op unless
+# `gc launch` mounted one — "codexWriteGate"). Its "ask" reaches the
+# operator as Codex's own approval prompt: the shim rewrites the command
+# behind /usr/local/bin/hook-ask, the [rules] prompt rule at the end of
+# this file matches it, and the launcher's container approval policy lets
+# rule prompts (and only those) through.
+#
+# Not wired, on purpose: rtk (no codex hook mode), gc-ctx-guard (host-only,
+# as in .claude/settings.json), gc-dispatch-hook (Codex spawn_agent carries
+# no model/isolation field to strip).
+allow_managed_hooks_only = true
+# Updates arrive as image rebuilds (root-owned npm prefix), never from inside.
+check_for_update_on_startup = false
+
+# H4 (round freeze) in-container, exactly as .claude/settings.json runs it:
+# freeze-only, because the mounts enforce every other zone rule.
+[[hooks.PreToolUse]]
+matcher = "Bash|apply_patch|Edit|Write"
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "claude-hook-shim -- sh -c 'GC_HOOK_MODE=freeze-only exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-hook'"
+timeout = 30
+
+# The write gate: a command it asks about is rewritten behind hook-ask, so
+# it runs only once the operator approves the prompt.
+[[hooks.PreToolUse]]
+matcher = "Bash"
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "gc-write-gate"
+timeout = 30
+
+# The usage guard: once a limit trips, every tool call is denied, and the
+# third deny interrupts the turn through this container's own app-server
+# daemon (its socket resolves into the container's /tmp).
+[[hooks.PreToolUse]]
+matcher = ".*"
+[[hooks.PreToolUse.hooks]]
+type = "command"
+command = "gc-usage-guard"
+timeout = 15
+
+[[hooks.PostToolUse]]
+matcher = ".*"
+[[hooks.PostToolUse.hooks]]
+type = "command"
+command = "claude-hook-shim -- sh -c 'exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-tab-status tool'"
+timeout = 10
+
+[[hooks.PostToolUse]]
+matcher = ".*"
+[[hooks.PostToolUse.hooks]]
+type = "command"
+command = "gc-usage-guard"
+timeout = 15
+
+# The thread id for the launcher (gc-codex-session), then the tab dot.
+[[hooks.SessionStart]]
+[[hooks.SessionStart.hooks]]
+type = "command"
+command = "gc-codex-session"
+timeout = 10
+[[hooks.SessionStart.hooks]]
+type = "command"
+command = "claude-hook-shim -- sh -c 'exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-tab-status start'"
+timeout = 10
+
+# After an auto-compaction: re-anchor the session in its task's files.
+[[hooks.SessionStart]]
+matcher = "compact"
+[[hooks.SessionStart.hooks]]
+type = "command"
+command = "claude-hook-shim -- sh -c 'exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-rehydrate'"
+timeout = 30
+
+# The usage guard's heartbeat: the host flags a container that never reports.
+[[hooks.SessionStart]]
+[[hooks.SessionStart.hooks]]
+type = "command"
+command = "gc-usage-guard"
+timeout = 15
+
+[[hooks.UserPromptSubmit]]
+[[hooks.UserPromptSubmit.hooks]]
+type = "command"
+command = "claude-hook-shim -- sh -c 'exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-tab-status prompt'"
+timeout = 10
+[[hooks.UserPromptSubmit.hooks]]
+type = "command"
+command = "claude-hook-shim -- sh -c 'exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-drop-hint'"
+timeout = 10
+
+# The usage guard: a tripped limit blocks the prompt, naming the host command.
+[[hooks.UserPromptSubmit]]
+[[hooks.UserPromptSubmit.hooks]]
+type = "command"
+command = "gc-usage-guard"
+timeout = 15
+
+# An empty gateway reply after a tool result is retried ONCE
+# (gc-codex-empty-turn: decision "block" continues the turn; the retry's
+# stop_hook_active bounds it). Then the tab dot.
+[[hooks.Stop]]
+[[hooks.Stop.hooks]]
+type = "command"
+command = "gc-codex-empty-turn"
+timeout = 10
+[[hooks.Stop.hooks]]
+type = "command"
+command = "claude-hook-shim -- sh -c 'exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-tab-status stop'"
+timeout = 10
+
+[[hooks.PermissionRequest]]
+[[hooks.PermissionRequest.hooks]]
+type = "command"
+command = "claude-hook-shim -- sh -c 'exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-tab-status notify'"
+timeout = 10
+
+[[hooks.SubagentStart]]
+[[hooks.SubagentStart.hooks]]
+type = "command"
+command = "claude-hook-shim -- sh -c 'exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-tab-status subagent-start'"
+timeout = 10
+
+[[hooks.SubagentStop]]
+[[hooks.SubagentStop.hooks]]
+type = "command"
+command = "claude-hook-shim -- sh -c 'exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-tab-status subagent-stop'"
+timeout = 10
+
+[[hooks.SessionEnd]]
+[[hooks.SessionEnd.hooks]]
+type = "command"
+command = "claude-hook-shim -- sh -c 'exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-tab-status end'"
+timeout = 3
+
+# The prompt for a hook's "ask" (gc-write-gate above): the shim rewrites
+# the command to `/usr/local/bin/hook-ask --why '<reason>' -- <shell> -c
+# '<command>'`, and this rule makes Codex show the operator its approval prompt
+# for it, every time. Here, not in $CODEX_HOME/rules (the session's
+# writable volume): requirements rules merge over every other layer with
+# the most restrictive decision winning, so no allow rule outranks it, and
+# a prompt-rule match offers no "don't ask again" amendment. Under
+# approval_policy "never" the same rule rejects the command, so a mode
+# file that turns prompts off fails closed.
+[rules]
+prefix_rules = [
+  { pattern = [{ token = "/usr/local/bin/hook-ask" }], decision = "prompt", justification = "A hook (e.g. a write gate) wants your approval for this command; the reason follows --why." },
+]

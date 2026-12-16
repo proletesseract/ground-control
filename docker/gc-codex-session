@@ -1,0 +1,28 @@
+#!/bin/sh
+# gc-codex-session — the Codex SessionStart hook that tells `gc launch`
+# which thread it is running (docker/requirements.toml, managed).
+#
+# Codex has no `--session-id`, so the launcher cannot pre-bind a Codex
+# session the way it pre-binds claude's. Instead it mounts a per-launch
+# private directory rw at $GC_SESSION_SLOT (/run/gc-session) and waits for
+# this file: the thread id from the hook payload's `session_id`, which is
+# the rollout's id and what `codex fork` / `codex exec fork` take. Written
+# ONCE per container — a `compact` restart re-fires SessionStart with the
+# same id, and a `--resume` launch is a fresh container whose fork
+# reports its NEW id here. Silent and exit 0 on every failure: a hook that
+# blocks a session over bookkeeping would be worse than an unbound one,
+# which the launcher names on exit.
+slot="${GC_SESSION_SLOT:-}"
+if [ -z "$slot" ] || [ ! -d "$slot" ] || [ -e "$slot/session-id" ]; then
+    cat >/dev/null
+    exit 0
+fi
+id=$(python3 -c 'import json,sys
+try:
+    print(str(json.load(sys.stdin).get("session_id") or ""))
+except Exception:
+    pass' 2>/dev/null)
+[ -n "$id" ] || exit 0
+printf '%s\n' "$id" > "$slot/session-id.tmp" 2>/dev/null \
+    && mv "$slot/session-id.tmp" "$slot/session-id" 2>/dev/null
+exit 0

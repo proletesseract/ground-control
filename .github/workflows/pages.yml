@@ -1,0 +1,39 @@
+name: pages
+
+# Publishes site/ (the one-page explainer) to GitHub Pages whenever it
+# changes on main. Skips while the repository is private: the account's
+# plan has no Pages on private repos, and a Pages site would be public
+# even if it did. Once the repo is public, set Settings → Pages → Source
+# to "GitHub Actions" and re-run this workflow (or push a change to
+# site/); a workflow token cannot switch Pages on by itself.
+
+on:
+  push:
+    branches: [main]
+    paths: ["site/**", ".github/workflows/pages.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v5

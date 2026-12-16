@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""gc-rehydrate — ground a stage session in its task's files after compaction.
+
+Auto-compaction replaces the oldest turns with a summary the session cannot
+tell from its own first message. Measured over 36 compactions (2026-10-08):
+the summaries name the ledger ids and quote the operator's rulings, but only 9
+carried the witness fork id, 5 the uncommitted files and 2 the background
+work in flight — and workers almost never re-read anything afterwards
+(median zero reads before the next edit), so they carry on from the
+summary's paraphrase of the brief. The summariser's prompt is not something
+a hook can shape; what a hook CAN do is run the moment compaction finishes
+(SessionStart, source `compact`) and append ground truth read from disk
+right now, so the worker always has the same anchor whatever the summary
+kept.
+
+What it prints, bounded, in the order the stage skill's launch sequence
+reads it: where the task stands (state.yaml), the inheritance as PATHS
+(the promoted predecessor doc or brief, the ledgers, the open round's own
+record), the contract sections of the predecessor doc verbatim, the round
+doc's `## Witness consults` verbatim (the fork id lives nowhere else), the
+work repos' `git status --short`, and one instruction: re-read before the
+next edit, and treat anything that was running when compaction fired as
+unknown until checked.
+
+Silent (exit 0, no output) for every other SessionStart source, for a
+session bound to no task (a host session has ctx-guard and /handover), and
+on any failure — this must never break a session or a compaction.
+
+Usage (wired in .claude/settings.json, SessionStart matcher `compact`):
+    gc-rehydrate
+"""
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+
+# Sections of a promoted predecessor doc (or a first-round brief) that ARE
+# the contract: what the gate holds the round to. Everything else in that
+# doc stays a pointer.
+CONTRACT_HEADINGS = ("acceptance criteria", "requirements", "decisions",
+                     "out of scope")
+SECTION_LINES = 80        # per contract section, then "… truncated"
+SECTION_CHARS = 6000
+WITNESS_LINES = 60
+STATUS_LINES = 40
+TOTAL_CHARS = 20000       # the whole block; the summary itself is ~5k tokens
+
+
+def sections(text):
+    """[(heading, body)] for every `## ` heading in a markdown doc."""
+    out, head, body = [], None, []
+    for line in text.splitlines():
+        if line.startswith("## "):
+            if head is not None:
+                out.append((head, "\n".join(body).strip("\n")))
+            head, body = line[3:].strip(), []
+        elif head is not None:
+            body.append(line)
+    if head is not None:
+        out.append((head, "\n".join(body).strip("\n")))
+    return out
+
+
+def clip(body, max_lines, max_chars, path):
+    lines = body.splitlines()
+    cut = len(lines) > max_lines or len(body) > max_chars
+    if cut:
+        body = "\n".join(lines[:max_lines])[:max_chars]
+    return body + ("\n… truncated — the rest is in %s" % path if cut else "")
+
+
+def read(path):
+    try:
+        return Path(path).read_text(encoding="utf-8", errors="replace")  # host-io: task artifacts, read-only, the record this hook re-anchors on
+    except OSError:
+        return None
+
+
+def git_status(repo):
+    """`git status --short`, first lines, or a one-line reason. Read-only:
+    --no-optional-locks keeps git from touching the index, which matters
+    on a stage where the repo is mounted ro."""
+    try:
+        r = subprocess.run(["git", "-C", str(repo), "--no-optional-locks",
+                            "status", "--short"], capture_output=True,
+                           text=True, timeout=10)
+    except Exception as e:
+        return "  (git status failed: %s)" % e.__class__.__name__
+    if r.returncode != 0:
+        return "  (git status failed: %s)" % (r.stderr.strip().splitlines() or ["?"])[0]
+    lines = r.stdout.splitlines()
+    if not lines:
+        return "  (clean — nothing uncommitted)"
+    out = ["  " + l for l in lines[:STATUS_LINES]]
+    if len(lines) > STATUS_LINES:
+        out.append("  … %d more" % (len(lines) - STATUS_LINES))
+    return "\n".join(out)
+
+
+def rehydrate(payload):
+    import gclib
+    root = gclib.find_root(payload.get("cwd"))
+    if root is None:
+        return None
+    binding = gclib.load_bindings(root).get(payload.get("session_id"))
+    if not binding:
+        return None
+    task_dir = root / binding["task_dir"]
+    state = gclib.load_state(task_dir)
+    task = state.get("task") or binding.get("task")
+    stage = binding.get("stage") or state.get("stage")
+    rnd = binding.get("round") or state.get("round")
+    lane = state.get("lane") or "full"
+    stages = gclib.task_stages(state)
+
+    out = []
+    out.append("gc-rehydrate: the context was just compacted. Everything "
+               "below was read from disk NOW, not from the summary above. "
+               "The summary is a pointer; the files are the record.")
+    out.append("")
+    gates = state.get("gates") or {}
+    gate_words = []
+    for s in stages:
+        g = gates.get(s)
+        if gclib.gate_skipped(g):
+            gate_words.append("%s skipped at plan r%s" % (s, g.get("round")))
+        elif isinstance(g, dict) and g.get("approved"):
+            gate_words.append("%s approved r%s" % (s, g.get("round")))
+        elif s == stage:
+            gate_words.append("%s OPEN" % s)
+        else:
+            gate_words.append("%s —" % s)
+    where = "Where you are: task %s · stage %s" % (task, stage)
+    if rnd:
+        where += " · round %s" % rnd
+    where += " (%sbar %s). Gates: %s." % (
+        "" if lane == gclib.ROUTED_LANE else "lane %s, " % lane,
+        state.get("bar"), ", ".join(gate_words))
+    out.append(where)
+    w = state.get("witness")
+    if isinstance(w, dict) and w.get("session_id"):
+        out.append("Witness (state.yaml): %s, stage %s%s." % (
+            w["session_id"], w.get("stage"),
+            ", model %s" % w["model"] if w.get("model") else ""))
+    else:
+        out.append("Witness: none recorded in state.yaml.")
+    out.append("")
+
+    # The inheritance, as paths, launch-sequence order.
+    shared = gclib.shared_dir(task_dir)
+    inherit = []
+    pred_doc = None
+    if stage in stages:
+        i = stages.index(stage)
+        if i == 0:
+            pred_doc = task_dir / "brief.md"
+            inherit.append((pred_doc, "the brief this task started from"))
+        else:
+            # The contract of the last stage that RAN, decided by the gate
+            # stamp, never by which files exist: a skipped spike may still
+            # have a promoted doc from before a reopen (GC-014 AC6).
+            j = i - 1
+            while j > 0 and gclib.gate_skipped(gates.get(stages[j])):
+                j -= 1
+            prev = stages[j]
+            pred_doc = task_dir / "stages" / (gclib.stage_dirname(state, prev) + ".md")
+            inherit.append((pred_doc, "the promoted %s contract this round builds to" % prev))
+        if rnd and int(rnd) > 1:
+            prev_round = task_dir / "stages" / gclib.stage_dirname(state, stage) \
+                / "rounds" / ("r%d" % (int(rnd) - 1))
+            inherit.append((prev_round / "gate.md", "the previous round's gate — the rework or next-slice brief"))
+            inherit.append((prev_round / "handoff.md", "the previous round's contract"))
+    inherit.append((shared / "facts.md", "the facts ledger"))
+    inherit.append((shared / "decisions.md", "the decisions ledger"))
+    round_dir = None
+    if stage in stages and rnd:
+        round_dir = task_dir / "stages" / gclib.stage_dirname(state, stage) / ("rounds/r%s" % rnd)
+        inherit.append((round_dir / "round.md", "YOUR live record for this round"))
+    elif stage == "patch":
+        handovers = sorted((shared / "handovers").glob("*.md")) if (shared / "handovers").is_dir() else []
+        if handovers:
+            inherit.append((handovers[-1], "the newest patch handover"))
+        inherit.append((shared / "patch-log.md", "the patch log"))
+    out.append("The inheritance, in launch-sequence order. Re-read each one "
+               "BEFORE your next edit — not from the summary:")
+    for n, (p, why) in enumerate(inherit, 1):
+        note = "" if p.is_file() else "  (not on disk yet)"
+        out.append("  %d. %s  — %s%s" % (n, p, why, note))
+    if round_dir and round_dir.is_dir():
+        others = sorted(q.name for q in round_dir.iterdir()
+                        if q.is_file() and q.name != "round.md")
+        if others:
+            out.append("     also in the round dir: %s" % ", ".join(others))
+    out.append("")
+
+    # Ledger extents: how far the numbering has got, so a new F/D does not
+    # collide with one the summary did not mention.
+    for name, prefix in (("facts.md", "F"), ("decisions.md", "D")):
+        text = read(shared / name)
+        if text:
+            ids = [int(m) for m in re.findall(r"^#+\s*%s(\d+)\b" % prefix, text, re.M)]
+            if ids:
+                out.append("%s runs to %s%d." % (name, prefix, max(ids)))
+    out.append("")
+
+    # The contract itself, verbatim.
+    text = read(pred_doc) if pred_doc else None
+    if text:
+        found = [(h, b) for h, b in sections(text)
+                 if any(h.lower().startswith(k) for k in CONTRACT_HEADINGS)]
+        if found:
+            out.append("The contract, verbatim from %s:" % pred_doc)
+            for h, b in found:
+                out.append("")
+                out.append("## " + h)
+                out.append(clip(b, SECTION_LINES, SECTION_CHARS, pred_doc))
+            out.append("")
+
+    # The round doc: its shape, and the witness section verbatim.
+    if round_dir:
+        text = read(round_dir / "round.md")
+        if text:
+            secs = sections(text)
+            if secs:
+                out.append("round.md sections already written: %s."
+                           % ", ".join("## " + h for h, _ in secs))
+            for h, b in secs:
+                if h.lower().startswith("witness consults"):
+                    out.append("")
+                    out.append("## Witness consults (verbatim — the fork id to chain "
+                               "from, and what the witness already confirmed):")
+                    out.append(clip(b, WITNESS_LINES, SECTION_CHARS,
+                                    round_dir / "round.md") or "  (empty)")
+                    break
+            else:
+                out.append("round.md has no ## Witness consults section yet.")
+            out.append("")
+
+    # Work repos: what is uncommitted right now.
+    repos = gclib.task_repos(state)
+    if repos:
+        out.append("Work repo(s), uncommitted now (`git status --short`):")
+        for p, _scope in repos:
+            out.append("  %s" % p)
+            out.append(git_status(p))
+        out.append("")
+
+    out.append("Background work: anything that was running when compaction "
+               "fired — a sub-agent, a Monitor, a test or e2e run — is not in "
+               "this context. Check shared/outbox/, the task output files and "
+               "the round doc's work log before re-running or re-asking for "
+               "it. Resume from the round doc's last written section.")
+    block = "\n".join(out)
+    if len(block) > TOTAL_CHARS:
+        block = block[:TOTAL_CHARS] + "\n… truncated"
+    return block
+
+
+def main():
+    payload = json.loads(sys.stdin.read())
+    if payload.get("source") != "compact":
+        return
+    block = rehydrate(payload)
+    if not block:
+        return
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "SessionStart", "additionalContext": block}}))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        pass
+    sys.exit(0)

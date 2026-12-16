@@ -1,0 +1,17 @@
+{
+  "awsAuthRefresh": "aws sso login --profile dev",
+  "env": {
+    "CLAUDE_CODE_USE_BEDROCK": "1",
+    "AWS_PROFILE": "dev",
+    "AWS_REGION": "us-east-1"
+  },
+  "model": "us.anthropic.claude-fable-5[1m]",
+  "effortLevel": "high",
+  "gcStages": {
+    "design": { "gcAgents": { "critic": { "effort": "xhigh" } } },
+    "plan": { "gcAgents": { "critic": { "effort": "xhigh" } } },
+    "spike": { "gcAgents": { "critic": { "effort": "xhigh" } } },
+    "review": { "effortLevel": "xhigh" },
+    "patch": { "effortLevel": "medium" }
+  }
+}

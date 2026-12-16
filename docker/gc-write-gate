@@ -1,0 +1,23 @@
+#!/bin/sh
+# gc-write-gate — the managed Codex hook (docker/requirements.toml) that
+# runs the HOST's write gate in a contained session: a Claude Code
+# PreToolUse hook that answers "ask" for a command needing the operator's
+# approval (for example a write-gate.py that asks before every write to an
+# external API).
+#
+# The gate is the operator's host tool, not part of the image: `gc launch` mounts
+# it read-only at /opt/gc-write-gate/gate.py when `.gc/settings.json` names
+# one ("codexWriteGate"). It runs behind claude-hook-shim, which rewrites an
+# "ask" behind /usr/local/bin/hook-ask; the prompt rule in requirements.toml
+# matches that path, and the launcher's approval policy lets rule prompts
+# through, so the operator gets Codex's own approval prompt. With no gate mounted
+# this is a silent no-op, so an instance without one runs exactly as before.
+#
+# `python3 -I -S`: isolated, no site-packages — the gate is stdlib only,
+# and nothing on the session's PYTHONPATH can slow or replace it.
+g=/opt/gc-write-gate/gate.py
+if [ ! -f "$g" ]; then
+    cat >/dev/null
+    exit 0
+fi
+exec claude-hook-shim --ask-wrapper /usr/local/bin/hook-ask -- python3 -I -S "$g"

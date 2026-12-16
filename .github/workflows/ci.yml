@@ -1,0 +1,43 @@
+name: tests
+
+# Runs the engine's test matrix and the two small suites on every push (any
+# branch) and pull request. The UI suites (`ui/`) are not run here.
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    # A hosted VM, never a `container:` job: under /.dockerenv the
+    # ctx-guard hook goes silent and nine of its checks cannot pass.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"   # the documented floor
+
+      - name: Install PyYAML
+        run: python -m pip install pyyaml
+
+      # The matrix needs a git identity from CONFIG. GIT_AUTHOR_* or
+      # GIT_COMMITTER_* env vars outrank a fixture's broken-config
+      # injection and turn four checks red.
+      - name: Git identity (config file)
+        run: |
+          printf '[user]\n\tname = CI\n\temail = ci@example.invalid\n' > "$RUNNER_TEMP/gitconfig"
+          echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/gitconfig" >> "$GITHUB_ENV"
+
+      - name: Test matrix
+        run: python tests/test_matrix.py
+
+      - name: Hook shim
+        run: python tests/test_hook_shim.py
+
+      - name: rtk wrapper
+        run: python tests/test_rtk_wrapper.py

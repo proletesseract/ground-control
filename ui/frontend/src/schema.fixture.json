@@ -1,0 +1,99 @@
+{
+  "fields": {
+    "required": [
+      "status"
+    ],
+    "recommended": [
+      "priority",
+      "lane"
+    ],
+    "optional": [
+      "spawned_by",
+      "related",
+      "ticket",
+      "branch",
+      "created",
+      "epic",
+      "bar",
+      "order",
+      "readiness",
+      "promoted_to",
+      "superseded_by"
+    ]
+  },
+  "enums": {
+    "status": [
+      "open",
+      "promoted",
+      "superseded",
+      "resolved",
+      "dropped"
+    ],
+    "lane": [
+      "full",
+      "small",
+      "patch"
+    ],
+    "bar": [
+      "ship",
+      "solid",
+      "hardened"
+    ],
+    "readiness": [
+      "draft",
+      "ready"
+    ]
+  },
+  "bands": [
+    "high",
+    "medium",
+    "low",
+    "other"
+  ],
+  "priority_bands": [
+    "high",
+    "medium",
+    "low"
+  ],
+  "other_band": "other",
+  "readiness_default": "draft",
+  "terminal_statuses": [
+    "superseded",
+    "resolved",
+    "dropped",
+    "done"
+  ],
+  "pointer_fields": {
+    "promoted": "promoted_to",
+    "superseded": "superseded_by"
+  },
+  "ui_written_statuses": [
+    "open",
+    "resolved",
+    "dropped"
+  ],
+  "editable_fields": [
+    "priority",
+    "lane",
+    "spawned_by",
+    "related",
+    "ticket",
+    "branch",
+    "created",
+    "epic",
+    "bar",
+    "readiness"
+  ],
+  "lifecycle_actions": {
+    "dropped": [
+      "revive"
+    ],
+    "open": [
+      "drop",
+      "resolve"
+    ]
+  },
+  "rankable_statuses": [
+    "open"
+  ]
+}

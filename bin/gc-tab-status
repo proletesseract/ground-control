@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""gc-tab-status — a coloured dot on the terminal tab: is this session busy?
+
+  🟢 <name>   the main agent is working
+  🟠 <name>   the main agent has stopped, subagents are still running
+  🔴 <name>   everything has stopped — the session is waiting for you
+              (also shown while a permission prompt or question — the main
+              agent's or a subagent's — waits for an answer)
+
+<name> is the session's title — the hook input's session_title (SessionStart,
+UserPromptSubmit), else the transcript's latest custom-title (`gc launch
+--name`, `/rename`) or ai-title, else the folder — so the ticket number
+stays readable. The dot never times out and never
+clears on focus; it changes only when the session's state does.
+
+Claude Code's own title (◐/◑ working, ✳ idle — hardcoded glyphs) is turned
+off by CLAUDE_CODE_DISABLE_TERMINAL_TITLE in settings.json's env, or the
+two would fight over the tab.
+
+Usage (wired in .claude/settings.json):  gc-tab-status <event>
+  start          SessionStart      🔴, forget subagents of a previous run
+  prompt         UserPromptSubmit  🟢
+  tool           PostToolUse       🟢 on a main-chain tool call (e.g. a
+                                   task-notification turn); ANY tool call,
+                                   a subagent's included, ends a prompt
+  notify         Notification      🔴 while a prompt/question waits
+  stop           Stop              🟠 if subagents run, else 🔴
+  subagent-start SubagentStart     count the subagent in
+  subagent-stop  SubagentStop      count it out; 🟠 -> 🔴 on the last one
+  end            SessionEnd        clear the title
+
+Runs on the host AND in containers. Hooks run with no controlling terminal,
+so /dev/tty is useless: the title goes to the tty of the nearest ancestor
+process that has one (claude itself — pid 1 in a container). The OSC 0
+sequence sets tab and window title, which every mainstream terminal honours
+(VS Code needs terminal.integrated.tabs.title = ${sequence}; tmux needs
+set-titles on). No tty found (desktop app, IDE, `claude -p`) = silent.
+Off: GC_TAB_STATUS=off. Every failure path exits 0 silently — this must
+never break a session. State lives in ~/.claude/tab-status/.
+"""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+WORKING, WAITING, IDLE = "\U0001F7E2", "\U0001F7E0", "\U0001F534"  # 🟢 🟠 🔴
+TAIL_BYTES = 2_000_000
+# Notifications that mean "blocked until the human answers". The rest
+# (idle_prompt, agent_completed, auth_success, ...) change nothing here.
+ASKING = {None, "permission_prompt", "worker_permission_prompt", "elicitation_dialog",
+          "elicitation_url_dialog", "agent_needs_input"}
+MAX_NAME = 80
+
+STATE_DIR = Path.home() / ".claude" / "tab-status"
+
+
+def state_path(session_id):
+    return STATE_DIR / ("%s.json" % (session_id or "unknown"))
+
+
+def load_state(session_id):
+    try:
+        st = json.loads(state_path(session_id).read_text())  # host-io: own state under ~/.claude/tab-status
+    except Exception:
+        st = {}
+    return {"agents": list(st.get("agents") or []), "main": st.get("main") or "idle",
+            "name": st.get("name"), "titled": st.get("titled"), "shown": st.get("shown"),
+            "asking": bool(st.get("asking"))}
+
+
+def save_state(session_id, st):
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        state_path(session_id).write_text(json.dumps(st))  # host-io: own state under ~/.claude/tab-status
+    except Exception:
+        pass
+
+
+def title_from(lines):
+    """The latest custom-title (gc launch --name, /rename) wins over the
+    latest ai-title; Claude re-appends both often, so a tail finds them."""
+    custom = ai = None
+    for line in lines:
+        if '"custom-title"' in line or '"ai-title"' in line:
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            if d.get("type") == "custom-title" and d.get("customTitle"):
+                custom = d["customTitle"]
+            elif d.get("type") == "ai-title" and d.get("aiTitle"):
+                ai = d["aiTitle"]
+    return custom or ai
+
+
+def session_name(data, st):
+    # The harness's own session_title is the freshest; it rides only some
+    # events, so keep it and let it outrank the transcript until replaced.
+    if data.get("session_title"):
+        st["titled"] = data["session_title"]
+    if st.get("titled"):
+        return st["titled"][:MAX_NAME]
+    try:
+        with open(data.get("transcript_path") or "", "rb") as f:  # host-io: Claude Code's own transcript, path supplied by the harness
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - TAIL_BYTES))
+            name = title_from(f.read().decode("utf-8", "ignore").splitlines())
+    except Exception:
+        name = None
+    name = name or st.get("name") or Path(data.get("cwd") or ".").name
+    st["name"] = name
+    return name[:MAX_NAME]
+
+
+def find_tty():
+    """The tty of the nearest ancestor with one. Hooks are started detached
+    from the terminal (open('/dev/tty') fails), but claude still owns it."""
+    override = os.environ.get("GC_TAB_STATUS_TTY")
+    if override:
+        return override
+    pid = os.getpid()
+    for _ in range(12):
+        try:
+            out = subprocess.run(["ps", "-o", "ppid=,tty=", "-p", str(pid)],
+                                 capture_output=True, text=True, timeout=2).stdout.split()
+        except Exception:
+            return None
+        if len(out) < 2:
+            return None
+        ppid, tty = out[0], out[1]
+        if tty not in ("?", "??", "-"):
+            return tty if tty.startswith("/") else "/dev/" + tty
+        if pid == 1 or not ppid.isdigit():
+            return None
+        pid = int(ppid)
+    return None
+
+
+def show(data, st, dot):
+    """Write `<dot> <name>` (or clear the title when dot is None). Skipped
+    when nothing changed, so PostToolUse costs nothing mid-turn."""
+    text = "" if dot is None else "%s %s" % (dot, session_name(data, st))
+    if text == st.get("shown"):
+        return
+    tty = find_tty()
+    if not tty:
+        return
+    text = "".join(c for c in text if c >= " " and c != "\x7f")
+    try:
+        with open(tty, "w") as f:  # host-io: the session's own terminal, found from the process tree
+            f.write("\033]0;%s\007" % text)
+        st["shown"] = text
+    except Exception:
+        pass
+
+
+def settled(st):
+    return WAITING if st["agents"] else IDLE
+
+
+def current(st):
+    return WORKING if st["main"] == "working" else settled(st)
+
+
+def on_event(event, data):
+    sid = data.get("session_id")
+    st = load_state(sid)
+    agent = data.get("agent_id")
+    if event == "start":
+        if data.get("source") in ("startup", "resume"):
+            st["agents"] = []
+        st["main"], st["shown"], st["asking"] = "idle", None, False
+        show(data, st, settled(st))
+    elif event == "prompt":
+        st["main"], st["asking"] = "working", False
+        show(data, st, WORKING)
+    elif event == "tool":
+        # Any tool call after a prompt means it was answered — whoever made
+        # it. A subagent's call says nothing else about the main chain.
+        if agent and not st["asking"]:
+            return
+        if not agent:
+            if (st["main"] == "working" and not st["asking"]
+                    and (st["shown"] or "").startswith(WORKING)):
+                return  # the common case: mid-turn, already green, no I/O at all
+            st["main"] = "working"
+        st["asking"] = False
+        show(data, st, current(st))
+    elif event == "notify":
+        if data.get("notification_type") not in ASKING:
+            return
+        st["asking"] = True
+        show(data, st, IDLE)
+    elif event == "stop":
+        st["main"], st["asking"] = "idle", False
+        show(data, st, settled(st))
+    elif event == "subagent-start":
+        if agent and agent not in st["agents"]:
+            st["agents"].append(agent)
+        if st["main"] == "idle":  # launched from a turn that has since ended
+            show(data, st, WAITING)
+    elif event == "subagent-stop":
+        if agent in st["agents"]:
+            st["agents"].remove(agent)
+        if st["asking"] or st["main"] == "idle":
+            st["asking"] = False
+            show(data, st, current(st))
+    elif event == "end":
+        show(data, st, None)
+        try:
+            state_path(sid).unlink()  # host-io: own state under ~/.claude/tab-status
+        except Exception:
+            pass
+        return
+    save_state(sid, st)
+
+
+def main():
+    event = sys.argv[1] if len(sys.argv) > 1 else ""
+    if os.environ.get("GC_TAB_STATUS", "").lower() == "off":
+        sys.exit(0)
+    try:
+        data = json.loads(sys.stdin.read() or "{}")
+    except Exception:
+        data = {}
+    try:
+        on_event(event, data)
+    except Exception:
+        pass
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

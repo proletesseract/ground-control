@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Launch Claude Code from a Ground Control instance in a named auth "mode".
+#
+# A mode is just a name that maps to .claude/settings.<mode>.json. Add as many
+# as you like (settings.bedrock.json, settings.subscription.json, ...); each
+# holds that mode's env + model. settings.local.json holds shared permissions
+# and loads in every mode. All of these are machine-local (git-ignored); the
+# repo ships .example templates, not live config.
+#
+#   ./bin/gc-launch                      Use the resolved default mode.
+#   ./bin/gc-launch --mode <name> [args] Force a mode (flag must come first);
+#                                        remaining args pass through to claude.
+#
+# Mode resolution, highest priority first:
+#   1. --mode <name> flag
+#   2. GC_AUTH_MODE env var
+#   3. .gc/settings.json  "launchMode"   (this instance's default, git-ignored)
+#   4. built-in default: subscription
+#
+# The launcher first CLEARS ambient auth env (e.g. CLAUDE_CODE_USE_BEDROCK /
+# AWS_PROFILE exported from ~/.zshrc, or ANTHROPIC_BASE_URL injected by the
+# Claude Desktop app) so the chosen mode's settings file is the only thing that
+# decides the provider and billing. The mode's "env" block is then applied: a
+# Bedrock mode re-enables Bedrock; a subscription mode leaves it off, so Claude
+# Code falls back to the `claude login` OAuth account (and will prompt for login
+# if none is present). If the mode declares "awsAuthRefresh", it runs first
+# (guarded by an AWS creds check) so SSO happens before the session.
+set -euo pipefail
+
+DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+MODE="subscription"
+CONFIG="$DIR/.gc/settings.json"
+if [ -f "$CONFIG" ]; then
+  FILE_MODE="$(jq -r '.launchMode // empty' "$CONFIG" 2>/dev/null || true)"
+  [ -n "$FILE_MODE" ] && MODE="$FILE_MODE"
+fi
+[ -n "${GC_AUTH_MODE:-}" ] && MODE="$GC_AUTH_MODE"
+if [ "${1:-}" = "--mode" ]; then
+  [ -n "${2:-}" ] || { echo "gc-launch: --mode requires a value" >&2; exit 1; }
+  MODE="$2"; shift 2
+fi
+
+SETTINGS="$DIR/.claude/settings.$MODE.json"
+if [ ! -f "$SETTINGS" ]; then
+  echo "gc-launch: no settings file for mode '$MODE' (expected $SETTINGS)" >&2
+  echo "Available modes:" >&2
+  for f in "$DIR"/.claude/settings.*.json; do
+    [ -e "$f" ] || continue
+    b="${f##*/settings.}"; b="${b%.json}"
+    [ "$b" = "local" ] && continue   # settings.local.json is shared, not a mode
+    echo "  - $b" >&2
+  done
+  echo "(copy a .claude/settings.<mode>.json.example to get started)" >&2
+  exit 1
+fi
+
+# Neutralize ambient auth env (e.g. exports in ~/.zshrc, or ANTHROPIC_BASE_URL
+# injected by the Claude Desktop app) so ONLY this mode's settings file decides
+# the provider and billing. Modes that want any of these re-declare them in
+# their own "env" block below. ANTHROPIC_API_KEY / ANTHROPIC_BASE_URL both force
+# metered "API Usage Billing" and would otherwise override a subscription login.
+unset CLAUDE_CODE_USE_BEDROCK AWS_PROFILE AWS_REGION AWS_DEFAULT_PROFILE \
+      ANTHROPIC_API_KEY ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN
+
+# Proactive auth refresh if the mode declares one (e.g. AWS SSO for Bedrock).
+# The command comes from the git-ignored, user-owned mode file — same trust as
+# this script — so eval'ing it is fine.
+REFRESH="$(jq -r '.awsAuthRefresh // empty' "$SETTINGS" 2>/dev/null || true)"
+if [ -n "$REFRESH" ]; then
+  PROFILE="$(jq -r '.env.AWS_PROFILE // empty' "$SETTINGS" 2>/dev/null || true)"
+  if [ -n "$PROFILE" ] && aws sts get-caller-identity --profile "$PROFILE" &>/dev/null; then
+    echo "✓ AWS credentials valid (profile: $PROFILE)"
+  else
+    echo "Refreshing auth for mode '$MODE': $REFRESH"
+    eval "$REFRESH"
+  fi
+fi
+
+# Apply the mode's declared env to the process, so the provider choice is
+# unambiguous regardless of how Claude Code reads it (belt-and-suspenders with
+# --settings, which also carries model + permissions).
+while IFS=$'\t' read -r k v; do
+  [ -n "$k" ] && export "$k=$v"
+done < <(jq -r '(.env // {}) | to_entries[] | "\(.key)\t\(.value)"' "$SETTINGS")
+
+echo "Starting Claude Code (mode: $MODE) in $PWD"
+exec claude --settings "$SETTINGS" "$@"

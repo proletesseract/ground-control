@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Global safety hook — fires in EVERY Claude Code session on this machine,
+independent of Ground Control ceremony (RT F4: bypassing the process must
+never bypass the safety net).
+
+Enforces, from all GC instances' domains/*/policy.yaml:
+  - never_touch_paths: no writes (Edit/Write/NotebookEdit or Bash) under them,
+    and no git state-changing commands targeting them
+  - never_mutate_patterns: blocked in Bash commands that look like mutating
+    HTTP calls (curl POST/PUT/PATCH/DELETE incl. long forms and implicit
+    -d POST, wget post flags, httpie verbs)
+
+Instance roots are listed in ~/.claude/gc-instances (one path per line).
+Exit 0 = allow; exit 2 + stderr = block. Fails OPEN everywhere on malformed
+input — a broken policy file degrades to partial protection but must never
+block unrelated tool calls machine-wide. Dependency-free by design (no
+PyYAML): policy.yaml is constrained to flat lists a line parser handles.
+"""
+import json
+import os
+import re
+import sys
+from pathlib import Path
+
+INSTANCES_FILE = Path.home() / ".claude" / "gc-instances"
+
+GIT_MUTATION = re.compile(
+    r"\bgit\b[^|;&]*\b(commit|push|reset|rebase|merge|cherry-pick|am|tag|"
+    r"revert|restore|clean|checkout|switch|branch|stash|filter-branch)\b")
+MUTATING_HTTP = re.compile(
+    r"(-X|--request|--method)\s*=?\s*(POST|PUT|PATCH|DELETE)", re.IGNORECASE)
+IMPLICIT_POST = re.compile(
+    r"\bcurl\b[^|;&]*(\s-(d|F)\b|--data\b|--data-\w+|--form\b|--json\b|--upload-file\b)"
+    r"|\bwget\b[^|;&]*(--post-data|--post-file|--body-data|--body-file)"
+    r"|\bhttps?\s+(POST|PUT|PATCH|DELETE)\b")
+
+
+def block(msg):
+    print(msg, file=sys.stderr)
+    sys.exit(2)
+
+
+def parse_policy_lines(text):
+    """Line-based parser for the constrained policy.yaml format (two flat
+    lists). Deliberately dependency-free and un-brickable: a malformed
+    line degrades to partial protection, NEVER to blocking unrelated
+    tool calls machine-wide (that was a self-inflicted DoS)."""
+    never_touch, never_mutate, current = [], [], None
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        if line.startswith("never_touch_paths"):
+            current = never_touch
+        elif line.startswith("never_mutate_patterns"):
+            current = never_mutate
+        elif line.strip().startswith("- ") and current is not None:
+            item = line.strip()[2:].strip().strip("\"'")
+            if item:
+                current.append(item)
+        elif not line.startswith((" ", "\t", "-")):
+            current = None  # some other top-level key
+    return never_touch, never_mutate
+
+
+def instances_file():
+    return Path(os.environ.get("GC_INSTANCES_FILE") or INSTANCES_FILE)
+
+
+def load_policies():
+    never_touch, never_mutate = [], []
+    ifile = instances_file()
+    if not ifile.is_file():
+        return never_touch, never_mutate
+    for line in ifile.read_text().splitlines():  # host-io: ~/.claude/gc-instances is the operator's machine-level config
+        root = line.strip()
+        if not root or root.startswith("#"):
+            continue
+        root = Path(os.path.expanduser(root))
+        if not root.is_dir():
+            continue
+        for pfile in root.glob("domains/*/policy.yaml"):
+            try:
+                nt, nm = parse_policy_lines(pfile.read_text())  # host-io: policy.yaml is governance (propose-only)
+            except Exception:
+                continue  # unreadable file: skip, never brick the machine
+            never_touch += [Path(os.path.expanduser(p)).resolve() for p in nt]
+            never_mutate += nm
+    return never_touch, never_mutate
+
+
+def is_under(path, ancestor):
+    try:
+        Path(path).resolve().relative_to(ancestor)
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def check_path(p, never_touch):
+    for never in never_touch:
+        if is_under(p, never):
+            block("BLOCKED (global safety): %s is under the never-touch path "
+                  "%s (domain policy). This applies in every session, not "
+                  "just Ground Control. There is no override — raise it with "
+                  "the operator." % (p, never))
+
+
+def bash_paths(command, cwd):
+    out = []
+    for tok in re.split(r"[\s;|&<>]+", command):
+        tok = tok.strip("\"'")
+        if tok.startswith("-") or not tok:
+            continue
+        if "/" in tok:
+            p = Path(os.path.expanduser(tok))
+            if not p.is_absolute():
+                p = Path(cwd) / p
+            out.append(p)
+    return out
+
+
+def main():
+    try:
+        payload = json.load(sys.stdin)
+    except Exception:
+        sys.exit(0)
+    never_touch, never_mutate = load_policies()
+    if not never_touch and not never_mutate:
+        sys.exit(0)
+
+    tool = payload.get("tool_name", "")
+    ti = payload.get("tool_input") or {}
+    cwd = payload.get("cwd") or os.getcwd()
+
+    if tool in ("Edit", "Write", "NotebookEdit"):
+        p = ti.get("file_path") or ti.get("notebook_path")
+        if p:
+            check_path(Path(p), never_touch)
+        sys.exit(0)
+
+    if tool != "Bash":
+        sys.exit(0)
+    command = ti.get("command", "")
+
+    # Mutating API/CLI calls naming a protected pattern.
+    mutating = bool(MUTATING_HTTP.search(command)
+                    or IMPLICIT_POST.search(command))
+    if mutating:
+        for pat in never_mutate:
+            if re.search(pat, command):
+                block("BLOCKED (global safety): mutating call touching '%s', "
+                      "protected by domain policy (never-mutate). Applies in "
+                      "every session. Read-only calls are fine; mutation is "
+                      "not, ever." % pat)
+
+    # Never-touch path named anywhere in a command with interpreter or
+    # write markers — catches echo "open('/never/x','w')" | python3 and
+    # bash -c 'echo > /never/x' where the path hides in a string literal.
+    if never_touch:
+        interpish = re.search(
+            r"(>>?|\btee\b|\bpython3?\b|\bnode\b|\bperl\b|\bruby\b"
+            r"|\bbash\b|\bsh\b|\bzsh\b|\bsed\s+-i|\brm\b|\bmv\b|\bcp\b)", command)
+        if interpish:
+            for never in never_touch:
+                if str(never) in command:
+                    block("BLOCKED (global safety): this command names the "
+                          "never-touch path %s and contains write/interpreter "
+                          "markers. Hands-off in every session; no override."
+                          % never)
+
+    # Writes/git into never-touch paths via bash.
+    if never_touch:
+        targets = [Path(cwd)] + bash_paths(command, cwd)
+        mC = re.search(r"-C\s+(\S+)", command)
+        if mC:
+            targets.append(Path(os.path.expanduser(mC.group(1))))
+        writeish = GIT_MUTATION.search(command) or re.search(
+            r"(>>?|\bsed\s+-i|\brm\b|\bmv\b|\bcp\b|\btee\b|\btouch\b|\bmkdir\b"
+            r"|\bln\b|\bchmod\b|\bpatch\b|\bpython3?\b|\bnode\b|\bperl\b)", command)
+        if writeish:
+            for t in targets:
+                check_path(t, never_touch)
+
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

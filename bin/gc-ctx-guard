@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""gc-ctx-guard — warn the human before auto-compaction. Hooks are HOST-only.
+
+A host session (plain `claude` at the instance root, outside the pipeline)
+has no round structure to break its work up, so a compaction can arrive
+unnoticed. This warns ONCE per level per compaction cycle and then gets out
+of the way — sometimes compacting is the right call. It never talks to the
+model: every output is a user-facing block reason, systemMessage, desktop
+notification or statusline. Container stage sessions get the statusline
+only: the hook commands in settings.json exit on /.dockerenv, and main()
+checks again for every event but `statusline` (a container has no desktop
+to notify and a stage hands off through handoff.md, but the headroom is
+still worth seeing — far easier to track than the default 5% notice).
+
+The statusline also feeds the host's usage guard when `gc launch` mounted
+it: the status line's input carries plan usage (`rate_limits`),
+so it is handed, as read, to the mounted guard's `statusline --record`
+(forward_to_usage_guard). Nothing is mounted on the host, so there it does
+nothing.
+
+Usage (wired in .claude/settings.json):  gc-ctx-guard <event>
+  prompt       UserPromptSubmit  block once per level; resending passes
+                                 (harness-delivered prompts: notify only)
+  stop         Stop              transcript warning + desktop notification
+  tool         PostToolUse       notification only, urgent level only
+  postcompact  PostCompact       re-arm the warnings (main session only)
+  statusline   statusLine        "<model> · <dir> · 142k to compact"
+
+Headroom = (effective window - RESERVE) - tokens in context, in absolute
+tokens: a percentage of a 1M window would warn 100k+ early. Effective window
+= CLAUDE_CODE_AUTO_COMPACT_WINDOW, else autoCompactWindow from the project's
+settings.local.json / settings.json / ~/.claude/settings.json, else the model
+window the statusline last saw (hook inputs carry no model window; unknown =
+silent rather than guess). RESERVE is empirical: 58 compact_boundary records
+show auto-compact firing at window - ~33k (167k/200k, 267k/300k, 967k/1M).
+
+Off switch: `CTX_GUARD=off claude`, or send the prompt `guard off` /
+`guard on` mid-session (intercepted here, the model never sees it).
+CTX_GUARD_NOTIFY=off keeps the warnings but drops desktop notifications.
+
+The same file installs user-level for non-GC folders (README). That copy
+DEFERS to a project's own bin/gc-ctx-guard, so a block never fires twice.
+Every failure path exits 0 silently — this must never break a session.
+State lives in ~/.claude/ctx-guard/, outside every instance.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+WARN = 60_000      # level 1: don't start anything big
+URGENT = 25_000    # level 2: wrap up now
+RESERVE = 33_000   # auto-compact fires at about window - RESERVE
+TAIL_BYTES = 4_000_000
+
+STATE_DIR = Path.home() / ".claude" / "ctx-guard"
+# Where `gc launch` mounts the host's usage guard (gclib.USAGE_GUARD_SCRIPT).
+USAGE_GUARD_SCRIPT = "/opt/usage-guard/usage-guard.py"
+# The most a guard may delay the status line (F8: ~45 ms warm).
+FORWARD_TIMEOUT = 1.0
+
+# Prompts the harness delivers rather than the human types: a background
+# agent's hand-back or a task notification. They are not in the input
+# history, so a block drops them for good — there is nothing to resend.
+INJECTED = re.compile(r"(Another Claude session sent a message:\s*)?"
+                      r"<\\?~?(agent-message|task-notification)\b")
+
+
+def load_json(path):
+    try:
+        return json.loads(Path(path).read_text())  # host-io: settings + own state under ~/.claude, host-only, never an agent-writable dir
+    except Exception:
+        return {}
+
+
+def state_path(session_id):
+    return STATE_DIR / ("%s.json" % (session_id or "unknown"))
+
+
+def load_state(session_id):
+    st = load_json(state_path(session_id))
+    return {"blocked": st.get("blocked", 0), "notified": st.get("notified", 0),
+            "off": bool(st.get("off")), "window": st.get("window")}
+
+
+def save_state(session_id, st):
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        state_path(session_id).write_text(json.dumps(st))  # host-io: own state under ~/.claude/ctx-guard, host-only
+    except Exception:
+        pass
+
+
+def tokens_used(transcript_path):
+    """Context size as of the last main-chain assistant message, or None
+    when unknown (no message yet, or none since the last compaction)."""
+    try:
+        with open(transcript_path, "rb") as f:  # host-io: Claude Code's own transcript, path supplied by the harness
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - TAIL_BYTES))
+            lines = f.read().decode("utf-8", "ignore").splitlines()
+    except Exception:
+        return None
+    used = None
+    for line in lines:
+        if '"compact_boundary"' in line:
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            if d.get("subtype") == "compact_boundary":
+                used = (d.get("compactMetadata") or {}).get("postTokens")
+            continue
+        if '"usage"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        if d.get("type") != "assistant" or d.get("isSidechain"):
+            continue
+        u = (d.get("message") or {}).get("usage") or {}
+        n = (u.get("input_tokens") or 0) + (u.get("cache_read_input_tokens") or 0) \
+            + (u.get("cache_creation_input_tokens") or 0)
+        if n:
+            used = n
+    return used
+
+
+def effective_window(cwd, model_window=None):
+    """None when unknown: hook inputs carry no model window, so without an
+    autoCompactWindow or a statusline-cached size (desktop app sessions have
+    neither) the guard stays silent rather than guess 200k on a 1M model."""
+    env = os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW")
+    if env and env.isdigit():
+        return int(env)
+    root = os.environ.get("CLAUDE_PROJECT_DIR") or cwd or "."
+    files = [Path(root) / ".claude" / "settings.local.json",
+             Path(root) / ".claude" / "settings.json",
+             Path.home() / ".claude" / "settings.json"]
+    for f in files:
+        w = load_json(f).get("autoCompactWindow")
+        if isinstance(w, int) and w > 0:
+            return min(w, model_window) if model_window else w
+    return model_window
+
+
+def headroom(data, model_window=None):
+    used = tokens_used(data.get("transcript_path") or "")
+    if model_window is None:  # hooks: the size the statusline last saw
+        model_window = load_state(data.get("session_id")).get("window")
+    window = effective_window(data.get("cwd"), model_window)
+    if used is None or not window:
+        return None
+    return window - RESERVE - used
+
+
+def level_of(room):
+    if room is None:
+        return 0
+    return 2 if room < URGENT else 1 if room < WARN else 0
+
+
+def fmt(n):
+    return "%dk" % round(n / 1000)
+
+
+def notify(title, text):
+    if os.environ.get("CTX_GUARD_NOTIFY", "").lower() == "off":
+        return
+    text, title = text.replace('"', "'"), title.replace('"', "'")
+    for argv in (["osascript", "-e", 'display notification "%s" with title "%s" '
+                  'sound name "Glass"' % (text, title)],
+                 ["notify-send", title, text]):
+        try:
+            subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        except Exception:
+            continue
+
+
+def where(data):
+    return Path(data.get("cwd") or ".").name
+
+
+def advice(level):
+    if level == 2:
+        return "Wrap up now: /handover (or finish the stage), or let it compact."
+    return "Not much room for a large task: consider /handover or finishing the stage first."
+
+
+def disabled(st):
+    return st["off"] or os.environ.get("CTX_GUARD", "").lower() == "off"
+
+
+def rearm(st, level):
+    # Headroom went back up (compaction, /clear): let the warnings fire again.
+    st["blocked"] = min(st["blocked"], level)
+    st["notified"] = min(st["notified"], level)
+
+
+def on_prompt(data):
+    sid = data.get("session_id")
+    st = load_state(sid)
+    prompt = (data.get("prompt") or "").strip()
+    if prompt.lower() in ("guard off", "guard on"):
+        st["off"] = prompt.lower() == "guard off"
+        save_state(sid, st)
+        print(json.dumps({"decision": "block", "reason":
+                          "ctx-guard %s for this session." % ("OFF" if st["off"] else "ON")}))
+        return
+    if disabled(st) or prompt.startswith("/"):  # never block /handover, /compact, ...
+        return
+    room = headroom(data)
+    level = level_of(room)
+    rearm(st, level)
+    if INJECTED.match(prompt):
+        # Warn without blocking; the block stays armed for the next prompt
+        # the human types.
+        if level > st["notified"]:
+            st["notified"] = level
+            msg = "~%s until auto-compact. %s" % (fmt(max(room, 0)), advice(level))
+            notify("Claude context — %s" % where(data), msg)
+            print(json.dumps({"systemMessage": "ctx-guard: " + msg}))
+        save_state(sid, st)
+        return
+    if level > st["blocked"]:
+        st["blocked"] = st["notified"] = level
+        save_state(sid, st)
+        reason = ("ctx-guard: ~%s until auto-compact. %s\n"
+                  "Resend to continue anyway (this level won't block again until after a "
+                  "compaction); send `guard off` to silence this session.\n\nYour prompt:\n%s"
+                  % (fmt(max(room, 0)), advice(level), prompt))
+        print(json.dumps({"decision": "block", "reason": reason}))
+        return
+    save_state(sid, st)
+
+
+def on_stop_or_tool(data, tool):
+    # Subagents compact on their own and are never paused: UserPromptSubmit
+    # and Stop do not fire for them, sidechain usage is skipped above, and a
+    # subagent's tool calls (hook input carries agent_id) are ignored here.
+    if data.get("agent_id"):
+        return
+    sid = data.get("session_id")
+    st = load_state(sid)
+    if disabled(st):
+        return
+    room = headroom(data)
+    level = level_of(room)
+    rearm(st, level)
+    if level > st["notified"] and (level == 2 or not tool):
+        st["notified"] = level
+        msg = "~%s until auto-compact. %s" % (fmt(max(room, 0)), advice(level))
+        notify("Claude context — %s" % where(data), msg)
+        print(json.dumps({"systemMessage": "ctx-guard: " + msg}))
+    save_state(sid, st)
+
+
+def on_postcompact(data):
+    # Re-arm from the measured level, never a blanket reset: a subagent's
+    # compaction fires this too, with the parent's session_id and transcript
+    # and no agent_id (Claude Code 2.1.284 skips only observer agents), and
+    # leaves the main session exactly as full as it was. After the main
+    # session's own compaction the boundary's postTokens drop the level to 0.
+    # No PreCompact notification for the same reason: it cannot tell whose
+    # compaction it is, and the 60k/25k warnings already cover the main one.
+    sid = data.get("session_id")
+    st = load_state(sid)
+    rearm(st, level_of(headroom(data)))
+    save_state(sid, st)
+
+
+def on_statusline(data):
+    model = (data.get("model") or {}).get("display_name") or "claude"
+    cw = (data.get("context_window") or {}).get("context_window_size")
+    ws = data.get("workspace") or {}
+    data.setdefault("cwd", ws.get("project_dir") or ws.get("current_dir"))
+    if cw:
+        st = load_state(data.get("session_id"))
+        if st.get("window") != cw:
+            st["window"] = cw
+            save_state(data.get("session_id"), st)
+    room = headroom(data, cw)
+    parts = [model, where(data)]
+    if room is not None:
+        level = level_of(room)
+        color = {0: "\033[32m", 1: "\033[33m", 2: "\033[1;31m"}[level]
+        parts.append("%s%s to compact\033[0m" % (color, fmt(max(room, 0))))
+    if disabled(load_state(data.get("session_id"))):
+        parts.append("\033[2mguard off\033[0m")
+    print(" · ".join(parts))
+
+
+def forward_to_usage_guard(raw):
+    """Hand the status line's input to the mounted usage guard's meter.
+
+    The string as read, not the parsed dict (on_statusline mutates that).
+    Waited on for at most FORWARD_TIMEOUT seconds, then killed, and reaped
+    either way: in a container PID 1 is `claude`, which reaps no orphans,
+    so a child left running would stay a zombie for the session's life
+    Not if gc-ctx-guard is itself killed mid-wait: that
+    orphan is the container init's to reap. communicate() writes while it waits, so an input larger
+    than the pipe cannot deadlock against a guard that is not reading. A
+    slow or broken guard delays the line by at most the bound and never
+    changes what it prints."""
+    if not os.path.isfile(USAGE_GUARD_SCRIPT):
+        return
+    try:
+        p = subprocess.Popen(["python3", "-I", "-S", USAGE_GUARD_SCRIPT,
+                              "statusline", "--record"],
+                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception:
+        return
+    try:
+        p.communicate(raw.encode(), timeout=FORWARD_TIMEOUT)
+    except Exception:
+        try:
+            p.kill()
+        except Exception:
+            pass
+        try:
+            p.wait(timeout=FORWARD_TIMEOUT)
+        except Exception:
+            pass
+
+
+def defers_to_project():
+    """True for a user-level copy inside a project that ships its own."""
+    root = os.environ.get("CLAUDE_PROJECT_DIR")
+    if not root:
+        return False
+    mine = Path(root) / "bin" / "gc-ctx-guard"
+    try:
+        return mine.is_file() and mine.resolve() != Path(__file__).resolve()
+    except Exception:
+        return False
+
+
+def main():
+    event = sys.argv[1] if len(sys.argv) > 1 else ""
+    if event != "statusline" and os.path.exists("/.dockerenv"):
+        sys.exit(0)
+    # The statusline is single-winner, so it never defers — only the hooks,
+    # which would otherwise both run and both block.
+    if event != "statusline" and defers_to_project():
+        sys.exit(0)
+    try:
+        raw = sys.stdin.read()
+    except Exception:
+        raw = ""
+    if event == "statusline":
+        forward_to_usage_guard(raw)
+    try:
+        data = json.loads(raw or "{}")
+    except Exception:
+        data = {}
+    handlers = {"prompt": on_prompt,
+                "stop": lambda d: on_stop_or_tool(d, tool=False),
+                "tool": lambda d: on_stop_or_tool(d, tool=True),
+                "postcompact": on_postcompact,
+                "statusline": on_statusline}
+    try:
+        handlers.get(event, lambda d: None)(data)
+    except Exception:
+        pass
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,23 @@
+#!/bin/sh
+# gc-usage-guard — the hook that runs the HOST's usage guard in a contained
+# session: the managed Codex hook (docker/requirements.toml), and for
+# Claude the instance's .claude/settings.json, which calls this file from
+# the instance, so wiring it needed no image change.
+#
+# The guard is the operator's host tool, not part of the image: `gc launch` mounts
+# its script read-only at /opt/usage-guard/usage-guard.py and its state dir
+# at /opt/usage-guard/home when `.gc/settings.json` names one for the CLI
+# ("codexUsageGuard" / "claudeUsageGuard"), and sets USAGE_GUARD_HOME /
+# USAGE_GUARD_ENV / USAGE_GUARD_PROVIDER. With no script mounted — a host
+# session, an unwired container — this is a silent no-op, so an instance
+# without a guard runs exactly as before.
+#
+# `python3 -I -S`: isolated, no site-packages — the guard is stdlib only,
+# and nothing on the session's PYTHONPATH can slow or replace it. The guard
+# fails open on its own errors (except a latched trip, which still denies).
+g=/opt/usage-guard/usage-guard.py
+if [ ! -f "$g" ]; then
+    cat >/dev/null
+    exit 0
+fi
+exec python3 -I -S "$g" hook

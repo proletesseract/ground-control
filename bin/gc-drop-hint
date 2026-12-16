@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""gc-drop-hint — a pasted host file, made reachable from a container.
+
+Dragging a file into the terminal pastes its HOST path. In a contained
+session that path does not exist, so the file is invisible to the agent. A
+hook cannot fetch it — it runs inside the same wall — so this one hands
+the operator the host command instead:
+
+    cp -R '<host path>' <task>/shared/inbox/
+
+`shared/` is mounted rw at its identical host path, so the command runs
+unchanged in a host terminal, and the agent reads the file at the same
+path afterwards. The command reaches the operator as a systemMessage. The agent
+gets it as context along with a background wait loop to start, so it
+neither reports the file missing before the operator has had a chance to copy it
+nor needs to be told "done": it picks the file up when the copy lands.
+`gc new` and `gc launch` create shared/inbox/ (gclib.SHARED_SUBDIRS); a
+session launched before that gets a `mkdir -p` in front. It is git-ignored:
+dropped files are working material, never the task record.
+
+Fires only when the prompt names an absolute path under a host-only root
+(/Users, /Volumes, /var/folders, /private) that does not exist here — so it
+is silent on the host, where every such path resolves. Unbound session:
+the inbox has no task to live in, so it says that instead.
+
+Usage (wired in .claude/settings.json, UserPromptSubmit):  gc-drop-hint
+Every failure path exits 0 silently — this must never block a prompt.
+"""
+import json
+import os
+import shlex
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+
+HOST_ROOTS = ("/Users/", "/Volumes/", "/var/folders/", "/private/")
+TRAILING = ".,;:!?)]}>"
+# Only ASCII whitespace ends an unquoted path. str.isspace() also matches
+# U+202F, which macOS puts before AM/PM in every screenshot name and which
+# a terminal drop leaves unescaped — so "... 6.56.50\u202fPM.png" was cut
+# at the time and the cp named a file that does not exist.
+SEP = " \t\r\n"
+
+
+def host_paths(prompt):
+    """Absolute host-root paths in the prompt, as pasted. Handles the three
+    spellings a terminal drop produces: bare, backslash-escaped spaces, and
+    single/double quoted. Not shlex over the whole prompt: one apostrophe
+    in the prose ("don't") would make it raise."""
+    found, i, n = [], 0, len(prompt)
+    while i < n:
+        starts = [j for j in (prompt.find(r, i) for r in HOST_ROOTS) if j >= 0]
+        if not starts:
+            break
+        j = min(starts)
+        quote = prompt[j - 1] if j > 0 and prompt[j - 1] in "'\"" else None
+        if j > 0 and not quote and prompt[j - 1] not in SEP:
+            i = j + 1  # mid-token (a URL path, a/Users/b): not a pasted path
+            continue
+        out, k = [], j
+        while k < n:
+            c = prompt[k]
+            if quote:
+                if c == quote:
+                    k += 1
+                    break
+            elif c == "\\" and k + 1 < n:
+                out.append(prompt[k + 1])
+                k += 2
+                continue
+            elif c in SEP:
+                break
+            out.append(c)
+            k += 1
+        path = "".join(out)
+        if not quote:
+            path = path.rstrip(TRAILING)
+        if path not in found:
+            found.append(path)
+        i = k
+    return found
+
+
+def main():
+    try:
+        payload = json.loads(sys.stdin.read())
+        prompt = payload.get("prompt") or ""
+        missing = [p for p in host_paths(prompt) if not os.path.lexists(p)]
+        if not missing:
+            return
+        import gclib
+        root = gclib.find_root(payload.get("cwd"))
+        binding = gclib.load_bindings(root).get(payload.get("session_id")) \
+            if root else None
+        task_dir = root / binding["task_dir"] if binding else None
+    except Exception:
+        return
+    names = ", ".join(Path(p).name for p in missing)
+    if task_dir is None:
+        msg = ("gc-drop-hint: %s is on the host and not visible in this "
+               "container, and this session is bound to no task, so there "
+               "is no shared/inbox to copy it into." % names)
+        ctx = msg
+    else:
+        inbox = gclib.shared_dir(task_dir) / "inbox"
+        cmd = "cp -R %s %s/" % (" ".join(shlex.quote(p) for p in missing),
+                                shlex.quote(str(inbox)))
+        if not inbox.is_dir():  # launch prep makes it; a pre-inbox launch did not
+            cmd = "mkdir -p %s && %s" % (shlex.quote(str(inbox)), cmd)
+        msg = ("%s is on the host, not in this container. Run on the "
+               "host:\n\n%s\n" % (names, cmd))
+        dests = [str(inbox / Path(p).name) for p in missing]
+        # Ends on the test itself, so the exit code says which way it went:
+        # 0 = the copy landed, 1 = the 15-minute cap ran out.
+        landed = " && ".join("[ -e %s ]" % shlex.quote(d) for d in dests)
+        wait = ("for i in $(seq 900); do %s && break; sleep 1; done; sleep 1; %s"
+                % (landed, landed))
+        ctx = ("gc-drop-hint: the prompt names host path(s) that do not "
+               "exist in this container: %s. The operator has just been shown this "
+               "host command, which copies them into the task's "
+               "shared/inbox/ (same path in and out of the container):\n%s\n"
+               "They have NOT run it yet — do not check for the file and do not "
+               "tell them it is missing. Instead, start this wait as a "
+               "BACKGROUND Bash command (run_in_background), which finishes "
+               "when the copy lands (15 min cap; exit 1 means it never arrived):\n%s\n"
+               "Then say in one line "
+               "that you are waiting for the copy, and get on with any part "
+               "of their message that does not need the file. When the wait "
+               "finishes, read %s and continue. Never try the host path. "
+               "shared/inbox/ is git-ignored, so nothing copied there is ever "
+               "committed — no need to mention or clean it up."
+               % (", ".join(missing), cmd, wait, ", ".join(dests)))
+    print(json.dumps({
+        "systemMessage": msg,
+        "hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                               "additionalContext": ctx},
+    }))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        pass
+    sys.exit(0)
