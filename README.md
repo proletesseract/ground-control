@@ -1,4 +1,6 @@
-# Ground Control - [github.io/ground-control](https://proletesseract.github.io/ground-control/)
+# Ground Control
+
+🌐 [proletesseract.github.io/ground-control](https://proletesseract.github.io/ground-control/)
 
 **Agents do the work. You make the calls.**
 
