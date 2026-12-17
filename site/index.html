@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ground Control</title>
 <meta name="claude:search" content="A one-page explainer of Ground Control, a gated multi-stage engineering pipeline for coding agents. Technical diagrams show the task lifecycle, the round loop, container mounts, the sub-agent roster, the critique loop and the written record. Styled as an engineering drawing set in deep petrol and sand, with marigold reserved for human keystrokes.">
-<meta name="description" content="Ground Control is a gated engineering pipeline for coding agents. Largely autonomous, deliberately not fully: agents plan, test, build and review on their own, and stop at each gate for the decisions that need a human.">
+<meta name="description" content="Ground Control is a gated engineering pipeline for coding agents. Autonomous within each stage, with a human at every transition: agents plan, test, build and review on their own, and stop at each gate for the decisions that need a human.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@62..125,400..900&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
@@ -206,7 +206,7 @@ svg text{font-family:var(--body);fill:var(--ink)}
 </div>
 <div>
 <p class="prop">Agents do the work.<br>You make the calls.</p>
-<p class="lede">Largely autonomous, deliberately not fully. Agents plan, test, build and review on their own, then stop at each gate for the decisions that need your judgement and taste. Nothing moves forward until you close the gate.</p>
+<p class="lede">Autonomous within each stage, with a human at every transition. Agents plan, test, build and review on their own, then stop at each gate for the decisions that need your judgement and taste. Nothing moves forward until you close the gate.</p>
 <div class="btns">
 <a class="btn go" href="https://github.com/proletesseract/ground-control">The repository</a>
 <a class="btn" href="#start">Quickstart</a>
@@ -310,10 +310,10 @@ svg text{font-family:var(--body);fill:var(--ink)}
 <section class="band alt" id="why"><div class="wrap">
 <div class="head">
 <h2>Nobody writes the perfect brief</h2>
-<p class="lede">A fully autonomous software factory would work if you could specify every last detail before anything is built. Real software is never one-shot: the decisions that matter turn up along the way. Ground Control keeps you in the loop on purpose, and spends your attention only at the gates.</p>
+<p class="lede">Real software is never one-shot: the decisions that matter turn up along the way. You shouldn't have to sit in every turn of a chat to make them, either. Ground Control keeps you in the loop where it matters, and spends your attention only at the gates.</p>
 </div>
 <figure class="plate">
-<div class="fig bk-l"><svg class="v-w" viewBox="0 0 1100 536" role="img" aria-label="Three ways to work with agents over the same stretch of time. One long chat: you are in every turn while the context decays. Fully autonomous: you write one brief, agents iterate among themselves, and you find the result off target at the end. Ground Control: short fresh stages with an operator gate after each, and the record committed at every close.">
+<div class="fig bk-l"><svg class="v-w" viewBox="0 0 1100 536" role="img" aria-label="Three ways to work with agents over the same stretch of time. One long chat: you are in every turn while the context decays. One-shot build: you write one brief, the agent builds it all unattended, and you find the result off target at the end. Ground Control: short fresh stages with an operator gate after each, and the record committed at every close.">
 <defs><linearGradient id="decay" x1="0" x2="1" y1="0" y2="0"><stop offset="0" style="stop-color:var(--agent);stop-opacity:.95"/><stop offset=".55" style="stop-color:var(--agent);stop-opacity:.5"/><stop offset="1" style="stop-color:var(--agent);stop-opacity:.05"/></linearGradient><marker id="m2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--ink)"/></marker><marker id="m2h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--human-line)"/></marker></defs>
 <text class="t-h" x="30" y="97" style="font-size:16px">One long chat</text>
 <rect x="190" y="70" width="850" height="42" rx="6" fill="url(#decay)"/>
@@ -329,13 +329,13 @@ svg text{font-family:var(--body);fill:var(--ink)}
 <text class="t-s" x="190" y="149">you, in every turn</text>
 <path class="s-rule" d="M30 168H1070"/>
 
-<text class="t-h" x="30" y="257" style="font-size:16px">Fully autonomous</text>
+<text class="t-h" x="30" y="257" style="font-size:16px">One-shot build</text>
 <g class="s-hair"><path d="M205 219V234"/><path d="M508 186V230"/><path d="M1015 219V234"/></g>
 <circle class="f-ink" cx="508" cy="230" r="3"/>
 <text class="t-b" x="190" y="196">One brief has to be perfect</text><text class="t-s" x="190" y="213">every detail, decided up front</text>
 <text class="t-b" x="518" y="196">Decisions get guessed</text><text class="t-s" x="518" y="213">no one to ask along the way</text>
 <text class="t-b" x="1085" y="196" text-anchor="end">Off target, found at the end</text><text class="t-s" x="1085" y="213" text-anchor="end">then the whole run again</text>
-<rect class="s-solid" x="230" y="230" width="760" height="42" rx="6"/><text class="t-h t-on" x="244" y="257" style="font-size:16px">Agents iterate among themselves</text>
+<rect class="s-solid" x="230" y="230" width="760" height="42" rx="6"/><text class="t-h t-on" x="244" y="257" style="font-size:16px">The agent builds it all in one run</text>
 <use href="#i-key" x="190" y="236" width="30" height="30"/><use href="#i-key" x="1000" y="236" width="30" height="30"/>
 <path class="s-ln w2" d="M1054 243l16 16m0-16-16 16"/>
 <path class="s-arc s-rew s-dash" d="M1015 270V288q0 10-10 10H215q-10 0-10-10V272" marker-end="url(#m2h)"/>
@@ -356,7 +356,7 @@ svg text{font-family:var(--body);fill:var(--ink)}
 <circle class="f-ink" cx="390" cy="488" r="5"/><circle class="f-ink" cx="580" cy="488" r="5"/><circle class="f-ink" cx="840" cy="488" r="5"/><circle class="f-ink" cx="1050" cy="488" r="5"/>
 <text class="t-b" x="190" y="518">The record</text><text class="t-s" x="272" y="518">reasoning, dropped options and a code checkpoint, committed at every close</text>
 </svg>
-<svg class="v-n nv" viewBox="0 0 400 590" role="img" aria-label="Three ways to work with agents over the same stretch of time. One long chat: you are in every turn while the context decays. Fully autonomous: you write one brief, agents iterate among themselves, and you find the result off target at the end. Ground Control: short fresh stages with an operator gate after each, and the record committed at every close.">
+<svg class="v-n nv" viewBox="0 0 400 590" role="img" aria-label="Three ways to work with agents over the same stretch of time. One long chat: you are in every turn while the context decays. One-shot build: you write one brief, the agent builds it all unattended, and you find the result off target at the end. Ground Control: short fresh stages with an operator gate after each, and the record committed at every close.">
 <defs><linearGradient id="decayn" x1="0" x2="1" y1="0" y2="0"><stop offset="0" style="stop-color:var(--agent);stop-opacity:.95"/><stop offset=".55" style="stop-color:var(--agent);stop-opacity:.5"/><stop offset="1" style="stop-color:var(--agent);stop-opacity:.05"/></linearGradient><marker id="n2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--ink)"/></marker><marker id="n2h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--human-line)"/></marker></defs>
 <text class="t-h" x="16" y="24" style="font-size:15px">One long chat</text>
 <rect x="16" y="36" width="344" height="30" rx="6" fill="url(#decayn)"/>
@@ -370,8 +370,8 @@ svg text{font-family:var(--body);fill:var(--ink)}
 <text class="t-b" x="206" y="166">Reasoning lost</text><text class="t-s" x="206" y="182">at session end</text>
 <path class="s-rule" d="M16 200H384"/>
 
-<text class="t-h" x="16" y="230" style="font-size:15px">Fully autonomous</text>
-<rect class="s-solid" x="52" y="242" width="296" height="30" rx="6"/><text class="t-s t-on" x="200" y="261.5" text-anchor="middle" style="font-size:12.5px">agents iterate among themselves</text>
+<text class="t-h" x="16" y="230" style="font-size:15px">One-shot build</text>
+<rect class="s-solid" x="52" y="242" width="296" height="30" rx="6"/><text class="t-s t-on" x="200" y="261.5" text-anchor="middle" style="font-size:12.5px">the agent builds it all in one run</text>
 <use href="#i-key" x="16" y="242" width="30" height="30"/><use href="#i-key" x="354" y="242" width="30" height="30"/>
 <path class="s-arc s-rew s-dash" d="M369 276V288q0 8-8 8H39q-8 0-8-8V278" marker-end="url(#n2h)"/>
 <text class="t-s" x="200" y="315" text-anchor="middle">rework from the brief</text>
@@ -397,7 +397,7 @@ svg text{font-family:var(--body);fill:var(--ink)}
 <div class="notes">
 <div><h3>Course-correct early</h3><p>The plan is checked before any code exists, and so is every stage after it. A wrong turn is caught at the next gate, before anything is built on top of it.</p></div>
 <div><h3>Taste stays yours</h3><p>Production software has house rules and nuance that an agent cannot guess. The gates are where you apply them.</p></div>
-<div><h3>Bounded cost</h3><p>Critique loops run on a budget set by the task's bar, and the gate settles what is left. Agents never loop among themselves with nobody deciding.</p></div>
+<div><h3>Bounded cost</h3><p>Critique loops run on a budget set by the task's bar, and the gate settles what is left.</p></div>
 <div><h3>You stay the engineer</h3><p>You see the options, the trade-offs and the dropped paths, so you keep learning the system you are responsible for.</p></div>
 </div>
 </div></section>
@@ -406,7 +406,7 @@ svg text{font-family:var(--body);fill:var(--ink)}
 <div class="notes" style="margin-top:0">
 <div>
 <svg class="icon" viewBox="0 0 56 56" aria-hidden="true"><path class="s-ln w2" d="M6 28h12c9 0 9-14 18-14h8"/><path class="s-ln s-dash" d="M18 28c9 0 9 14 18 14h8"/><circle class="f-ink" cx="6" cy="28" r="3.5"/><circle class="f-stamp" cx="48" cy="14" r="5"/><circle class="s-ghost" cx="48" cy="42" r="4.5"/></svg>
-<h3>Options before code</h3><p>No product code is written until at least two genuinely different approaches have been compared and one approved at a gate.</p></div>
+<h3>Options before code</h3><p>No product code is written until a plan comparing at least two approaches, or a written reason why there is only one, has been approved at a gate.</p></div>
 <div>
 <svg class="icon" viewBox="0 0 56 56" aria-hidden="true"><rect class="s-ln w5" x="9" y="9" width="38" height="38" rx="7"/><use class="ic-ink" href="#i-lock" x="17" y="16" width="22" height="22"/></svg>
 <h3>Walls, not willpower</h3><p>A stage's container sees only what is mounted. The code stays read-only until the gate that allows writing has been stamped.</p></div>
@@ -746,7 +746,7 @@ svg text{font-family:var(--body);fill:var(--ink)}
 </figure>
 </div>
 <div class="notes">
-<div><h3>Belief starts critique</h3><p>When an author believes a round is finished, that belief starts critique. It does not end the round. A gate cannot be stamped until every finding has a written answer.</p></div>
+<div><h3>Belief starts critique</h3><p>When an author believes a round is finished, that belief starts critique. It does not end the round. The close refuses a round with no critique section or no critic reports. Whether each finding was answered well is what you read at the gate.</p></div>
 <div><h3>The operator rules on leftovers</h3><p>Findings left when the budget runs out go to the gate as open findings. The operator rules on them there; another critique pass does not.</p></div>
 <div><h3>Model and effort are configuration</h3><p>Each instance sets the model and reasoning effort per stage and per role in one machine-local settings file. An unknown key refuses the launch. Stages can also run on another agent CLI with <code>gc launch --cli codex</code>.</p></div>
 </div>

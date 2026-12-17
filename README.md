@@ -5,9 +5,10 @@
 **Agents do the work. You make the calls.**
 
 A gated engineering pipeline for coding agents, built on Claude Code.
-Largely autonomous, deliberately not fully: agents plan, test, build and
-review on their own, then stop at each gate for the decisions that need
-your judgement and taste. Nothing moves forward until you close the gate.
+Autonomous within each stage, with a human at every transition: agents
+plan, test, build and review on their own, then stop at each gate for
+the decisions that need your judgement and taste. Nothing moves forward
+until you close the gate.
 Every stage runs in a container that sees only what is mounted, and every
 state transition is a keystroke you type in a terminal.
 
@@ -15,11 +16,11 @@ state transition is a keystroke you type in a terminal.
 
 ## Why this exists
 
-**Nobody writes the perfect brief.** A fully autonomous software factory
-would work if you could specify every last detail before anything is
-built. Real software is never one-shot: the decisions that matter turn
-up along the way. Ground Control keeps you in the loop on purpose, and
-spends your attention only at the gates.
+**Nobody writes the perfect brief.** Real software is never one-shot:
+the decisions that matter turn up along the way. You shouldn't have to
+sit in every turn of a chat to make them, either. Ground Control keeps
+you in the loop where it matters, and spends your attention only at the
+gates.
 
 There are two common ways to work with coding agents, and each fails in
 its own way:
@@ -29,7 +30,7 @@ its own way:
   because nobody stepped back; rules fall out of context as the session
   grows; and the reasoning, with the abandoned attempts, is lost when the
   session ends.
-- **Fully autonomous.** Agents iterate among themselves from one brief,
+- **One-shot build.** An agent builds the whole thing from one brief,
   which has to be perfect, with every detail decided up front. The
   decisions nobody foresaw get guessed, and the result is found to be
   off target at the end, when the whole run starts again.
@@ -42,17 +43,16 @@ Ground Control sits between them:
 - **Taste stays yours.** Production software has house rules and nuance
   that an agent cannot guess. The gates are where you apply them.
 - **Bounded cost.** Critique loops run on a budget set by the task's
-  bar, and the gate settles what is left. Agents never loop among
-  themselves with nobody deciding.
+  bar, and the gate settles what is left.
 - **You stay the engineer.** You see the options, the trade-offs and the
   dropped paths, so you keep learning the system you are responsible
   for.
 
 Three rules carry it:
 
-- **Options before code.** No product code is written until at least two
-  genuinely different approaches have been compared and one approved at
-  a gate.
+- **Options before code.** No product code is written until a plan
+  comparing at least two approaches, or a written reason why there is
+  only one, has been approved at a gate.
 - **Walls, not willpower.** A stage's container sees only what is
   mounted. The code stays read-only until the gate that allows writing
   has been stamped.
