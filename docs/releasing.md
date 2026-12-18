@@ -1,0 +1,74 @@
+# Cutting a release — the maintainer's steps
+
+Instances install releases, not commits. `gc update` lists the tags of
+the release source (the public template, or a fork or mirror an instance
+names in `.gc/settings.json` `"releaseSource"`), installs the newest one
+within the instance's major version, and stops with it merged and
+uncommitted for the operator to review. A new instance is stamped from
+the template's default branch with GitHub's "Use this template". So what
+`main` holds, and which tags exist, is exactly what users receive. These
+rules keep that true.
+
+## The rules
+
+1. **A release is a tag on the head of its release line**, which is
+   `main` for the current major. Name it `vMAJOR.MINOR.PATCH` exactly
+   (`v1.0.0`, `v1.4.2`) and annotate it, for example
+   `git tag -a v1.4.2 -m "v1.4.2"`. Then push the tag and publish a
+   GitHub release from it. Anything else (`v1.5.0-rc1`,
+   `1.5.0`, `release-1.5`) is never chosen by `gc update`, which makes a
+   pre-release tag safe for testing.
+2. **`main` moves only at a release.** Work lands on other branches and
+   reaches `main` when it is tagged. A stamp copies `main` as it stands.
+   A stamp taken from a commit past the newest tag finds no base on its
+   first update, and its operator has to name one with `--base`.
+3. **A release never changes `instance.md`.** It ships blank and is the
+   instance's own file. The update is a three-way merge, so the operator
+   would see a conflict in a file the engine has no business touching.
+   The same holds, in spirit, for the README files under `domains/` and
+   `proposals/`.
+4. **1.x tags are never cut from a branch that 2.0 work has merged into.**
+   A 2.0 redesign lives on its own branch until it ships. The template's
+   own Ground Control project can declare `base_branch:` in its
+   `project.md` so tasks start from the 2.0 branch, while `main` stays
+   the released 1.x line. When 2.0 ships, it is merged to `main` and
+   tagged `v2.0.0`. Instances do not take it until their operator runs
+   `gc update --major`. A 1.x fix after that is tagged on a `release/1.x`
+   branch cut from the last 1.x tag. `gc update` reads tags, not
+   branches, so 1.x instances keep receiving it.
+5. **Enable immutable releases** in the repository settings (Settings →
+   General → Releases). A tag that can be moved can change what an
+   instance installs under a name it already trusts.
+6. **The repository is flagged as a template** (Settings → General →
+   Template repository). Without the flag there is no "Use this template"
+   button, which is the only supported install.
+
+## Before tagging
+
+- `python3 tests/test_matrix.py` is green on the commit being tagged.
+- The commit's tree is what a stamp will get, including the files a
+  stamped instance carries but does not need (`tests/`, `site/`,
+  `trials/`, `.github/`). The workflows only run in
+  `proletesseract/ground-control`; a fork that wants CI or a site changes
+  the repository name in `.github/workflows/`.
+- A release that ships a migration lands it on every instance's next
+  update. An update refuses while sessions are bound, so say so in the
+  release notes.
+
+## What an instance does with a release
+
+`gc update` finds its **base**: the newest commit on the instance branch
+whose tree equals the tree of some commit in the release history. A fresh
+stamp's single commit has exactly the stamped tree, so it matches with
+no help. It then makes one local commit holding the release's tree on top
+of that base, and merges it with `--no-ff --no-commit`. When the operator
+finishes, that local commit becomes part of the instance's history, and
+the next update matches it. No commit of the template is ever reachable
+from an instance branch. The instance keeps no remote for the template,
+no ref, and no `FETCH_HEAD`.
+
+Reverting a finished update (`git revert -m 1` of its merge) does not
+uninstall the release. Its engine commit is still in the instance's
+history, so gc still counts that release as installed: it will not offer
+it again, and the next `gc update` brings only newer releases. That is
+how git merges behave.

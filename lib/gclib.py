@@ -1205,6 +1205,34 @@ def project_push_home(project_dir):
     return "none" if ph and ph.strip().lower() == "none" else ph
 
 
+def project_base_branch(project_dir):
+    """The project's declared base branch: `base_branch:` in project.md's
+    frontmatter — the branch `gc new` cuts task branches from, and so the
+    one `gc refresh` and the round-close drift line measure against (they
+    follow the clone's origin/HEAD, which `gc new` points at it). None when
+    undeclared: the remote's default branch, as before (GC-V01 AC9).
+
+    For a project whose work repo has a URL origin the branch is the
+    REMOTE's; with no URL origin it is the work repo checkout's own local
+    branch of that name. Either way, absent means `gc new` dies — it never
+    falls back to another base.
+
+    RAISES like the other declaration accessors (one grammar, F12), and on
+    a value git would not accept as a branch name — asked of git
+    (`check-ref-format`), not re-implemented here."""
+    pm, bb, _ = _project_declaration(
+        project_dir, "base_branch",
+        "is not a plain string. Declare a branch name.")
+    if bb is None:
+        return None
+    r = git(project_dir, "check-ref-format", "refs/heads/%s" % bb,
+            check=False)
+    if r.returncode != 0:
+        raise ValueError("%s has `base_branch: %s`, which is not a valid "
+                         "branch name. Fix the value." % (pm, bb))
+    return bb
+
+
 def _reference_entries(ref_file):
     """Raw declared path strings from a references.yaml — the ONE
     extraction grammar (GC-006): RAISES on a file that does not parse,
@@ -1323,6 +1351,7 @@ def validate_scaffold(kind, files):
         try:
             project_work_repo(tmp)
             project_push_home(tmp)
+            project_base_branch(tmp)
             if "references.yaml" in files:
                 try:
                     _reference_entries(tmp / "references.yaml")
@@ -2153,6 +2182,40 @@ def branch_prefix(root):
     if not isinstance(val, str):
         raise ValueError("%s: \"branchPrefix\" must be a string, got %r"
                          % (cfg, val))
+    return val
+
+
+# Where `gc update` looks for releases unless `.gc/settings.json` names
+# another source (a fork, a mirror). https, not ssh: a stamped instance's
+# operator may have no key for the public repo, and reading public tags
+# needs none.
+RELEASE_SOURCE_DEFAULT = "https://github.com/proletesseract/ground-control.git"
+
+
+def release_source(root):
+    """`.gc/settings.json`'s "releaseSource" — the git URL (or local path)
+    `gc update` lists release tags from and fetches them by — or
+    RELEASE_SOURCE_DEFAULT when unset. Read as a URL, never as a remote:
+    the update keeps no remote and no ref for the source (GC-V01 D5).
+    RAISES ValueError on an unreadable file or a non-string value, like
+    clone_home and for the same reason: a setting that silently falls
+    back is documented-but-dead config, and here the fallback would be a
+    DIFFERENT engine."""
+    cfg = Path(root) / ".gc" / "settings.json"
+    if not cfg.is_file():
+        return RELEASE_SOURCE_DEFAULT
+    try:
+        import json
+        data = json.loads(cfg.read_text()) or {}  # host-io: .gc/settings.json is governance
+    except Exception as e:
+        raise ValueError("%s is not readable JSON (%s)" % (cfg, e))
+    val = data.get("releaseSource")
+    if val is None or val == "":
+        return RELEASE_SOURCE_DEFAULT
+    if not isinstance(val, str) or val.startswith("-"):
+        # A leading `-` would reach ls-remote/fetch as an OPTION.
+        raise ValueError("%s: \"releaseSource\" must be a git URL or path, "
+                         "got %r" % (cfg, val))
     return val
 
 
@@ -3890,7 +3953,7 @@ _GIT_UNSAFE_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
 #   straight through `--no-verify` (F55) — reachable with zero repo
 #   hooks via env-injected core.hooksPath, which this invocation-level
 #   config OUTRANKS; hooks also fire through the checkpoint commit
-#   (F60) and cmd_update's merge (F63). The pin closes hook DISPATCH
+#   (F60) and the update's merge (F63). The pin closes hook DISPATCH
 #   only — an env-injected clean FILTER still rewrites the committed
 #   bytes through it, and core.fsmonitor still executes at the
 #   status/add/commit legs (F61, a named residual: no one-token closure
@@ -3934,8 +3997,15 @@ _GIT_UNSAFE_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
 #   author — no live site passes it today, and the fix is the
 #   deny-by-default detector redesign, deferred to the census
 #   backlog item, not another allowlist entry. Mergeoptions key on
-#   the CURRENT LOCAL branch (the merge destination), and the blank
-#   pins only `branch.main.mergeoptions` — nothing in gc enforces
+#   the CURRENT LOCAL branch (the merge destination). SINCE GC-V01 the
+#   update's merge no longer runs through this entry: it is DERIVED from
+#   it (update_merge_args), with --no-ff --no-commit (it stops for
+#   review) and the blank built from the CURRENT branch — which closes
+#   the F73 residual below for the update. What follows is the history
+#   of that residual, and still describes this entry's own static
+#   blank (`gc refresh --merge` merges on a task branch, where no
+#   instance mergeoptions apply). The blank here pins only
+#   `branch.main.mergeoptions` — nothing in gc enforces
 #   that an instance's branch IS `main` (F73, revising the "renamed
 #   away from `main`" framing D28 priced): ANY non-`main` local
 #   instance branch — a clone of a `master`-default fork, a
@@ -3944,8 +4014,11 @@ _GIT_UNSAFE_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
 #   silently re-arms the forge through the full tuple. The CONFIG
 #   premise is the residual's true scope; a rename is merely one way
 #   to land on a non-`main` branch (returns to the gate with the
-#   D28 decline disclosed; fix shapes in F73). Renaming the UPSTREAM
-#   default is a different failure: it leaves a stale
+#   D28 decline disclosed; fix shapes in F73). The rest of this
+#   paragraph is moot since GC-V01 (the update keeps no `upstream`
+#   remote and reads release TAGS by URL), kept as the record of why the
+#   remote-tracking design was retired. Renaming the UPSTREAM
+#   default was a different failure: it leaves a stale
 #   remote-tracking ref, quiet UNDER DEFAULT PRUNE CONFIG (r4
 #   drycheck rounds 9-10, measured twice — round 8's draft had this
 #   side loud, which holds only where the stale ref is gone: a
@@ -4068,6 +4141,28 @@ _GIT_SUBCOMMAND_DEFAULTS = {
                "--strategy=ort", "--commit", "--no-squash")),
     "tag": ((), ("--no-sign",)),
 }
+
+
+def update_merge_args(branch):
+    """The argv after `git` for `gc update`'s merge, DERIVED from the
+    table's `merge` entry so that a pin added there reaches this site too
+    (GC-V01 critique pass 1, simplify N1). Three changes to it: `--ff` and
+    `--commit` give way to `--no-ff --no-commit` — the update STOPS with
+    the release merged and uncommitted (GC-V01 D7), and a fresh stamp
+    whose tip IS the base must not fast-forward; the mergeoptions blank
+    names the CURRENT branch, closing F73 for the update (any instance
+    branch, not only `main`); and `--no-autostash` and
+    `--no-rerere-autoupdate` are added — autostash would stash and
+    reapply the operator's dirty work around the merge, and rerere would
+    silently stage a recorded resolution into the reviewed result."""
+    pre, post = _GIT_SUBCOMMAND_DEFAULTS["merge"]
+    pre = ["branch.%s.mergeoptions=" % branch
+           if a.startswith("branch.") and a.endswith(".mergeoptions=")
+           else a for a in pre]
+    post = [a for a in post if a not in ("--ff", "--commit")]
+    return pre + ["merge"] + post + ["--no-ff", "--no-commit",
+                                     "--no-autostash",
+                                     "--no-rerere-autoupdate"]
 
 
 def _git_subcommand(args):

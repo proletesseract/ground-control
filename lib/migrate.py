@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Ground Control migration runner — versioned, sequential, dumb.
 
-Run as a SUBPROCESS by `gc update` immediately after the merge, never as a
-function call: `cmd_update` is executed by an interpreter that parsed
-bin/gc BEFORE the merge replaced it, so migration code arriving in that
-merge cannot run in that same invocation as a call (F24). A fresh
-interpreter is what makes "update and migrate are one operation" true —
-which is the whole point, because updating without migrating leaves the
-installed instance broken (D1).
+Run as a SUBPROCESS by `gc update --finish` immediately after it commits
+the reviewed release (and by `gc update` when a finish by plain `git
+commit` left them pending), never as a function call: `cmd_update` is
+executed by an interpreter that parsed bin/gc BEFORE the release replaced
+it, so migration code arriving with it cannot run in that same invocation
+as a call (F24). A fresh interpreter is what lets the finish migrate in
+the same keystroke — the whole point, because updating without migrating
+leaves the installed instance broken (D1); until then every command but
+`gc update` refuses the unmigrated tree.
 
 Versioning is deliberately dumb: sequential integers, one file per
 migration in lib/migrations/, no semver, no compatibility matrix.
@@ -103,9 +105,10 @@ class Report:
         # and a stale flat `rounds/r1.md` beside it ends up with the STALE
         # content, reported as `moved`.
         #
-        # Not hypothetical. It needs a half-migrated tree, and `cmd_update`
-        # merges upstream BEFORE migrating, so a branch carrying old-layout
-        # artifacts reintroduces flat names beside migrated directories.
+        # Not hypothetical. It needs a half-migrated tree, and an update
+        # merges the release BEFORE migrating, so a branch carrying
+        # old-layout artifacts reintroduces flat names beside migrated
+        # directories.
         # The guard lives here rather than in each migration so every future
         # one inherits it.
         escape = self._symlink_escape(dest)

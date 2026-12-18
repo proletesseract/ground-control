@@ -24,7 +24,10 @@ concurrency:
 
 jobs:
   deploy:
-    if: ${{ !github.event.repository.private }}
+    # Only the public engine repo publishes the site: a public instance
+    # stamped from the template must not (GC-V01 F16). A fork that wants
+    # a site changes the name here.
+    if: ${{ github.repository == 'proletesseract/ground-control' }}
     runs-on: ubuntu-24.04
     environment:
       name: github-pages

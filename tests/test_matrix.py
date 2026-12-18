@@ -7150,9 +7150,10 @@ model_reasoning_effort = "high"
           r.returncode == 0 and "gc update" in (r.stdout + r.stderr)
           and "status unavailable" in r.stdout,
           "rc=%d %s" % (r.returncode, (r.stdout + r.stderr)[:300]))
-    # `gc update` itself must NOT be guarded — it is the fix. (The sandbox
-    # has no upstream remote, so the fetch fails; what matters is that the
-    # failure is git's, not the guard's.)
+    # `gc update` itself must NOT be guarded — it is the fix. On a tree
+    # with migrations pending it runs them FIRST, before any network
+    # (GC-V01): here, as a dry run, so the mark stays unlinked for the
+    # restore below. No release source is contacted at all.
     r = gc(root, "update", "--dry-run")
     check("gc update is not blocked by the guard",
           "UNMIGRATED" not in r.stderr, r.stderr[:300])
@@ -10124,151 +10125,796 @@ model_reasoning_effort = "high"
     # tree to smuggle onto the task branch. The checkpoint side of the
     # status pin keeps its own mutation-framed test above.
 
-    # cmd_update's merge (F63): gpgsign with a broken key failed the
-    # merge AND stranded MERGE_HEAD, which gc's own merge preflight then
-    # refused on EVERY keystroke until a human aborted by hand; env-
-    # injected hooks fired through it. A real upstream/downstream pair
-    # (the sandbox has none): clone first, then diverge both sides so
-    # the merge MUST create a commit — a fast-forward would exercise
-    # nothing. Mutation: remove the `merge` entry from the table -> the
-    # merge dies rc!=0 with MERGE_HEAD stranded -> red.
-    updi = tmp / "gc5-upd-inst"
-    shutil.copytree(root, updi)
-    upstream = tmp / "gc5-upd-upstream"
-    sh(tmp, "git", "clone", "-q", str(updi), str(upstream))
-    (updi / "local-note.md").write_text("downstream local work\n")
-    sh(updi, "git", "add", "-A")
-    sh(updi, "git", "commit", "-q", "-m", "downstream", "--no-gpg-sign")
-    (upstream / "engine-note.md").write_text("engine change\n")
-    sh(upstream, "git", "add", "-A")
-    sh(upstream, "git", "commit", "-q", "-m", "engine", "--no-gpg-sign")
-    sh(updi, "git", "remote", "add", "upstream", str(upstream))
-    sh(updi, "git", "config", "commit.gpgsign", "true")
-    sh(updi, "git", "config", "user.signingkey", "DEADBEEFDEADBEEF")
-    sh(updi, "git", "config", "gpg.program", "/nonexistent-gc5-gpg")
-    # The OTHER direction of the signing axis (F66, r4 drycheck round
-    # 4): merge.verifySignatures=true demands a signature the unsigned
-    # upstream commits cannot have — it bricked gc update THROUGH the
-    # sign-side pin, with "resolve it" as a false remedy. Mutation:
-    # drop --no-verify-signatures from the merge entry -> this reds.
-    sh(updi, "git", "config", "merge.verifySignatures", "true")
-    # And the POLICY-refusal kind (F67, r4 drycheck round 5):
-    # merge.ff=only refuses the ordinary update merge outright — an
-    # instance always has local checkpoint commits, so this merge is
-    # never a fast-forward (this fixture is BUILT on that divergence).
-    # Mutation: drop --ff from the merge entry -> this reds.
-    sh(updi, "git", "config", "merge.ff", "only")
-    # And the FORGE direction (F68, r4 drycheck round 6):
-    # pull.twohead=ours recorded a merge containing NONE of the
-    # engine — rc 0, upstream marked merged forever, the family's
-    # first silent member. Mutation: drop --strategy=ort -> the
-    # in-HEAD assert below reds.
-    sh(updi, "git", "config", "pull.twohead", "ours")
-    # And mergeoptions (F69): last-wins members are read as if given
-    # BEFORE the argv, so our --commit/--no-squash beat them (both
-    # needed — --commit alone under a squash config is rc 128
-    # "cannot be used together"), and the ACCUMULATING `-s ours` —
-    # which re-forged F68 through the whole flag tuple — is beaten
-    # only by the injected `-c branch.main.mergeoptions=` blank (r4
-    # critique round 7: `main` is as static as the upstream/main ref
-    # the call site hardcodes). Mutations: drop --commit ->
-    # MERGE_HEAD stranded, red; drop --no-squash -> rc 128, red;
-    # drop the mergeoptions blank -> the ours-forge returns and the
-    # in-HEAD assert reds.
-    sh(updi, "git", "config", "branch.main.mergeoptions",
-       "--squash --no-commit -s ours")
-    updhooks = tmp / "gc5-upd-hooks"
-    updhooks.mkdir()
-    for hname in ("prepare-commit-msg", "post-merge"):
-        hp = updhooks / hname
-        hp.write_text("#!/bin/sh\ntouch '%s'\nexit 0\n"
-                      % (tmp / "gc5-upd-hook-fired"))
-        os.chmod(hp, 0o755)
-    r = sh(updi, sys.executable, str(updi / "bin" / "gc"), "update",
-           env={"GIT_CONFIG_COUNT": "1",
-                "GIT_CONFIG_KEY_0": "core.hooksPath",
-                "GIT_CONFIG_VALUE_0": str(updhooks)})
-    # The engine-content assert is COMMIT-side (cat-file against
-    # HEAD), not worktree-side: under a squash or ours shape the
-    # worktree file can exist while HEAD never merged (r4 drycheck
-    # round 6 #2) — and two parents proves a real merge commit, not
-    # a fast-forward or a squash.
-    check("gc update's merge survives the full hostile config "
-          "(F63/F66/F67/F68/F69): real merge commit, engine IN HEAD, "
-          "no MERGE_HEAD, hooks silent",
-          r.returncode == 0
-          and len(sh(updi, "git", "rev-list", "-1", "--parents",
-                     "HEAD").stdout.split()) == 3
-          and sh(updi, "git", "cat-file", "-e",
-                 "HEAD:engine-note.md").returncode == 0
-          and (updi / "engine-note.md").is_file()
-          and sh(updi, "git", "rev-parse", "--verify", "-q",
-                 "MERGE_HEAD").returncode != 0
-          and not (tmp / "gc5-upd-hook-fired").exists(),
-          "rc=%s out=%s err=%s" % (r.returncode, r.stdout[:150],
-                                   r.stderr[:200]))
+    print("\n== gc update: tagged releases into a detached instance (GC-V01) ==")
+    # FIXTURE SUBSTRATE. A release source is a local repo carrying
+    # annotated vX.Y.Z tags (it stands in for the public template; what it
+    # does NOT carry is GitHub's network and its tag immutability — the
+    # try-out exercises those). An instance is a STAMP: one parentless
+    # commit whose tree is a release's tree, exactly what "Use this
+    # template" produces (GC-V01 F16) — never a clone, so it shares no
+    # history with the source (D5). releaseSource points at the source.
+    def _rel_new(name):
+        rel = tmp / ("%s-rel" % name)
+        shutil.copytree(ENGINE, rel, ignore=shutil.ignore_patterns(
+            ".git", "tests", "__pycache__"))
+        sh(rel, "git", "init", "-q", "-b", "main")
+        sh(rel, "git", "add", "-A")
+        sh(rel, "git", "commit", "-q", "-m", "r0", "--no-gpg-sign")
+        sh(rel, "git", "tag", "-a", "v1.0.0", "-m", "v1.0.0", "--no-sign")
+        return rel
 
-    # gc update asks the live-bindings question BEFORE merging when the
-    # merge would land migrations (backlog: gc-update-locks-out-its-own-
-    # unbinding). The old order merged first, so lib/migrate.py's refusal
-    # fired on an already-unmigrated tree — where the dispatch guard
-    # refuses `gc bind --force`, the one command the refusal named.
-    # Mutation: move the check back below the merge -> the probe
-    # migration lands in the tree and the "not merged" assert reds.
-    lki = tmp / "oob-lock-inst"
-    shutil.copytree(root, lki)
-    lku = tmp / "oob-lock-upstream"
-    sh(tmp, "git", "clone", "-q", str(lki), str(lku))
-    (lki / "lk-local.md").write_text("downstream\n")
+    def _rel_cut(rel, tag, edits, msg=None):
+        """Commit `edits` ({path: text, or None to delete}) on rel and tag
+        it (annotated unless the name is a pre-release)."""
+        for path, text in edits.items():
+            if text is None:
+                sh(rel, "git", "rm", "-q", path)
+            else:
+                (rel / path).parent.mkdir(parents=True, exist_ok=True)
+                (rel / path).write_text(text)
+        sh(rel, "git", "add", "-A")
+        sh(rel, "git", "commit", "-q", "-m", msg or tag, "--no-gpg-sign")
+        if tag:
+            sh(rel, "git", "tag", "-a", tag, "-m", tag, "--no-sign")
+        return sh(rel, "git", "rev-parse", "HEAD").stdout.strip()
+
+    def _stamp(rel, name, tag="v1.0.0", branch="main"):
+        inst = tmp / ("%s-inst" % name)
+        inst.mkdir()
+        sh(tmp, "sh", "-c", "git -C '%s' archive %s | tar -x -C '%s'"
+           % (rel, tag, inst))
+        sh(inst, "git", "init", "-q", "-b", branch)
+        sh(inst, "git", "add", "-A")
+        sh(inst, "git", "commit", "-q", "-m", "Initial commit",
+           "--no-gpg-sign")
+        (inst / ".gc").mkdir(exist_ok=True)
+        (inst / ".gc/settings.json").write_text(
+            json.dumps({"releaseSource": str(rel)}) + "\n")
+        r = sh(inst, sys.executable, str(inst / "bin/gc"), "status", "--all")
+        assert r.returncode == 0, r.stderr
+        return inst
+
+    def _rp(repo, rev):
+        r = sh(repo, "git", "rev-parse", "-q", "--verify", rev)
+        return r.stdout.strip() if r.returncode == 0 else None
+
+    def _staged(repo):
+        return set(sh(repo, "git", "diff", "--cached", "--name-only",
+                      "HEAD").stdout.split())
+
+    def _no_source_commit_reachable(inst, rel):
+        heads = sh(rel, "git", "rev-list", "--all").stdout.split()
+        return heads and not any(
+            sh(inst, "git", "merge-base", "--is-ancestor", c,
+               "HEAD").returncode == 0 for c in heads)
+
+    rel = _rel_new("upd")
+    inst = _stamp(rel, "upd")
+    _ugc = lambda *a, **kw: sh(inst, sys.executable, str(inst / "bin/gc"),
+                               *a, **kw)
+    stamp = _rp(inst, "HEAD")
+    check("fixture: the stamp's tree IS the release's (F16), no shared "
+          "history", _rp(inst, "HEAD^{tree}") == _rp(rel, "v1.0.0^{tree}")
+          and _rp(inst, "HEAD^") is None)
+    r = _ugc("update")
+    check("a fresh stamp with nothing newer: 'already on the newest', "
+          "nothing written",
+          r.returncode == 0 and "already on the newest" in r.stdout
+          and _rp(inst, "HEAD") == stamp and _rp(inst, "MERGE_HEAD") is None,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:300]))
+    _rel_cut(rel, "v1.1.0", {"engine-note.md": "engine change\n",
+                             "README.md": (rel / "README.md").read_text()
+                             + "\nrelease 1.1 line\n"})
+    _rel_cut(rel, "v1.2.0-rc1", {"rc-only.md": "pre-release\n"})
+    # Uncommitted task work: a dirty TRACKED file the release does not
+    # touch, and an untracked one under domains/ (AC2).
+    (inst / "domains/README.md").write_text(
+        (inst / "domains/README.md").read_text() + "local dirty line\n")
+    (inst / "domains/scratch.md").write_text("untracked task work\n")
+    r = _ugc("update")
+    eng = _rp(inst, "MERGE_HEAD")
+    # AC2 (D7). Mutations: --no-ff -> --ff (a fresh stamp's tip IS the
+    # base, so the merge fast-forwards: HEAD moves -> red); --no-commit
+    # -> --commit (HEAD moves, MERGE_HEAD absent -> red).
+    check("AC2: the update stops with the release merged and NOT committed "
+          "— even on a fresh stamp whose tip is the base",
+          r.returncode == 0 and _rp(inst, "HEAD") == stamp
+          and eng is not None and "engine-note.md" in _staged(inst),
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+    # AC1. Mutations: parent the engine commit on the source's commit
+    # instead of the base (-p) -> red; use the matched commit's tree
+    # instead of the target's -> red.
+    check("AC1: the engine commit is the release's exact tree, parented "
+          "on the base",
+          eng and _rp(inst, eng + "^{tree}") == _rp(rel, "v1.1.0^{tree}")
+          and _rp(inst, eng + "^") == stamp
+          and _rp(inst, eng + "^2") is None)
+    check("AC6: a pre-release tag is never chosen",
+          "v1.1.0" in r.stdout
+          and not (inst / "rc-only.md").exists(), r.stdout[-300:])
+    check("AC2: uncommitted task work rides through the merge untouched",
+          "local dirty line" in (inst / "domains/README.md").read_text()
+          and "domains/README.md" not in _staged(inst)
+          and (inst / "domains/scratch.md").is_file()
+          and "domains/scratch.md" not in _staged(inst))
+    check("AC8: the summary prints both the gc and the plain-git forms of "
+          "finish and abort",
+          all(s in r.stdout for s in ("gc update --finish", "git commit",
+                                      "gc update --abort",
+                                      "git merge --abort")), r.stdout[-400:])
+    r = _ugc("update")
+    check("AC8: while an update is pending, a plain `gc update` only "
+          "reports it — no fetch, no migrations",
+          r.returncode == 0 and "NOT committed" in r.stdout
+          and "migrations:" not in r.stdout
+          and _rp(inst, "MERGE_HEAD") == eng,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:200]))
+    # Task work STAGED during the review (critique pass 1, refute B1):
+    # --finish would commit it under the update, and --abort (`reset
+    # --merge`) would discard it. Mutation: drop _refuse_foreign_staged
+    # from either mode -> the staged file is committed / deleted -> red.
+    sh(inst, "git", "add", "domains/scratch.md")
+    r = _ugc("update", "--finish")
+    check("AC2: --finish refuses while task work outside the release is "
+          "staged, naming it",
+          r.returncode != 0 and "domains/scratch.md" in r.stderr
+          and "not part of the v1.1.0 update" in r.stderr
+          and _rp(inst, "HEAD") == stamp and _rp(inst, "MERGE_HEAD") == eng,
+          "rc=%s %s" % (r.returncode, r.stderr[:300]))
+    r = _ugc("update", "--abort")
+    check("AC2: ...and so does --abort, which would discard it",
+          r.returncode != 0 and "domains/scratch.md" in r.stderr
+          and (inst / "domains/scratch.md").is_file()
+          and _rp(inst, "MERGE_HEAD") == eng,
+          "rc=%s %s" % (r.returncode, r.stderr[:300]))
+    sh(inst, "git", "restore", "--staged", "domains/scratch.md")
+    r = _ugc("update", "--abort", "--dry-run")
+    check("--dry-run with --abort is refused (nothing to preview)",
+          r.returncode != 0 and _rp(inst, "MERGE_HEAD") == eng, r.stderr[:200])
+    # Mutation: drop the refusal -> the finish commits and only previews
+    # its migrations -> HEAD moves -> red.
+    r = _ugc("update", "--finish", "--dry-run")
+    check("--dry-run with --finish is refused (the commit would be real)",
+          r.returncode != 0 and "cannot preview a finish" in r.stderr
+          and _rp(inst, "HEAD") == stamp, r.stderr[:200])
+    r = _ugc("update", "--abort")
+    check("AC8: --abort restores HEAD, index and tree; task work kept",
+          r.returncode == 0 and _rp(inst, "HEAD") == stamp
+          and _rp(inst, "MERGE_HEAD") is None
+          and not (inst / "engine-note.md").exists()
+          and "local dirty line" in (inst / "domains/README.md").read_text()
+          and (inst / "domains/scratch.md").is_file(),
+          "rc=%s %s" % (r.returncode, r.stderr[:300]))
+    r = _ugc("update", "--abort")
+    check("--abort with nothing pending refuses, naming why",
+          r.returncode != 0 and "no gc update is pending" in r.stderr,
+          r.stderr[:200])
+    _ugc("update")
+    eng = _rp(inst, "MERGE_HEAD")
+    r = _ugc("update", "--finish")
+    check("AC8: --finish commits the reviewed merge: two parents, the "
+          "engine commit second, release content in HEAD",
+          r.returncode == 0 and _rp(inst, "HEAD^1") == stamp
+          and _rp(inst, "HEAD^2") == eng
+          and sh(inst, "git", "cat-file", "-e",
+                 "HEAD:engine-note.md").returncode == 0
+          and _rp(inst, "MERGE_HEAD") is None,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:300]))
+    check("AC2: the finish committed none of the task work",
+          sh(inst, "git", "cat-file", "-e",
+             "HEAD:domains/scratch.md").returncode != 0
+          and "local dirty line" not in sh(
+              inst, "git", "show", "HEAD:domains/README.md").stdout
+          and "local dirty line" in (inst / "domains/README.md").read_text())
+    # AC3 (D5). Mutation: parent the engine commit on the release commit
+    # (`-p target`) -> every source commit becomes reachable -> red.
+    check("AC3: no commit of the release source is reachable from the "
+          "instance, and nothing of it is kept (no ref, no FETCH_HEAD)",
+          _no_source_commit_reachable(inst, rel)
+          and sh(inst, "git", "for-each-ref", "--format=%(refname)"
+                 ).stdout.split() == ["refs/heads/main"]
+          and not (inst / ".git/FETCH_HEAD").exists())
+    r = _ugc("update")
+    check("AC6: after the finish, 'already on the newest' (the base is now "
+          "the engine commit, found by tree)",
+          r.returncode == 0 and "already on the newest" in r.stdout
+          and "v1.1.0" in r.stdout and _rp(inst, "MERGE_HEAD") is None,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:300]))
+    # AC5 again, on an instance updated this way, and the plain-git
+    # finish (AC8): v1.2.0 carries a migration; `git commit` finishes,
+    # and the next `gc update` runs it.
+    _mig = "lib/migrations/0099_rel_probe.py"
+    _rel_cut(rel, "v1.2.0", {
+        _mig: 'DESCRIPTION = "probe"\n\n\ndef migrate(root, report):\n'
+              '    (root / "probe-ran.txt").write_text("ran\\n")\n'})
+    prev = _rp(inst, "HEAD")
+    r = _ugc("update")
+    eng2 = _rp(inst, "MERGE_HEAD")
+    # The base is the NEWEST matching ancestor: here the finish's merge
+    # commit itself, whose tree is v1.1.0's exactly (the task work was
+    # never committed) — an equal base to the engine commit below it.
+    check("AC5: an instance updated this way finds its base with no flag "
+          "(v1.1.0's tree, from its own history)",
+          r.returncode == 0 and eng2
+          and _rp(inst, eng2 + "^") in (prev, eng)
+          and _rp(inst, eng2 + "^^{tree}") == _rp(rel, "v1.1.0^{tree}")
+          and "v1.1.0 -> v1.2.0" in r.stdout,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+    check("AC8: migrations do not run while the update is pending",
+          not (inst / "probe-ran.txt").exists())
+    sh(inst, "git", "commit", "-q", "--no-edit", "--no-gpg-sign")
+    r = _ugc("update")
+    check("AC8: finished by plain `git commit`, the next `gc update` runs "
+          "the migrations it left pending",
+          r.returncode == 0 and (inst / "probe-ran.txt").is_file()
+          and _rp(inst, "HEAD^2") == eng2 and _rp(inst, "HEAD^1") == prev,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+    # AC6: majors. v2.0.0 is newer, but the installed major is 1.
+    _rel_cut(rel, "v1.3.0", {"one-three.md": "1.3\n"})
+    _rel_cut(rel, "v2.0.0", {"two.md": "2.0\n"})
+    r = _ugc("update")
+    check("AC6: a higher major is not installed without the flag — the "
+          "newest 1.x is, and the note names --major",
+          r.returncode == 0 and _rp(inst, "MERGE_HEAD") is not None
+          and _rp(inst, "MERGE_HEAD^{tree}") == _rp(rel, "v1.3.0^{tree}")
+          and "--major" in r.stdout,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+    _ugc("update", "--finish")
+    r = _ugc("update")
+    check("AC6: on the newest 1.x, a 2.x release is still not installed",
+          r.returncode == 0 and _rp(inst, "MERGE_HEAD") is None
+          and "already on the newest release in 1.x" in r.stdout,
+          "rc=%s %s" % (r.returncode, r.stdout[-300:]))
+    r = _ugc("update", "--major")
+    check("AC6: --major crosses, per invocation",
+          r.returncode == 0
+          and _rp(inst, "MERGE_HEAD^{tree}") == _rp(rel, "v2.0.0^{tree}"),
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+    _ugc("update", "--abort")
+
+    # Pending detection keys on a gc-made engine commit, never on
+    # MERGE_HEAD alone: an operator's own merge in progress is theirs.
+    # Mutation: drop the trailer test in _pending_update -> --finish
+    # commits the operator's merge -> HEAD moves -> red.
+    sh(inst, "git", "checkout", "-q", "-b", "side")
+    (inst / "side.md").write_text("side\n")
+    sh(inst, "git", "add", "side.md")
+    sh(inst, "git", "commit", "-q", "-m", "side", "--no-gpg-sign")
+    sh(inst, "git", "checkout", "-q", "main")
+    sh(inst, "git", "merge", "-q", "--no-ff", "--no-commit", "side")
+    head = _rp(inst, "HEAD")
+    r = _ugc("update", "--finish")
+    check("an operator's own merge in progress is not taken for a pending "
+          "update (--finish refuses, HEAD unmoved)",
+          r.returncode != 0 and "no gc update is pending" in r.stderr
+          and _rp(inst, "HEAD") == head, r.stderr[:300])
+    r = _ugc("update")
+    check("...and a plain `gc update` refuses over it before changing "
+          "anything", r.returncode != 0 and _rp(inst, "HEAD") == head
+          and _rp(inst, "MERGE_HEAD") == _rp(inst, "side"), r.stderr[:300])
+    sh(inst, "git", "merge", "--abort")
+
+    # AC2 refusals: before ANY write. Mutation: move either check below
+    # the merge -> MERGE_HEAD appears -> red.
+    _rel_cut(rel, "v1.3.1", {"CLAUDE.md": (rel / "CLAUDE.md").read_text()
+                             + "\nrelease 1.3.1 line\n"})
+    (inst / "domains/staged.md").write_text("staged\n")
+    sh(inst, "git", "add", "domains/staged.md")
+    r = _ugc("update")
+    check("AC2: staged changes refuse the update before anything is written",
+          r.returncode != 0 and "the index has staged changes" in r.stderr
+          and _rp(inst, "MERGE_HEAD") is None, r.stderr[:300])
+    sh(inst, "git", "rm", "-q", "--cached", "domains/staged.md")
+    (inst / "CLAUDE.md").write_text((inst / "CLAUDE.md").read_text()
+                                    + "uncommitted edit\n")
+    r = _ugc("update")
+    check("AC2: an uncommitted edit on a path the release changes refuses, "
+          "naming the path, before anything is written",
+          r.returncode != 0 and "CLAUDE.md" in r.stderr
+          and "uncommitted changes sit on paths" in r.stderr
+          and _rp(inst, "MERGE_HEAD") is None
+          and "uncommitted edit" in (inst / "CLAUDE.md").read_text(),
+          r.stderr[:300])
+    sh(inst, "git", "checkout", "-q", "--", "CLAUDE.md")
+    # An IGNORED file at a path the release adds (critique pass 1, refute
+    # 3): git's merge overwrites it and an abort deletes it. Mutation:
+    # drop the `-o -i` listing from the dirty set -> no refusal -> red.
+    (rel / ".gc/shipped.txt").write_text("from the release\n")
+    sh(rel, "git", "add", "-f", ".gc/shipped.txt")
+    _rel_cut(rel, "v1.3.2", {})
+    (inst / ".gc/shipped.txt").write_text("MY PRIVATE NOTES\n")
+    r = _ugc("update")
+    check("AC2: an ignored file at a path the release adds refuses the "
+          "update, naming it",
+          r.returncode != 0 and ".gc/shipped.txt" in r.stderr
+          and (inst / ".gc/shipped.txt").read_text() == "MY PRIVATE NOTES\n"
+          and _rp(inst, "MERGE_HEAD") is None, r.stderr[:300])
+    (inst / ".gc/shipped.txt").unlink()
+    r = _ugc("update", "--dry-run")
+    check("--dry-run on an update says what it would install and writes "
+          "nothing",
+          r.returncode == 0 and "dry run: would install v1.3.2" in r.stdout
+          and _rp(inst, "MERGE_HEAD") is None,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:200]))
+
+    # A shipped migration that FAILS must not lock the update path: its
+    # fix arrives in a newer release (critique pass 1, simplify B1).
+    # Mutation: exit after a failed migration, as before -> the fix
+    # release is never merged -> red.
+    relm = _rel_new("migfail")
+    instm = _stamp(relm, "migfail")
+    _gm = lambda *a: sh(instm, sys.executable, str(instm / "bin/gc"), *a)
+    _mf = "lib/migrations/0098_fails.py"
+    _rel_cut(relm, "v1.1.0", {
+        _mf: 'DESCRIPTION = "fails"\n\n\ndef migrate(root, report):\n'
+             '    raise RuntimeError("broken migration")\n'})
+    _gm("update")
+    r = _gm("update", "--finish")
+    check("fixture: the v1.1.0 migration fails at the finish",
+          r.returncode != 0 and "FAILED" in r.stderr, r.stderr[-300:])
+    r = _gm("update")
+    check("a failed migration with nothing newer: retried, rc != 0, the "
+          "lookup said so", r.returncode != 0
+          and "looking for a newer release" in r.stdout
+          and _rp(instm, "MERGE_HEAD") is None,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[-200:]))
+    _rel_cut(relm, "v1.1.1", {
+        _mf: 'DESCRIPTION = "fixed"\n\n\ndef migrate(root, report):\n'
+             '    pass\n'})
+    r = _gm("update")
+    check("...and the release carrying its fix is merged for review",
+          _rp(instm, "MERGE_HEAD") is not None
+          and "v1.1.1" in r.stdout,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[-200:]))
+    r = _gm("update", "--finish")
+    check("...whose finish migrates the instance",
+          r.returncode == 0 and "0098" in r.stdout,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[-200:]))
+
+    # A nested instance (critique pass 1, refute 9): its root is not its
+    # repository's top, so no base can be found and a merge would land at
+    # the enclosing repo's root. Mutation: drop the toplevel check -> it
+    # refuses for another reason (no base) -> the message assert reds.
+    nest = tmp / "nest-outer"
+    nest.mkdir()
+    sh(nest, "git", "init", "-q", "-b", "main")
+    shutil.copytree(ENGINE, nest / "inst", ignore=shutil.ignore_patterns(
+        ".git", "tests", "__pycache__"))
+    (nest / "inst/.gc").mkdir(exist_ok=True)
+    (nest / "inst/.gc/settings.json").write_text(
+        json.dumps({"releaseSource": str(rel)}) + "\n")
+    sh(nest, "git", "add", "-A")
+    sh(nest, "git", "commit", "-q", "-m", "outer", "--no-gpg-sign")
+    r = sh(nest / "inst", sys.executable, str(nest / "inst/bin/gc"), "update")
+    check("a nested instance (not its repository's top) is refused",
+          r.returncode != 0 and "not the top of its own git repository"
+          in r.stderr, r.stderr[:300])
+
+    # AC4 — local changes survive one update.
+    rel4 = _rel_new("upd4")
+    inst4 = _stamp(rel4, "upd4")
+    _g4 = lambda *a: sh(inst4, sys.executable, str(inst4 / "bin/gc"), *a)
+    claude = (inst4 / "CLAUDE.md").read_text()
+    readme = (inst4 / "README.md").read_text()
+    (inst4 / "CLAUDE.md").write_text("local first line\n" + claude)
+    (inst4 / "README.md").write_text(readme + "local last line\n")
+    (inst4 / "docker/instance-own.Dockerfile").write_text("FROM scratch\n")
+    sh(inst4, "git", "add", "-A")
+    sh(inst4, "git", "commit", "-q", "-m", "local edits", "--no-gpg-sign")
+    _rel_cut(rel4, "v1.1.0", {"CLAUDE.md": claude + "release last line\n",
+                              "README.md": readme + "release last line\n",
+                              "LICENSE": None})
+    r = _g4("update")
+    conflicted = set(sh(inst4, "git", "diff", "--name-only",
+                        "--diff-filter=U").stdout.split())
+    check("AC4: a non-overlapping local edit to an engine file is kept "
+          "beside the release's",
+          (inst4 / "CLAUDE.md").read_text().startswith("local first line")
+          and "release last line" in (inst4 / "CLAUDE.md").read_text()
+          and "CLAUDE.md" not in conflicted)
+    check("AC4: an overlapping edit is a conflict left for the operator "
+          "(rc 1, named), nothing committed",
+          r.returncode == 1 and conflicted == {"README.md"}
+          and "README.md" in r.stdout and _rp(inst4, "MERGE_HEAD"),
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+    check("AC4: a file the instance added inside an engine directory is "
+          "kept; a file the release deleted is deleted",
+          (inst4 / "docker/instance-own.Dockerfile").is_file()
+          and not (inst4 / "LICENSE").exists())
+    r = _g4("update", "--finish")
+    check("--finish refuses while conflicts remain, naming them",
+          r.returncode != 0 and "README.md" in r.stderr
+          and _rp(inst4, "MERGE_HEAD") is not None, r.stderr[:300])
+    (inst4 / "README.md").write_text(readme + "local last line\n"
+                                     "release last line\n")
+    sh(inst4, "git", "add", "README.md")
+    r = _g4("update", "--finish")
+    check("...and finishes once they are resolved and staged",
+          r.returncode == 0 and _rp(inst4, "MERGE_HEAD") is None
+          and _rp(inst4, "HEAD^2") is not None, r.stderr[:300])
+
+    # AC7 — the bound-sessions question is asked before anything changes
+    # (backlog: gc-update-locks-out-its-own-unbinding). The release's
+    # migration ids are read from the release TREE against the applied
+    # mark (F2: the old three-dot diff needed shared history).
+    rel7 = _rel_new("lk")
+    lki = _stamp(rel7, "lk")
+    # A real task to bind: the sandbox's domain, committed on top of the
+    # stamp as an instance's own work would be.
+    shutil.copytree(root / "domains/testdom", lki / "domains/testdom")
     sh(lki, "git", "add", "-A")
-    sh(lki, "git", "commit", "-q", "-m", "downstream", "--no-gpg-sign")
-    (lku / "lk-engine.md").write_text("engine\n")
-    sh(lku, "git", "add", "-A")
-    sh(lku, "git", "commit", "-q", "-m", "engine, no migration",
-       "--no-gpg-sign")
-    sh(lki, "git", "remote", "add", "upstream", str(lku))
-    (lki / ".gc").mkdir(exist_ok=True)
+    sh(lki, "git", "commit", "-q", "-m", "domain work", "--no-gpg-sign")
+    _lkgc = lambda *a: sh(lki, sys.executable, str(lki / "bin/gc"), *a)
     (lki / ".gc/bindings.yaml").write_text(yaml.safe_dump(
         {"sess-lk": {"task": "TT-1-demo", "stage": "build"}}))
-    _lkgc = lambda *a: sh(lki, sys.executable, str(lki / "bin/gc"), *a)
+    _rel_cut(rel7, "v1.1.0", {"lk-engine.md": "engine\n"})
     r = _lkgc("update")
-    check("bound sessions do NOT block an update that lands no migration",
-          r.returncode == 0 and (lki / "lk-engine.md").is_file(),
+    check("AC7: bound sessions do NOT block an update that lands no "
+          "migration",
+          r.returncode == 0 and "lk-engine.md" in _staged(lki),
           "rc=%s %s" % (r.returncode, r.stderr[:300]))
+    _lkgc("update", "--finish")
     _lkp = "lib/migrations/0099_lock_probe.py"
-    (lku / _lkp).write_text(
-        'DESCRIPTION = "probe"\n\n\ndef migrate(root, report):\n    pass\n')
-    sh(lku, "git", "add", "-A")
-    sh(lku, "git", "commit", "-q", "-m", "engine, with migration",
-       "--no-gpg-sign")
+    _rel_cut(rel7, "v1.2.0", {
+        _lkp: 'DESCRIPTION = "probe"\n\n\ndef migrate(root, report):\n'
+              '    pass\n'})
+    head = _rp(lki, "HEAD")
     r = _lkgc("update")
-    check("...but one that lands a migration refuses BEFORE merging, "
-          "naming the session and the keystroke that clears it",
+    # Mutation: move the AC7 check below the merge -> the probe is staged
+    # and MERGE_HEAD exists -> red.
+    check("AC7: ...one that lands a migration refuses BEFORE changing "
+          "anything, naming the session and the keystroke that clears it",
           r.returncode != 0 and "sess-lk" in r.stderr
           and "gc bind TT-1-demo build --force" in r.stderr
-          and not (lki / _lkp).exists()
-          and sh(lki, "git", "rev-parse", "--verify", "-q",
-                 "MERGE_HEAD").returncode != 0,
+          and not (lki / _lkp).exists() and _rp(lki, "MERGE_HEAD") is None
+          and _rp(lki, "HEAD") == head,
           "rc=%s %s" % (r.returncode, r.stderr[:400]))
     r = _lkgc("bind", "TT-1-demo", "build", "--force")
     check("...that keystroke still works (the tree is still migrated)",
           r.returncode == 0, r.stderr[:300])
     r = _lkgc("update")
     check("...and the update goes through once the binding is cleared",
-          r.returncode == 0 and (lki / _lkp).is_file(),
+          r.returncode == 0 and (lki / _lkp).is_file()
+          and _rp(lki, "MERGE_HEAD") is not None,
           "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:300]))
-    # A tree that is ALREADY unmigrated names the by-hand exit: the guard
-    # refuses `gc bind --force` there, so naming it repeats the old lie.
+    # A binding made while the update is pending (by hand: the guard
+    # refuses `gc bind`/`launch` on the pending tree, whose lib/ is the
+    # release's): --finish asks again, and names the by-hand exit.
+    # Mutation: drop the --finish check -> the commit lands and migrate
+    # refuses on an unmigrated tree -> HEAD moves -> red.
     (lki / ".gc/bindings.yaml").write_text(yaml.safe_dump(
         {"sess-lk2": {"task": "TT-1-demo", "stage": "build"}}))
-    (lki / ".gc/migrations.yaml").unlink()
-    r = _lkgc("update")
-    check("an already-unmigrated tree with bindings names .gc/bindings.yaml, "
-          "never the keystroke the guard would refuse",
+    head = _rp(lki, "HEAD")
+    r = _lkgc("update", "--finish")
+    check("AC7: --finish re-asks before committing, naming "
+          ".gc/bindings.yaml (the guard refuses `gc bind` on a pending "
+          "tree)",
           r.returncode != 0 and "sess-lk2" in r.stderr
           and ".gc/bindings.yaml" in r.stderr
-          and "gc bind TT-1-demo build --force" not in r.stderr,
+          and "gc bind TT-1-demo build --force" not in r.stderr
+          and _rp(lki, "HEAD") == head and _rp(lki, "MERGE_HEAD"),
           "rc=%s %s" % (r.returncode, r.stderr[:400]))
+    (lki / ".gc/bindings.yaml").write_text("{}\n")
+    r = _lkgc("update", "--finish")
+    check("...and finishes, migrating, once it is cleared",
+          r.returncode == 0 and "0099" in r.stdout
+          and _rp(lki, "MERGE_HEAD") is None,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+
+    # The update's merge and commits under the full hostile config (the
+    # F63/F66-F69 family, carried to the new call path). The instance
+    # branch is NOT `main`: the mergeoptions blank is built from the
+    # CURRENT branch (the old table entry blanked `main` only, a residual
+    # the old comment declared — F69). Each mutation is named at its pin.
+    relh = _rel_new("hostile")
+    insth = _stamp(relh, "hostile", branch="trunk")
+    (insth / "local-note.md").write_text("downstream local work\n")
+    sh(insth, "git", "add", "-A")
+    sh(insth, "git", "commit", "-q", "-m", "downstream", "--no-gpg-sign")
+    _rel_cut(relh, "v1.1.0", {"engine-note.md": "engine change\n"})
+    for k, v in (
+            # F63: signing with a broken key. Mutation: drop --no-gpg-sign
+            # from the merge or the finish's commit -> rc!=0 -> red.
+            ("commit.gpgsign", "true"),
+            ("user.signingkey", "DEADBEEFDEADBEEF"),
+            ("gpg.program", "/nonexistent-gc5-gpg"),
+            # F66: drop --no-verify-signatures -> refused -> red.
+            ("merge.verifySignatures", "true"),
+            # F67: merge.ff=only refuses a --no-ff merge unless --no-ff is
+            # on the command line, which outranks it.
+            ("merge.ff", "only"),
+            # F68: pull.twohead=ours -> a merge with none of the engine.
+            # Mutation: drop --strategy=ort -> engine-note.md not staged.
+            ("pull.twohead", "ours"),
+            # F69: the accumulating `-s ours` in mergeoptions. Mutation:
+            # blank `branch.main.mergeoptions` (the old, static spelling)
+            # instead of the current branch's -> the ours forge -> red.
+            ("branch.trunk.mergeoptions", "--squash --commit -s ours"),
+            # autostash would stash and reapply dirty work around the
+            # merge; rerere would silently stage a recorded resolution.
+            ("merge.autoStash", "true"),
+            ("rerere.enabled", "true"),
+            ("rerere.autoUpdate", "true")):
+        sh(insth, "git", "config", k, v)
+    updhooks = tmp / "gc5-upd-hooks"
+    updhooks.mkdir()
+    for hname in ("prepare-commit-msg", "post-merge", "pre-merge-commit",
+                  "commit-msg", "post-commit", "reference-transaction"):
+        hp = updhooks / hname
+        hp.write_text("#!/bin/sh\ntouch '%s'\nexit 0\n"
+                      % (tmp / "gc5-upd-hook-fired"))
+        os.chmod(hp, 0o755)
+    hostile_env = {"GIT_CONFIG_COUNT": "1",
+                   "GIT_CONFIG_KEY_0": "core.hooksPath",
+                   "GIT_CONFIG_VALUE_0": str(updhooks)}
+    headh = _rp(insth, "HEAD")
+    r = sh(insth, sys.executable, str(insth / "bin/gc"), "update",
+           env=hostile_env)
+    check("gc update's merge survives the full hostile config "
+          "(F63/F66-F69, on a branch not named main): engine staged, "
+          "nothing committed, hooks silent",
+          r.returncode == 0 and _rp(insth, "HEAD") == headh
+          and _rp(insth, "MERGE_HEAD") is not None
+          and "engine-note.md" in _staged(insth)
+          and not (tmp / "gc5-upd-hook-fired").exists(),
+          "rc=%s out=%s err=%s" % (r.returncode, r.stdout[-200:],
+                                   r.stderr[:300]))
+    r = sh(insth, sys.executable, str(insth / "bin/gc"), "update",
+           "--finish", env=hostile_env)
+    check("...and its --finish commits a real merge, engine IN HEAD, hooks "
+          "silent",
+          r.returncode == 0 and _rp(insth, "HEAD^2") is not None
+          and sh(insth, "git", "cat-file", "-e",
+                 "HEAD:engine-note.md").returncode == 0
+          and _rp(insth, "MERGE_HEAD") is None
+          and not (tmp / "gc5-upd-hook-fired").exists(),
+          "rc=%s out=%s err=%s" % (r.returncode, r.stdout[-200:],
+                                   r.stderr[:300]))
+
+    # AC5's fallback: an instance whose tree matches no release commit.
+    relb = _rel_new("base")
+    instb = _stamp(relb, "base")
+    _gb = lambda *a: sh(instb, sys.executable, str(instb / "bin/gc"), *a)
+    # Rewrite the stamp as ONE commit whose tree matches nothing: an
+    # engine file edited before the first commit.
+    (instb / "CLAUDE.md").write_text((instb / "CLAUDE.md").read_text()
+                                     + "edited before any commit\n")
+    sh(instb, "git", "add", "-A")
+    sh(instb, "git", "commit", "-q", "--amend", "-m", "Initial commit",
+       "--no-gpg-sign")
+    _rel_cut(relb, "v1.1.0", {"engine-note.md": "engine change\n"})
+    headb = _rp(instb, "HEAD")
+    r = _gb("update")
+    check("AC5: no base found -> refuses, changes nothing, names --base "
+          "and says 'when unsure, older'",
+          r.returncode != 0 and "--base" in r.stderr and "OLDER" in r.stderr
+          and _rp(instb, "HEAD") == headb
+          and _rp(instb, "MERGE_HEAD") is None, r.stderr[:400])
+    r = _gb("update", "--base", "v9.9.9")
+    check("--base names only a real release tag",
+          r.returncode != 0 and "v1.0.0" in r.stderr
+          and _rp(instb, "HEAD") == headb, r.stderr[:300])
+    # Every refusal comes before the link commit (witness, build r1).
+    # Mutation: create the link before the AC2 checks -> HEAD moves -> red.
+    (instb / "domains/staged.md").write_text("staged\n")
+    sh(instb, "git", "add", "domains/staged.md")
+    r = _gb("update", "--base", "v1.0.0")
+    check("--base: a refusal fires BEFORE the link commit (HEAD unmoved)",
+          r.returncode != 0 and "the index has staged changes" in r.stderr
+          and _rp(instb, "HEAD") == headb, r.stderr[:300])
+    sh(instb, "git", "rm", "-q", "--cached", "domains/staged.md")
+    (instb / "engine-note.md").write_text("untracked, where the release "
+                                          "adds a file\n")
+    r = _gb("update", "--base", "v1.0.0")
+    # Mutation: move the overlap check below the link commit -> red.
+    check("--base: the dirty-overlap refusal also fires BEFORE the link "
+          "commit", r.returncode != 0
+          and "uncommitted changes sit on paths" in r.stderr
+          and _rp(instb, "HEAD") == headb, r.stderr[:300])
+    (instb / "engine-note.md").unlink()
+    r = _gb("update", "--base", "v1.0.0")
+    r = _gb("update", "--abort")
+    # Critique pass 1, refute B2: an abort left the link, and a too-new
+    # stated base then stuck. Mutation: drop the link reset in
+    # _update_abort -> HEAD stays on the link -> red.
+    check("--abort after --base removes the link commit too, so a base "
+          "can be stated again",
+          r.returncode == 0 and _rp(instb, "HEAD") == headb
+          and "link commit is removed" in r.stdout
+          and _rp(instb, "MERGE_HEAD") is None,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:200]))
+    # The link's update-ref fires reference-transaction (F18): pinned.
+    # Mutation: drop its -c core.hooksPath=/dev/null -> the hook fires.
+    r = sh(instb, sys.executable, str(instb / "bin/gc"), "update", "--base",
+           "v1.0.0", env=hostile_env)
+    check("--base under an env-injected hooksPath: no hook fires",
+          r.returncode == 0 and not (tmp / "gc5-upd-hook-fired").exists(),
+          "rc=%s %s" % (r.returncode, r.stderr[:300]))
+    link = _rp(instb, "HEAD")
+    p = _rp(instb, "HEAD^2")
+    check("AC5: --base adds one link commit: the branch's own tree, second "
+          "parent a parentless LOCAL commit of the named release's tree",
+          r.returncode == 0 and link != headb
+          and _rp(instb, "HEAD^1") == headb
+          and _rp(instb, "HEAD^{tree}") == _rp(instb, headb + "^{tree}")
+          and p and _rp(instb, p + "^") is None
+          and _rp(instb, p + "^{tree}") == _rp(relb, "v1.0.0^{tree}")
+          and p != _rp(relb, "v1.0.0^{commit}")
+          and _rp(instb, "MERGE_HEAD^") == p
+          # the plain-git abort form names the link (witness, build r1)
+          and "git reset --keep HEAD^" in r.stdout,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+    _gb("update", "--finish")
+    check("AC3 on the --base path too: no source commit reachable",
+          _no_source_commit_reachable(instb, relb))
+    r = _gb("update", "--base", "v1.0.0")
+    check("--base refuses once a base is found", r.returncode != 0
+          and "--base is for" in r.stderr, r.stderr[:300])
+    r = _gb("update")
+    check("...and the base is found unaided from then on",
+          r.returncode == 0 and "already on the newest" in r.stdout,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:300]))
+
+    # AC5, gc-prole's shape (D1): two roots — its own, and a PUBLIC commit
+    # merged in long ago — and that public commit precedes every tag.
+    relp = tmp / "prole-rel"
+    shutil.copytree(ENGINE, relp, ignore=shutil.ignore_patterns(
+        ".git", "tests", "__pycache__"))
+    sh(relp, "git", "init", "-q", "-b", "main")
+    sh(relp, "git", "add", "-A")
+    sh(relp, "git", "commit", "-q", "-m", "public r0", "--no-gpg-sign")
+    pub0 = _rp(relp, "HEAD")
+    instp = tmp / "prole-inst"
+    instp.mkdir()
+    sh(instp, "git", "init", "-q", "-b", "main")
+    (instp / "private.md").write_text("mine\n")
+    sh(instp, "git", "add", "-A")
+    sh(instp, "git", "commit", "-q", "-m", "own root", "--no-gpg-sign")
+    sh(instp, "git", "fetch", "-q", str(relp), "main")
+    sh(instp, "git", "merge", "-q", "--allow-unrelated-histories",
+       "--no-gpg-sign", "-m", "merge public", "FETCH_HEAD")
+    (instp / ".git/FETCH_HEAD").unlink()
+    (instp / ".gc").mkdir(exist_ok=True)
+    (instp / ".gc/settings.json").write_text(
+        json.dumps({"releaseSource": str(relp)}) + "\n")
+    sh(instp, sys.executable, str(instp / "bin/gc"), "status", "--all")
+    (instp / "domains/work.md").write_text("task work\n")
+    sh(instp, "git", "add", "-A")
+    sh(instp, "git", "commit", "-q", "-m", "task work", "--no-gpg-sign")
+    _rel_cut(relp, "v1.0.0", {"engine-note.md": "first release\n"})
+    r = sh(instp, sys.executable, str(instp / "bin/gc"), "update")
+    check("AC5: gc-prole's shape (two roots, a public ancestor before every "
+          "tag) finds its base with no flag: 'no tagged release' -> v1.0.0",
+          r.returncode == 0 and "no tagged release -> v1.0.0" in r.stdout
+          and _rp(instp, "MERGE_HEAD^") == pub0,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+
+    # The release source: a setting, read loudly.
+    r = sh(instp, sys.executable, "-c",
+           "import sys; sys.path.insert(0, 'lib'); import gclib; "
+           "print(gclib.release_source('/nonexistent-root'))")
+    check("releaseSource unset -> the public template, by https URL",
+          r.stdout.strip() == "https://github.com/proletesseract/"
+          "ground-control.git", r.stdout + r.stderr)
+    sh(instp, sys.executable, str(instp / "bin/gc"), "update", "--abort")
+    (instp / ".gc/settings.json").write_text('{"releaseSource": 7}\n')
+    r = sh(instp, sys.executable, str(instp / "bin/gc"), "update")
+    check("a non-string releaseSource refuses, naming the key",
+          r.returncode != 0 and "releaseSource" in r.stderr, r.stderr[:300])
+    (instp / ".gc/settings.json").write_text(
+        '{"releaseSource": "--upload-pack=false"}\n')
+    r = sh(instp, sys.executable, str(instp / "bin/gc"), "update")
+    # Mutation: drop the leading-dash test in release_source -> ls-remote
+    # fails instead, with a different message -> red.
+    check("a releaseSource that would read as an option is refused",
+          r.returncode != 0 and "must be a git URL or path" in r.stderr,
+          r.stderr[:300])
+    (instp / ".gc/settings.json").write_text(
+        json.dumps({"releaseSource": str(tmp / "no-such-source")}) + "\n")
+    r = sh(instp, sys.executable, str(instp / "bin/gc"), "update")
+    check("an unreachable source refuses, naming it, changing nothing",
+          r.returncode != 0 and "cannot list release tags" in r.stderr
+          and "no-such-source" in r.stderr
+          and _rp(instp, "MERGE_HEAD") is None, r.stderr[:300])
+
+    print("\n== base_branch: a project's declared task base (GC-V01 AC9) ==")
+    # Its own instance copy and its own source + bare "github", so the
+    # extra branches and projects reach no other fixture.
+    bbi = tmp / "bb-inst"
+    shutil.copytree(root, bbi)
+    bbsrc = tmp / "bb-src"
+    bbsrc.mkdir()
+    sh(bbsrc, "git", "init", "-q", "-b", "main")
+    (bbsrc / "main.go").write_text("package main\n")
+    sh(bbsrc, "git", "add", "-A")
+    sh(bbsrc, "git", "commit", "-q", "-m", "init", "--no-gpg-sign")
+    bbgh = tmp / "bb-github.git"
+    sh(tmp, "git", "init", "-q", "--bare", "-b", "main", str(bbgh))
+    sh(bbsrc, "git", "remote", "add", "origin", str(bbgh))
+    sh(bbsrc, "git", "push", "-q", "origin", "main")
+    bbadv = tmp / "bb-advance"
+    sh(tmp, "git", "clone", "-q", str(bbgh), str(bbadv))
+    sh(bbadv, "git", "checkout", "-q", "-b", "release/1.x")
+    (bbadv / "rel.go").write_text("package rel\n")
+    sh(bbadv, "git", "add", "-A")
+    sh(bbadv, "git", "commit", "-q", "-m", "release line", "--no-gpg-sign")
+    sh(bbadv, "git", "push", "-q", "origin", "release/1.x")
+    rel_tip = sh(bbgh, "git", "rev-parse", "release/1.x").stdout.strip()
+    main_tip = sh(bbgh, "git", "rev-parse", "main").stdout.strip()
+
+    def _bbproj(name, decl, source=bbsrc):
+        pd = bbi / "domains/testdom/projects" / name
+        pd.mkdir(parents=True)
+        (pd / "project.md").write_text(
+            "---\nwork_repo: %s\npush_home: none\n%s---\n# %s\n"
+            % (source, decl, name))
+
+    _bbproj("bbproj", "base_branch: release/1.x\n")
+    r = gc(bbi, "new", "bbproj", "BB-1")
+    bbclone = tmp / "bb-src-BB-1"
+    # Mutation: drop `default = base_branch` -> the cut comes from main ->
+    # the rel.go assert reds.
+    check("gc new cuts the task branch from the declared base_branch, not "
+          "the remote's default",
+          r.returncode == 0
+          and sh(bbclone, "git", "rev-parse", "HEAD").stdout.strip()
+          == rel_tip and (bbclone / "rel.go").is_file()
+          and sh(bbclone, "git", "symbolic-ref",
+                 "refs/remotes/origin/HEAD").stdout.strip()
+          == "refs/remotes/origin/release/1.x",
+          "rc=%s %s" % (r.returncode, (r.stdout + r.stderr)[-300:]))
+    (bbadv / "rel2.go").write_text("package rel\n")
+    sh(bbadv, "git", "add", "-A")
+    sh(bbadv, "git", "commit", "-q", "-m", "release line 2", "--no-gpg-sign")
+    sh(bbadv, "git", "push", "-q", "origin", "release/1.x")
+    r = gc(bbi, "refresh", "BB-1")
+    # Mutation: restore the rsplit("/") in _refresh_base -> it fetches
+    # refs/heads/1.x, which does not exist -> red.
+    check("gc refresh measures against a base branch whose name has a "
+          "slash (release/1.x, never 1.x)",
+          r.returncode == 0 and "behind origin/release/1.x by 1" in r.stdout,
+          "rc=%s %s" % (r.returncode, (r.stdout + r.stderr)[-300:]))
+    _bbproj("bbabsent", "base_branch: no-such-branch\n")
+    r = gc(bbi, "new", "bbabsent", "BB-2")
+    check("a declared base_branch absent from the remote: gc new dies "
+          "naming it, creating nothing (no fallback)",
+          r.returncode != 0 and "no-such-branch" in r.stderr
+          and not (bbi / "domains/testdom/projects/bbabsent/tasks/BB-2"
+                   ).exists() and not (tmp / "bb-src-BB-2").exists(),
+          "rc=%s %s" % (r.returncode, r.stderr[-300:]))
+    _bbproj("bbbad", "base_branch: bad..name\n")
+    r = gc(bbi, "new", "bbbad", "BB-3")
+    check("a base_branch git would not accept as a branch name is refused",
+          r.returncode != 0 and "not a valid branch name" in r.stderr,
+          "rc=%s %s" % (r.returncode, r.stderr[-300:]))
+    # No URL origin: the declared base is the work repo checkout's own
+    # branch (the meaning AC9 left to build, documented in the accessor).
+    bbloc = tmp / "bb-local"
+    bbloc.mkdir()
+    sh(bbloc, "git", "init", "-q", "-b", "main")
+    (bbloc / "a.go").write_text("package a\n")
+    sh(bbloc, "git", "add", "-A")
+    sh(bbloc, "git", "commit", "-q", "-m", "init", "--no-gpg-sign")
+    sh(bbloc, "git", "checkout", "-q", "-b", "stable")
+    (bbloc / "stable.go").write_text("package a\n")
+    sh(bbloc, "git", "add", "-A")
+    sh(bbloc, "git", "commit", "-q", "-m", "stable", "--no-gpg-sign")
+    stable_tip = sh(bbloc, "git", "rev-parse", "HEAD").stdout.strip()
+    sh(bbloc, "git", "checkout", "-q", "main")
+    _bbproj("bblocal", "base_branch: stable\n", source=bbloc)
+    r = gc(bbi, "new", "bblocal", "BB-4")
+    check("with no URL origin, base_branch names the work repo's own "
+          "branch",
+          r.returncode == 0 and sh(tmp / "bb-local-BB-4", "git", "rev-parse",
+                                   "HEAD").stdout.strip() == stable_tip,
+          "rc=%s %s" % (r.returncode, (r.stdout + r.stderr)[-300:]))
+    _bbproj("bblocalabsent", "base_branch: nope\n", source=bbloc)
+    r = gc(bbi, "new", "bblocalabsent", "BB-5")
+    check("...and dies, leaving nothing behind, when that branch is absent",
+          r.returncode != 0 and "nope" in r.stderr
+          and not (tmp / "bb-local-BB-5").exists(),
+          "rc=%s %s" % (r.returncode, r.stderr[-300:]))
+    check("fixture: main and release/1.x differ", main_tip != rel_tip)
 
     # archive-tag (F64 — found BY the census below): tag.gpgSign=true
     # silently promotes the lightweight tag to a signed annotated one
@@ -10464,14 +11110,32 @@ model_reasoning_effort = "high"
                 "subcommand; the load-bearing site flag --no-renames "
                 "(F45/F47) is pinned by its own fixtures, not here",
         "fetch": "ref transfer, no commit created; reference-"
-                 "transaction fires (F65). TWO sites, different "
-                 "truths: cmd_update's instance fetch is check=True "
-                 "— a hostile hook abort dies LOUDLY; cmd_new's "
+                 "transaction fires (F65) when a ref moves. TWO "
+                 "kinds of site: cmd_update's release fetch moves NO "
+                 "ref (--no-write-fetch-head, by URL, no refspec "
+                 "destination — GC-V01 F19) and is check=False with "
+                 "a loud die on failure; cmd_new's "
                  "PROVISIONING fetch into the seconds-old clone is "
                  "check=False with timeout=60 by design (offline "
                  "hosts fall back to cutting from clone HEAD, with "
                  "the provenance printed — GC-006 D3). Declared "
                  "residual, raised at the r4 gate",
+        "check-ref-format": "pure syntax check of a ref name "
+                            "(project_base_branch asks git whether "
+                            "base_branch is a valid branch); reads no "
+                            "config, touches no repo state",
+        "ls-tree": "read-only tree listing (cmd_update reads the "
+                   "release tree's lib/migrations/ ids); no ref, index "
+                   "or worktree write, no hook, no signing",
+        "commit-tree": "creates a commit OBJECT only — moves no ref, "
+                       "fires no hook, and ignores commit.gpgSign "
+                       "(probed, GC-V01 F18); every site passes "
+                       "--no-gpg-sign anyway",
+        "update-ref": "moves one ref; fires reference-transaction "
+                      "(GC-V01 F18), so its one site (update's --base "
+                      "link commit) pins -c core.hooksPath=/dev/null "
+                      "itself, and passes the old value so a moved "
+                      "branch refuses",
         "checkout": "the task-branch cut in the fresh CLONE (GC-006 "
                     "provisioning): reference-transaction fires and "
                     "a hostile hook ABORTS it rc 128 (F65) — "
@@ -12482,6 +13146,15 @@ model_reasoning_effort = "high"
             "the same flag in the archived witness rationale, moved out of "
             "the constitution 2026-10-01 so stage sessions load the "
             "procedure and not the F54/F59/F61 measurements behind it",
+        ("README.md", "--cached"):
+            "git diff flag the Updates section names: how the operator "
+            "reviews the release gc update leaves staged, uncommitted",
+        ("docs/releasing.md", "--no-ff"):
+            "git merge flag the release note names: how gc update "
+            "applies a release, never fast-forwarded",
+        ("docs/releasing.md", "--no-commit"):
+            "git merge flag the release note names: gc update leaves "
+            "the release merged and uncommitted for review",
         ("README.md", "--api-key"):
             "vLLM server flag named as an example bearer-token source in "
             "the per-mode credentials section, not a gc flag",

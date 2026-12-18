@@ -160,8 +160,10 @@ def _require_migrated(root):
             "through %d, but the engine ships %04d. The code now running "
             "expects the new layout — on this tree round paths, freeze "
             "rules and mounts would all misfire.\n"
-            "Run `gc update` (or `python3 lib/migrate.py %s` if this "
-            "instance has no upstream remote), then retry."
+            "Run `gc update` — it runs the pending migrations, or, if a "
+            "release is merged but not committed, says how to finish it "
+            "(the migrations alone: `python3 lib/migrate.py %s`), then "
+            "retry."
             % (migrate.mark_path(root), applied, latest, root))
 
 
@@ -759,6 +761,7 @@ def cmd_new(args):
     # the suggestion).
     try:
         push_home = gclib.project_push_home(project_dir)
+        base_branch = gclib.project_base_branch(project_dir)
     except Exception as e:
         die(str(e))
 
@@ -868,7 +871,23 @@ def cmd_new(args):
         default = None
         detached = False
         probe_timed_out = False
-        if url:
+        if url and base_branch:
+            # A declared base (GC-V01 AC9) replaces the probed default and
+            # is asked of the remote BEFORE anything is created. Absent, or
+            # unanswerable: die — falling back would cut the task from a
+            # base the project said not to use.
+            try:
+                has = _remote_has_branch(source, url, base_branch)
+            except RuntimeError as e:
+                die("project.md declares `base_branch: %s`, but %s could not "
+                    "be asked for it (%s). Nothing was created."
+                    % (base_branch, url, e))
+            if not has:
+                die("project.md declares `base_branch: %s`, but %s has no "
+                    "such branch. Push it, or fix the declaration. Nothing "
+                    "was created." % (base_branch, url))
+            default = base_branch
+        elif url:
             r = gclib.git(source, "ls-remote", "--symref", url, "HEAD",
                           check=False, timeout=60)
             m = re.match(r"ref:\s+refs/heads/(\S+)\s+HEAD", r.stdout)
@@ -936,12 +955,33 @@ def cmd_new(args):
                           "refs/remotes/origin/%s" % default)
                 base = "refs/remotes/origin/%s" % default
                 provenance = "origin/%s fetched from %s" % (default, url)
+            elif base_branch:
+                shutil.rmtree(clone, ignore_errors=True)  # host-io: removing the clone THIS invocation created seconds ago (the occupied-path check refused any pre-existing path)
+                die("fetching the declared base branch %s from %s failed "
+                    "(%s). Nothing was left behind — retry."
+                    % (base_branch, url,
+                       r.stderr.strip() or "rc %d" % r.returncode))
             else:
                 provenance = "clone HEAD (fetch from %s FAILED)" % url
                 print("  ⚠ fetch from %s failed (%s) — the task branch is "
                       "cut from the clone's HEAD, i.e. the source "
                       "checkout's tip, which may be stale"
                       % (url, r.stderr.strip() or "rc %d" % r.returncode))
+        elif base_branch:
+            # No URL origin: the declared base is the work repo checkout's
+            # own branch, which the clone carries as origin/<name>. Pointed
+            # at by origin/HEAD, so refresh and the drift line follow it.
+            ref = "refs/remotes/origin/%s" % base_branch
+            if gclib.git(clone, "rev-parse", "-q", "--verify",
+                         ref + "^{commit}", check=False).returncode != 0:
+                shutil.rmtree(clone, ignore_errors=True)  # host-io: removing the clone THIS invocation created seconds ago (the occupied-path check refused any pre-existing path)
+                die("project.md declares `base_branch: %s`, but %s (which "
+                    "has no URL origin) has no such branch. Nothing was "
+                    "left behind." % (base_branch, source))
+            gclib.git(clone, "symbolic-ref", "refs/remotes/origin/HEAD", ref)
+            base, default = ref, base_branch
+            provenance = "origin/%s (declared base_branch, from %s)" % (
+                base_branch, source)
         # A typed `--branch` that already exists on the remote (someone
         # else's PR branch, typically) is CONTINUED, not cut: fetched from
         # the URL straight into the clone — the source checkout rarely has
@@ -1595,7 +1635,7 @@ def _print_base_drift(state):
         if c.returncode != 0 or len(parts) != 2:
             continue
         behind = int(parts[0])
-        short = ref.rsplit("/", 1)[-1]
+        short = ref.removeprefix("refs/remotes/origin/")
         if behind:
             print("  ⚠ %s: task branch is behind origin/%s by %d (as of the "
                   "last refresh) — merge it in before the gate: gc refresh "
@@ -3131,8 +3171,11 @@ def _refresh_base(clone):
         die("%s has no origin to refresh from" % clone)
     r = gclib.git(clone, "symbolic-ref", "-q", "refs/remotes/origin/HEAD",
                   check=False)
-    default = (r.stdout.strip().rsplit("/", 1)[-1]
-               if r.returncode == 0 and r.stdout.strip() else None)
+    # Strip the tracking prefix, never split on the last `/`: a base branch
+    # may contain slashes (`release/1.x`, GC-V01 AC9).
+    ref = r.stdout.strip() if r.returncode == 0 else ""
+    default = (ref[len("refs/remotes/origin/"):]
+               if ref.startswith("refs/remotes/origin/") else None)
     if not default:
         r = gclib.git(clone, "ls-remote", "--symref", base, "HEAD",
                       check=False, timeout=60)
@@ -6710,80 +6753,503 @@ def cmd_launch(args):
 
 
 # ---------------------------------------------------------------- update ----
+#
+# An instance is detached from the release source's history (GC-V01 D5): a
+# GitHub "Use this template" stamp is ONE parentless commit whose tree is the
+# template's (F16), and no commit of the source is ever reachable from the
+# instance branch. A release therefore arrives as a LOCALLY MADE "engine
+# commit" — the release's exact tree, parented on the instance's BASE (its
+# newest commit whose tree equals a commit of the release history) — merged
+# like a vendor branch. The three-way merge (base -> release vs base ->
+# instance) is what keeps instance work: no list of engine-owned paths.
+#
+# The update STOPS with that merge applied and uncommitted (D6, D7): the
+# operator reviews `git diff --cached` and finishes (`gc update --finish`, or
+# plain `git commit`) or aborts (`gc update --abort`, or `git merge --abort`).
+# Every refusal runs before the first write (AC2, AC7).
+#
+# Nothing of the source is kept: no remote, no ref, no FETCH_HEAD (F19) —
+# only the fetched objects, unreachable until the engine commit's tree
+# references the release's. A pending update is recognised OFFLINE by its
+# MERGE_HEAD: a gc-made engine commit carries the trailer below.
 
-def _update_lands_migrations(root):
-    """(would_land, already_pending) — would merging upstream/main leave
-    migrations pending on this tree? Pending NOW (root's own lib is ahead
-    of the applied mark), or migration files upstream ADDS since the
-    merge base. Read after the fetch, before the merge."""
+_RELEASE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+_RELEASE_TRAILER = "Gc-Release"
+
+
+def _release_tags(root, url):
+    """{name: (version, commit)} for the STABLE release tags at `url` —
+    `vMAJOR.MINOR.PATCH` exactly; a pre-release (`v2.0.0-rc1`) never
+    matches. Commits are PEELED (an annotated tag's `^{}` line wins over
+    its tag-object line). Dies when the source cannot be listed."""
+    r = gclib.git(root, "ls-remote", "--tags", url, check=False, timeout=60)
+    if r.returncode != 0:
+        die("cannot list release tags at %s:\n  %s\nCheck the network, or "
+            "the \"releaseSource\" in .gc/settings.json. Nothing was changed."
+            % (url, r.stderr.strip() or "rc %d" % r.returncode))
+    tags = {}
+    for ln in r.stdout.splitlines():
+        sha, _, ref = ln.partition("\t")
+        if not ref.startswith("refs/tags/"):
+            continue
+        name = ref[len("refs/tags/"):]
+        peeled = name.endswith("^{}")
+        name = name[:-3] if peeled else name
+        m = _RELEASE_TAG_RE.match(name)
+        if not m:
+            continue
+        if peeled or name not in tags:
+            tags[name] = (tuple(int(x) for x in m.groups()), sha.strip())
+    return tags
+
+
+def _vstr(version):
+    return "v%d.%d.%d" % version
+
+
+def _commit_object(root, sha):
+    """(parents, message) of a commit, read from the raw object —
+    `cat-file`, never `log`, whose output config can reshape
+    (log.showSignature prepends lines to any format)."""
+    raw = gclib.git(root, "cat-file", "commit", sha).stdout
+    head, _, msg = raw.partition("\n\n")
+    parents = [ln.split()[1] for ln in head.splitlines()
+               if ln.startswith("parent ")]
+    return parents, msg
+
+
+def _pending_update(root):
+    """(engine_commit, release_name) when a gc update is applied and
+    uncommitted, else None. Offline by design: MERGE_HEAD names a
+    single-parent commit whose message carries the Gc-Release trailer —
+    so an unrelated merge the operator has in progress is never taken
+    for one (it falls to require_no_merge's refusal instead)."""
+    r = gclib.git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD^{commit}",
+                  check=False)
+    sha = r.stdout.strip()
+    if r.returncode != 0 or not sha:
+        return None
+    parents, msg = _commit_object(root, sha)
+    m = re.search(r"(?m)^%s: (\S+)$" % _RELEASE_TRAILER, msg)
+    if len(parents) != 1 or not m:
+        return None
+    return sha, m.group(1)
+
+
+def _commit_trees(root, *revs):
+    """[(commit, tree)] for every commit reachable from `revs`, newest
+    first in TOPOLOGICAL order — a child always before its parents, so
+    the first match of a walk is the newest ancestor that matches."""
+    out = gclib.git(root, "rev-list", "--topo-order", "--format=%T",
+                    *revs).stdout.split()
+    # `--format` output is "commit <sha>" then the formatted line.
+    return [(out[i + 1], out[i + 2]) for i in range(0, len(out) - 2, 3)
+            if out[i] == "commit"]
+
+
+def _release_migrations(root, commit):
+    """Migration ids shipped in `commit`'s lib/migrations/."""
     import migrate
+    r = gclib.git(root, "ls-tree", "--name-only", "-z",
+                  "%s:lib/migrations" % commit, check=False, text=False)
+    if r.returncode != 0:
+        return []
+    return [int(m.group(1)) for m in
+            (migrate._MIGRATION_RE.match(n)
+             for n in gclib._parse_names_z(r.stdout)) if m]
+
+
+def _refuse_bound_if_migrations(root, ids, header, unmigrated=False):
+    """AC7: sessions bound and migrations beyond the applied mark would
+    land -> refuse, with today's remedy text. Asked while every keystroke
+    still works (gc-update-locks-out-its-own-unbinding): after the engine
+    lands, the dispatch guard refuses `gc bind --force` itself — which is
+    already true while an update is pending (`unmigrated`), since the
+    working tree's lib/ is the release's."""
+    import migrate
+    bound = gclib.load_bindings(root)
     applied = migrate.applied_level(root)
-    pending = any(mid > applied for mid, _, _ in migrate.discover(root / "lib"))
-    if pending:
-        return True, True
-    r = gclib.git(root, "diff", "--name-only", "--diff-filter=A",
-                  "HEAD...upstream/main", "--", "lib/migrations/", check=False)
-    incoming = r.returncode == 0 and any(
-        migrate._MIGRATION_RE.match(Path(ln.strip()).name)
-        for ln in r.stdout.splitlines() if ln.strip())
-    return incoming, False
+    if bound and any(i > applied for i in ids):
+        die(migrate.bound_sessions_refusal(
+            bound, unmigrated=unmigrated,
+            header="%s — it would land migrations, and %d session(s) are "
+                   "still bound:" % (header, len(bound))))
+
+
+def _run_migrations(root, dry_run):
+    """Migrations run as a SUBPROCESS, in a fresh interpreter: this
+    process parsed bin/gc and lib/ before the update replaced them, so a
+    migration that arrived with it does not exist as far as this
+    interpreter is concerned (GC-002 F24, D1)."""
+    script = root / "lib" / "migrate.py"
+    if not script.is_file():
+        return 0
+    argv = [sys.executable, str(script), str(root)]
+    if dry_run:
+        argv.append("--dry-run")
+    return subprocess.run(argv).returncode
+
+
+def _unmerged(root):
+    """Paths with unmerged index entries — the update's conflicts."""
+    return sorted(set(ln.split("\t", 1)[-1] for ln in gclib.git(
+        root, "ls-files", "-u", "--", ":/").stdout.splitlines()))
+
+
+def _tree(root, rev):
+    return gclib.git(root, "rev-parse", "%s^{tree}" % rev).stdout.strip()
+
+
+def _names(r):
+    """The paths of a `-z` name listing (a text=False git result).
+    Takes the RESULT, not git's argv, so each call stays literal at its
+    site, where the git() census can judge it."""
+    return set(gclib._parse_names_z(r.stdout))
+
+
+def _finish_lines(release, linked=False):
+    return ("Review:  git diff --cached        what the release changes in "
+            "your tree\n"
+            "         git diff --name-only --diff-filter=U   conflicts, if "
+            "any — resolve each, then `git add <file>`\n"
+            "Finish:  gc update --finish       (or: git commit, then "
+            "gc update — it runs the migrations)\n"
+            "Abort:   gc update --abort        (or: git merge --abort%s)\n"
+            "Nothing is committed until you finish; the release is %s."
+            % (", then `git reset --keep HEAD^` to drop the --base link "
+               "commit" if linked else "", release))
+
+
+def _refuse_foreign_staged(root, release, mode):
+    """AC2 while an update is pending: refuse when the index holds paths
+    that are NOT the release's own change set (merge base -> engine
+    commit). `--finish` would commit them under the update's message, and
+    `--abort` (`merge --abort`, a `reset --merge`) discards staged entries
+    — a staged edit is lost, a newly added file deleted from disk (critique
+    pass 1, refute B1). The plain-git forms stay for a deliberate choice."""
+    foreign = sorted(
+        _names(gclib.git(root, "diff", "--cached", "--name-only", "-z",
+                         "--no-renames", "--no-ext-diff", "HEAD", "--",
+                         text=False))
+        - _names(gclib.git(root, "diff", "--name-only", "-z", "--no-renames",
+                           "--no-ext-diff", "HEAD...MERGE_HEAD", "--",
+                           text=False)))
+    if foreign:
+        die("staged changes that are not part of the %s update:\n  %s\n"
+            "`gc update --%s` would %s them. Unstage them first — `git "
+            "restore --staged <file>` keeps your edits in the tree — or, if "
+            "that is what you mean, use the plain-git form (%s)."
+            % (release, "\n  ".join(foreign[:20]), mode,
+               "commit them with the update" if mode == "finish"
+               else "discard", "`git commit`, then `gc update`"
+               if mode == "finish" else "`git merge --abort`"))
+
+
+def _unfinished_link(root):
+    """(first_parent, tag) when HEAD is the link commit of a `--base`
+    update that never finished, else None. After a finish HEAD is the
+    merge, so a link at HEAD means the update was aborted or not yet
+    applied."""
+    head = gclib.git(root, "rev-parse", "HEAD").stdout.strip()
+    parents, msg = _commit_object(root, head)
+    m = re.search(r"(?m)^Gc-Release-Link: (\S+)$", msg)
+    if len(parents) == 2 and m:
+        return parents[0], m.group(1), head
+    return None
+
+
+def _update_finish(root, pending, dry_run):
+    import migrate
+    _, release = pending
+    conflicts = _unmerged(root)
+    if conflicts:
+        die("the %s update still has conflicts — resolve each, `git add` "
+            "it, then run `gc update --finish` again:\n  %s"
+            % (release, "\n  ".join(conflicts)))
+    _refuse_foreign_staged(root, release, "finish")
+    # The merged tree's own lib/ is what the commit installs.
+    _refuse_bound_if_migrations(
+        root, [mid for mid, _, _ in migrate.discover(root / "lib")],
+        "gc update --finish REFUSED before committing", unmigrated=True)
+    gclib.git(root, "commit", "--no-edit")
+    print("committed the %s update." % release, flush=True)
+    sys.exit(_run_migrations(root, dry_run))
+
+
+def _update_abort(root, pending):
+    _, release = pending
+    _refuse_foreign_staged(root, release, "abort")
+    gclib.git(root, "merge", "--abort", check=True,
+              no_defaults="`merge --abort` takes no options — the "
+              "table's merge pins would make it die '--abort expects "
+              "no arguments'; it creates no commit, only restores "
+              "HEAD/index/tree to before the update's merge")
+    link = _unfinished_link(root)
+    if link:
+        # A --base update made a link commit before its merge. Aborting the
+        # update removes it too, so a wrong base can be restated (critique
+        # pass 1, refute B2). Its tree is its first parent's, so the index
+        # and the tree stay consistent.
+        gclib.git(root, "-c", "core.hooksPath=/dev/null", "update-ref",
+                  "-m", "gc update --abort: drop the --base %s link"
+                  % link[1], "HEAD", link[0], link[2])
+    print("aborted the %s update: HEAD, index and tree are as they were "
+          "before it%s. Uncommitted work outside the update is untouched."
+          % (release, " (the --base link commit is removed too)"
+             if link else ""))
+
+
+def _pick_target(tags, installed, major):
+    """(target (version, commit), newest version). Within the installed
+    major unless `major` or nothing is installed (not a crossing)."""
+    stable = sorted(tags.values())
+    pool = stable if installed is None or major else \
+        [vc for vc in stable if vc[0][0] == installed[0]]
+    return pool[-1], stable[-1][0]
 
 
 def cmd_update(args):
+    import migrate
     root = require_root()
-    gclib.git(root, "fetch", "upstream")
-    # Ask the live-bindings question BEFORE the merge. lib/migrate.py
-    # refuses to migrate while any session is bound — but it runs after
-    # the merge below has already replaced the engine, at which point the
-    # tree is unmigrated and the dispatch guard in main() refuses every
-    # keystroke but update/help, `gc bind --force` included: the remedy
-    # the refusal named was the one command its own precondition had
-    # disabled, and re-running `gc update` re-refused on the same
-    # bindings (backlog: gc-update-locks-out-its-own-unbinding). Asked
-    # here, while every keystroke still works, and only when the merge
-    # would actually strand something — an update that lands no migration
-    # proceeds with sessions bound, as it always has. Not gated on
-    # --dry-run: that flag previews the MIGRATIONS but the merge is real.
-    bound = gclib.load_bindings(root)
-    if bound:
-        import migrate
-        lands, already = _update_lands_migrations(root)
-        if lands:
-            die(migrate.bound_sessions_refusal(
-                bound, unmigrated=already,
-                header="gc update REFUSED before merging — this update "
-                       "would land migrations, and %d session(s) are still "
-                       "bound:" % len(bound)))
-    # Merge pins from git()'s injection table (F63 gpgsign, F66
-    # verifySignatures, F67 merge.ff=only — loud bricks; F68
-    # pull.twohead=ours — a SILENT forge that recorded a merge with
-    # no engine content in it; F69 mergeoptions, closed for `main` by
-    # the table's blank. Each pinned off. No claim the list is
-    # complete — four critique rounds each found more; the one
-    # NARROWED residual is an instance branch renamed away from
-    # `main`, whose own mergeoptions silently re-arm the forge, F69).
-    r = gclib.git(root, "merge", "upstream/main", "--no-edit", check=False)
-    print(r.stdout or r.stderr)
-    if r.returncode != 0:
-        die("merge failed — if the output above shows a conflict, resolve "
-            "it and re-run `gc update`; a non-conflict fatal here usually "
-            "means a git config this merge cannot satisfy, or a git older "
-            "than a flag this merge uses (check the message). No "
-            "migrations were run, so the instance is still consistent "
-            "with the engine it had.")
-    # Migrations run as a SUBPROCESS, in a fresh interpreter. THIS process
-    # parsed bin/gc and lib/ before the merge above replaced them, so a
-    # migration that arrived in that merge does not exist as far as this
-    # interpreter is concerned — calling it directly would first fire on the
-    # NEXT update, leaving exactly the new-engine-over-old-tree window the
-    # design exists to eliminate (GC-002 F24, GC-002 D1).
-    migrate = root / "lib" / "migrate.py"
-    if not migrate.is_file():
+    pending = _pending_update(root)
+    if args.finish or args.abort:
+        if args.finish and args.abort:
+            die("--finish and --abort are opposites; pick one")
+        mode = "finish" if args.finish else "abort"
+        if args.abort and args.dry_run:
+            die("--dry-run previews migrations; --abort runs none")
+        if args.finish and args.dry_run:
+            die("--dry-run cannot preview a finish: the commit is real, "
+                "and skipping its migrations would leave the instance "
+                "unmigrated. Run `gc update --finish` without it.")
+        if pending is None:
+            die("no gc update is pending here (MERGE_HEAD is not a gc engine "
+                "commit) — nothing to %s" % mode)
+        if args.finish:
+            _update_finish(root, pending, args.dry_run)
+        else:
+            _update_abort(root, pending)
         return
-    argv = [sys.executable, str(migrate), str(root)]
+    if pending is not None:
+        # While an update is pending its engine is in the working tree but
+        # not committed: migrations do not run until it is finished (AC8).
+        print("a gc update to %s is applied and NOT committed.\n%s"
+              % (pending[1], _finish_lines(pending[1],
+                                           bool(_unfinished_link(root)))))
+        return
+
+    # Offline refusals first: they hold for the migrations below as much
+    # as for the merge (critique pass 1, refute 5, 9).
+    top = gclib.git(root, "rev-parse", "--show-toplevel",
+                    check=False).stdout.strip()
+    if not top or Path(top).resolve() != Path(root).resolve():
+        die("%s is not the top of its own git repository (%s) — an "
+            "instance must be its repo's root for gc update to find its "
+            "base. Nothing was changed." % (root, top or "no repository"))
+    branch = gclib.git(root, "symbolic-ref", "-q", "--short", "HEAD",
+                       check=False).stdout.strip()
+    if not branch:
+        die("HEAD is detached — check out the instance branch first. "
+            "Nothing was changed.")
+    gclib.require_no_merge(root)
+
+    # Migrations the last update left pending — a finish by plain `git
+    # commit` — run FIRST, offline, and a successful run stops there: a
+    # newer engine never merges over an unmigrated tree. A FAILED run goes
+    # on to look for a newer release, because the fix for a broken
+    # migration arrives in one (critique pass 1, simplify B1).
+    latest = max((mid for mid, _, _ in migrate.discover(root / "lib")),
+                 default=0)
+    mig_rc = 0
+    if migrate.applied_level(root) < latest:
+        print("migrations are pending on this tree (a fresh instance, or an "
+              "update finished with plain `git commit`): running them first.",
+              flush=True)
+        mig_rc = _run_migrations(root, args.dry_run)
+        if mig_rc == 0 or args.dry_run:
+            if mig_rc == 0:
+                print("Run `gc update` again to look for a newer release.")
+            sys.exit(mig_rc)
+        print("\nthe pending migrations did not complete (above) — looking "
+              "for a newer release, which may carry the fix.", flush=True)
+
+    try:
+        url = gclib.release_source(root)
+    except ValueError as e:
+        die(str(e))
+    # url.*.insteadOf can repoint the source (live on the maintainer's own
+    # host, F17); the operator's rewrite is honoured, but said out loud.
+    eff = gclib.git(root, "ls-remote", "--get-url", url,
+                    check=False).stdout.strip()
+    shown = url if not eff or eff == url else \
+        "%s (your git config rewrites it to %s)" % (url, eff)
+    tags = _release_tags(root, url)
+    if not tags:
+        die("%s has no release tags (vMAJOR.MINOR.PATCH). Nothing was "
+            "changed." % shown)
+    names = ", ".join(sorted(tags, key=lambda n: tags[n][0]))
+    # Fetch by URL: no remote, no ref, no FETCH_HEAD (F19). No --depth —
+    # the base is found by walking the release history. --no-auto-gc: an
+    # auto-gc under an aggressive gc.pruneExpire would prune the objects
+    # just fetched, which nothing references yet.
+    r = gclib.git(root, "fetch", "--no-tags", "--no-write-fetch-head",
+                  "--recurse-submodules=no", "--no-auto-gc", url,
+                  *("refs/tags/%s" % n for n in sorted(tags)),
+                  check=False, timeout=600)
+    if r.returncode != 0:
+        die("fetching releases from %s failed:\n  %s\nNothing was changed."
+            % (shown, r.stderr.strip() or "rc %d" % r.returncode))
+    release_trees = {}
+    for commit, tree in _commit_trees(root, *sorted(
+            {c for _, c in tags.values()})):
+        release_trees.setdefault(tree, commit)
+
+    # The base (AC5): the newest ancestor whose tree is a release
+    # history commit's tree.
+    base = matched = None
+    for commit, tree in _commit_trees(root, "HEAD"):
+        if tree in release_trees:
+            base, matched = commit, release_trees[tree]
+            break
+    link = _unfinished_link(root)
+    relink = ("\nHEAD is the link commit of a `--base %s` update that was "
+              "never finished. To state a different base, drop it first: "
+              "`git reset --keep HEAD^`, then `gc update --base <tag>`."
+              % link[1]) if link else ""
+    stated = None
+    if args.base:
+        if base is not None:
+            die("--base is for an instance whose base cannot be found, and "
+                "this one's was: %s (release commit %s). Run `gc update` "
+                "without it.%s" % (base[:12], matched[:12], relink))
+        if args.base not in tags:
+            die("--base %s is not a release tag at %s. Releases: %s"
+                % (args.base, shown, names))
+        stated = args.base
+        matched = tags[stated][1]
+    elif base is None:
+        die("cannot find this instance's base: no commit on %s has the tree "
+            "of any commit in the release history at %s.\n"
+            "Name the release the instance was installed from:\n"
+            "  gc update --base <tag>\n"
+            "When unsure, name an OLDER release — an older base shows more "
+            "of the engine as changed and asks you to review it; a newer "
+            "one silently drops engine changes you never received.\n"
+            "Releases: %s\nNothing was changed." % (branch, shown, names))
+    elif relink:
+        print(relink.strip())
+
+    # Installed: the newest stable tag at or before the matched commit.
+    reach = set(gclib.git(root, "rev-list", matched).stdout.split())
+    installed = max((v for v, c in tags.values() if c in reach), default=None)
+    (target_v, target), newest = _pick_target(tags, installed, args.major)
+    if newest[0] > target_v[0]:
+        print("note: %s is a new MAJOR release; this update stays on %d.x. "
+              "Crossing a major is a deliberate step: `gc update --major`."
+              % (_vstr(newest), target_v[0]))
+    if installed is not None and target_v <= installed:
+        print("already on the newest release%s (%s) — nothing to install."
+              % (" in %d.x" % target_v[0] if not args.major else "",
+                 _vstr(installed)))
+        sys.exit(mig_rc)
+    release = _vstr(target_v)
+    target_tree = _tree(root, target)
+    from_tree = _tree(root, matched if stated else base)
+
+    # ---- refusals, all before the first write (AC2, AC7) ----
+    r = gclib.git(root, "diff", "--cached", "--quiet", "--no-ext-diff",
+                  "--no-textconv", "HEAD", "--", check=False)
+    if r.returncode != 0:
+        die("the index has staged changes — the update's finish commits the "
+            "index, so it would mix them in. Commit or unstage them (`git "
+            "restore --staged .`) first. Nothing was changed.")
+    changed = _names(gclib.git(root, "diff", "--name-only", "-z",
+                               "--no-renames", "--no-ext-diff", from_tree,
+                               target_tree, "--", text=False))
+    # Modified, untracked AND ignored: git's merge overwrites an ignored
+    # file at a path the release adds, and an abort then deletes it
+    # (critique pass 1, refute 3).
+    dirty = _names(gclib.git(root, "ls-files", "-z", "-m", "-o",
+                             "--exclude-standard", "--", ":/", text=False)) \
+        | _names(gclib.git(root, "ls-files", "-z", "-o", "-i",
+                           "--exclude-standard", "--", ":/", text=False))
+    clash = sorted(changed & dirty)
+    if clash:
+        die("uncommitted changes sit on paths this update changes — commit, "
+            "stash or remove them first. Nothing was changed.\n  %s"
+            % "\n  ".join(clash[:20]))
+    _refuse_bound_if_migrations(
+        root, _release_migrations(root, target),
+        "gc update REFUSED before changing anything",
+        unmigrated=migrate.applied_level(root) < latest)
     if args.dry_run:
-        argv.append("--dry-run")
-    sys.exit(subprocess.run(argv).returncode)
+        print("dry run: would install %s over %s from %s (release commit "
+              "%s)%s. Nothing was written."
+              % (release, _vstr(installed) if installed else
+                 "no tagged release", shown, target[:12],
+                 ", after linking to the stated base %s" % stated
+                 if stated else ""))
+        return
+
+    # ---- writes ----
+    if stated:
+        # The named-base fallback: a PARENTLESS commit made here from the
+        # stated release's tree (never the source's own commit — D5), joined
+        # to the branch by a link commit whose tree is the branch's own.
+        p = gclib.git(root, "commit-tree", "--no-gpg-sign", from_tree,
+                      "-m", "gc update: release %s tree (the stated base)"
+                      "\n\nGc-Release-Base: %s\n" % (stated, stated)
+                      ).stdout.strip()
+        head = gclib.git(root, "rev-parse", "HEAD").stdout.strip()
+        new_link = gclib.git(root, "commit-tree", "--no-gpg-sign",
+                             "HEAD^{tree}", "-p", head, "-p", p, "-m",
+                             "gc update: link this instance to release %s"
+                             "\n\nThe operator stated %s as the release "
+                             "this instance was installed from. This commit "
+                             "changes no file.\n\nGc-Release-Link: %s\n"
+                             % (stated, stated, stated)).stdout.strip()
+        gclib.git(root, "-c", "core.hooksPath=/dev/null", "update-ref",
+                  "-m", "gc update --base %s" % stated, "HEAD", new_link,
+                  head)
+        print("linked %s to release %s (commit %s; no file changed)."
+              % (branch, stated, new_link[:12]))
+        base = p
+    engine = gclib.git(
+        root, "commit-tree", "--no-gpg-sign", target_tree, "-p", base,
+        "-m", "gc update: release %s\n\n%s: %s\nGc-Release-Commit: %s\n"
+        "Gc-Release-Source: %s\n"
+        % (release, _RELEASE_TRAILER, release, target, url)).stdout.strip()
+    r = gclib.git(
+        root, *gclib.update_merge_args(branch),
+        "-m", "gc update: merge release %s" % release, engine, check=False,
+        no_defaults="the update's own merge form, DERIVED from the table's "
+        "merge entry by gclib.update_merge_args: it must STOP uncommitted "
+        "(D7) and must not fast-forward a fresh stamp whose tip is the base, "
+        "so --no-ff --no-commit replace --ff --commit; mergeoptions blanked "
+        "for the CURRENT branch; autostash and rerere's autoupdate off")
+    if _pending_update(root) is None:
+        die("the merge did not start:\n%s\nThe engine commit was not "
+            "applied%s." % ((r.stderr or r.stdout).strip(),
+                            "; the link commit above stays (it changes no "
+                            "file) — `git reset --keep HEAD^` drops it"
+                            if stated else ", nothing was changed"))
+    # The release's own change set (base -> release), not the index:
+    # git's --stat garbles unmerged entries, and this is the question the
+    # operator is asking — what did the engine change?
+    stat = gclib.git(root, "diff", "--stat", "--no-renames", "--no-ext-diff",
+                     "--no-color", base, engine, check=False).stdout.rstrip()
+    conflicts = _unmerged(root)
+    print("gc update: %s -> %s from %s (release commit %s)\n"
+          "merged into the working tree and NOT committed.\n\n"
+          "What the release changes:\n%s\n"
+          % (_vstr(installed) if installed else "no tagged release",
+             release, shown, target[:12], stat or "(no file changes)"))
+    if conflicts:
+        print("CONFLICTS — your edits overlap the release's in:\n  %s\n"
+              % "\n  ".join(conflicts))
+    print(_finish_lines(release, bool(stated) or bool(link)))
+    if conflicts:
+        sys.exit(1)
 
 
 def cmd_ui(args):
@@ -7062,7 +7528,8 @@ def main():
                         "gc/ unless .gc/settings.json sets \"branchPrefix\"). "
                         "A name that already exists on the remote — a "
                         "PR's branch — is fetched and continued, not cut fresh "
-                        "from the default branch")
+                        "from the base branch (the remote's default, or "
+                        "project.md's `base_branch:`)")
     s.add_argument("--ticket")
     s.add_argument("--scope", metavar="SUBDIR",
                    help="write scope inside the work repo: the clone mounts "
@@ -7144,7 +7611,7 @@ def main():
 
     s = sub.add_parser("refresh"); s.add_argument("task")
     s.add_argument("--merge", action="store_true",
-                   help="merge origin's default branch into the task branch "
+                   help="merge the base branch into the task branch "
                         "(clean clone only; a conflict aborts and names the files)")
     s.set_defaults(fn=cmd_refresh)
 
@@ -7306,8 +7773,18 @@ def main():
                         "Origin (the vite dev server)")
     s.set_defaults(fn=cmd_ui)
     s = sub.add_parser("update")
+    s.add_argument("--finish", action="store_true",
+                   help="commit the reviewed update, then run its migrations")
+    s.add_argument("--abort", action="store_true",
+                   help="abort the pending update; the tree is restored")
+    s.add_argument("--base", metavar="TAG",
+                   help="the release this instance was installed from, when "
+                        "gc cannot find it — when unsure, name an OLDER one")
+    s.add_argument("--major", action="store_true",
+                   help="allow this update to cross into a new major release")
     s.add_argument("--dry-run", action="store_true",
-                   help="merge, then PREVIEW the migrations without writing")
+                   help="write nothing: preview pending migrations, or say "
+                        "which release would be installed")
     s.set_defaults(fn=cmd_update)
     s = sub.add_parser("help"); s.set_defaults(fn=cmd_help)
 

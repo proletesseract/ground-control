@@ -321,7 +321,9 @@ credential never lands in a transcript.
   the item's `bar:`) is a default the plan gate confirms. `--patch` makes
   a round-less patch task for an ad-hoc fix. A typed `--branch`
   that already exists on the remote (someone else's PR branch) is
-  fetched and continued instead of cut fresh from the default branch.
+  fetched and continued instead of cut fresh from the base branch: the
+  remote's default branch, or the one the project's `base_branch:`
+  frontmatter names (absent on the remote, `gc new` refuses).
 - `gc commit <task> -m "…"` — commit a patch session's CODE: each dirty
   task clone on the task branch with that message, and nothing else — the
   message is the work repo's. Leaves the session bound, so it runs as
@@ -360,7 +362,11 @@ credential never lands in a transcript.
   branch straight into the task clone (the primary checkout is never a hop
   on the way in) and print the drift; `--merge` merges it into the task
   branch on a clean clone — a conflict aborts and names the files.
-- `gc update` — pull engine updates and run pending migrations.
+- `gc update` — install the newest release tag of this major: it is
+  merged into the working tree and NOT committed, so you review it
+  first. `gc update --finish` commits it and runs pending migrations
+  (plain `git commit`, then `gc update`, does the same); `gc update
+  --abort` restores the tree. `--major` allows a new major release.
 - `gc ui [--port N] [--no-browser]` — open the backlog UI over this
   instance in the operator's browser (host only; `ui/README.md`).
 - `gc backlog supersede <old> --by <new> --project <p>` — the
