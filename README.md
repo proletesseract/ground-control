@@ -249,6 +249,10 @@ the major version you run, in three steps:
    does the same. `gc update --abort` (or `git merge --abort`) puts
    everything back.
 
+Keep a finished update's merge as a merge: do not rebase across it (a
+`git pull` set to rebase does). A rebase flattens it, the next update can no
+longer see which release you have, and it offers one over the wrong base.
+
 Your domains (`domains/<name>/`) never conflict, because the only file
 the template ships under `domains/` is its `README.md`. An engine file
 you have edited can conflict, and so can that README if you edit it; you

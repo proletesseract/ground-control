@@ -18,20 +18,21 @@ rules keep that true.
    GitHub release from it. Anything else (`v1.5.0-rc1`,
    `1.5.0`, `release-1.5`) is never chosen by `gc update`, which makes a
    pre-release tag safe for testing.
-2. **`main` moves only at a release.** Work lands on other branches and
-   reaches `main` when it is tagged. A stamp copies `main` as it stands.
-   A stamp taken from a commit past the newest tag finds no base on its
-   first update, and its operator has to name one with `--base`.
+2. **`main` moves only at a release.** Ongoing work lands on `develop`,
+   cut from `v1.0.0`, and reaches `main` when it is tagged. A stamp copies
+   `main` as it stands. A stamp taken from a commit past the newest tag
+   finds no base until a later tag's history contains that commit: until
+   then its operator has to name one with `--base`.
 3. **A release never changes `instance.md`.** It ships blank and is the
    instance's own file. The update is a three-way merge, so the operator
    would see a conflict in a file the engine has no business touching.
    The same holds, in spirit, for the README files under `domains/` and
    `proposals/`.
 4. **1.x tags are never cut from a branch that 2.0 work has merged into.**
-   A 2.0 redesign lives on its own branch until it ships. The template's
-   own Ground Control project can declare `base_branch:` in its
-   `project.md` so tasks start from the 2.0 branch, while `main` stays
-   the released 1.x line. When 2.0 ships, it is merged to `main` and
+   A 2.0 redesign lives on `develop` until it ships. The template's own
+   Ground Control project is to declare `base_branch: develop` in its
+   `project.md` once `develop` exists, so tasks start from it, while `main` stays the
+   released 1.x line. When 2.0 ships, it is merged to `main` and
    tagged `v2.0.0`. Instances do not take it until their operator runs
    `gc update --major`. A 1.x fix after that is tagged on a `release/1.x`
    branch cut from the last 1.x tag. `gc update` reads tags, not
@@ -57,13 +58,18 @@ rules keep that true.
 
 ## What an instance does with a release
 
-`gc update` finds its **base**: the newest commit on the instance branch
-whose tree equals the tree of some commit in the release history. A fresh
-stamp's single commit has exactly the stamped tree, so it matches with
-no help. It then makes one local commit holding the release's tree on top
-of that base, and merges it with `--no-ff --no-commit`. When the operator
+`gc update` finds its **base**. Of every commit on the instance branch
+whose tree equals the tree of some commit in the release history, it
+takes the one whose matching release commit comes latest in the release
+history's own ancestry — never by tag version or date. A fresh stamp's
+single commit has exactly the stamped tree, so it matches with no help.
+gc then makes one local commit holding the release's tree on top of that
+base, and merges it with `--no-ff --no-commit`. When the operator
 finishes, that local commit becomes part of the instance's history, and
-the next update matches it. No commit of the template is ever reachable
+the next update matches it. Where two matching release commits sit on
+separate lines (a `release/1.x` beside `main`), neither contains the
+other; gc takes the one matched first in the instance's own topological
+order, which is normally the line it last installed from. No commit of the template is ever reachable
 from an instance branch. The instance keeps no remote for the template,
 no ref, and no `FETCH_HEAD`.
 

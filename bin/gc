@@ -6820,26 +6820,41 @@ def _commit_object(root, sha):
 
 def _pending_update(root):
     """(engine_commit, release_name) when a gc update is applied and
-    uncommitted, else None. Offline by design: MERGE_HEAD names a
-    single-parent commit whose message carries the Gc-Release trailer —
-    so an unrelated merge the operator has in progress is never taken
-    for one (it falls to require_no_merge's refusal instead)."""
+    uncommitted, else None. Offline by design: MERGE_HEAD names a commit
+    whose message carries the Gc-Release trailer — so an unrelated merge
+    the operator has in progress is never taken for one (it falls to
+    require_no_merge's refusal instead)."""
     r = gclib.git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD^{commit}",
                   check=False)
     sha = r.stdout.strip()
     if r.returncode != 0 or not sha:
         return None
-    parents, msg = _commit_object(root, sha)
+    _, msg = _commit_object(root, sha)
     m = re.search(r"(?m)^%s: (\S+)$" % _RELEASE_TRAILER, msg)
-    if len(parents) != 1 or not m:
+    return (sha, m.group(1)) if m else None
+
+
+def _missing_merge_head(root):
+    """MERGE_HEAD's sha when it names an object this repository does not
+    have (an engine commit pruned while the update was pending, say), else
+    None. `rev-parse --verify` WITHOUT a peel answers for a missing object;
+    `_pending_update`'s peel does not, so it alone cannot tell this case
+    from "no merge" (review r1 C5)."""
+    r = gclib.git(root, "rev-parse", "-q", "--verify", "MERGE_HEAD",
+                  check=False)
+    sha = r.stdout.strip()
+    if r.returncode != 0 or not sha:
         return None
-    return sha, m.group(1)
+    present = gclib.git(root, "cat-file", "-e", sha, check=False)
+    return sha if present.returncode != 0 else None
 
 
 def _commit_trees(root, *revs):
     """[(commit, tree)] for every commit reachable from `revs`, newest
-    first in TOPOLOGICAL order — a child always before its parents, so
-    the first match of a walk is the newest ancestor that matches."""
+    first in TOPOLOGICAL order — a child always before its parents. Across
+    a merge that is NOT recency: a merged side branch's commits can come
+    before the first parent's (F23), so a caller that wants the newest
+    match by some other order collects every match, never the first."""
     out = gclib.git(root, "rev-list", "--topo-order", "--format=%T",
                     *revs).stdout.split()
     # `--format` output is "commit <sha>" then the formatted line.
@@ -6920,36 +6935,73 @@ def _finish_lines(release, linked=False):
                "commit" if linked else "", release))
 
 
-def _refuse_foreign_staged(root, release, mode):
+# What the update's MERGE staged, recorded the moment it stops (D15): the
+# index equalled HEAD before the merge (a refusal guarantees it), so the
+# index's difference from HEAD right then is exactly the merge's work —
+# directory-rename moves of instance files included (F22), which the
+# release's own change set (base -> engine) does not contain. A file under
+# the git dir, not a ref (D5). First line: the engine commit it belongs to,
+# so a record left by a plain-`git commit` finish is never read as the next
+# update's.
+_STAGED_RECORD = "gc-update-staged"
+
+
+def _staged_record(root):
+    return Path(root) / gclib.git(root, "rev-parse", "--git-path",
+                                  _STAGED_RECORD).stdout.strip()
+
+
+def _staged_now(root):
+    """Every path the index holds differently from HEAD, unmerged ones
+    included."""
+    return _names(gclib.git(root, "diff", "--cached", "--name-only", "-z",
+                            "--no-renames", "--no-ext-diff", "HEAD", "--",
+                            text=False))
+
+
+def _refuse_foreign_staged(root, pending, mode):
     """AC2 while an update is pending: refuse when the index holds paths
-    that are NOT the release's own change set (merge base -> engine
-    commit). `--finish` would commit them under the update's message, and
-    `--abort` (`merge --abort`, a `reset --merge`) discards staged entries
-    — a staged edit is lost, a newly added file deleted from disk (critique
-    pass 1, refute B1). The plain-git forms stay for a deliberate choice."""
-    foreign = sorted(
-        _names(gclib.git(root, "diff", "--cached", "--name-only", "-z",
-                         "--no-renames", "--no-ext-diff", "HEAD", "--",
-                         text=False))
-        - _names(gclib.git(root, "diff", "--name-only", "-z", "--no-renames",
-                           "--no-ext-diff", "HEAD...MERGE_HEAD", "--",
-                           text=False)))
+    the update's merge did NOT stage (D15, revising D11's "merge base ->
+    engine commit"). `--finish` would commit them under the update's
+    message, and `--abort` (`merge --abort`, a `reset --merge`) discards
+    staged entries — a staged edit is lost, a newly added file deleted from
+    disk (critique pass 1, refute B1). The plain-git forms stay for a
+    deliberate choice. An UNMERGED path outside the record is reachable (a
+    `git stash apply` during the review conflicts) and the remedy holds for
+    it: `git restore --staged` resets its index entry and keeps the
+    conflicted file in the tree (probed, build r2)."""
+    engine, release = pending
+    plain = ("`git commit`, then `gc update`" if mode == "finish"
+             else "`git merge --abort`%s" % (
+                 ", then `git reset --keep HEAD^` to drop the --base link "
+                 "commit" if _unfinished_link(root) else ""))
+    path = _staged_record(root)
+    try:
+        head, _, names = path.read_bytes().partition(b"\n")  # host-io: gc's own record under the instance's git dir, written by this command's merge
+    except OSError:
+        head = names = None
+    if head is None or os.fsdecode(head) != engine:
+        die("gc cannot tell which staged paths the %s update's merge made: "
+            "its record (%s) is missing or belongs to another update. "
+            "`gc update --%s` will not guess. Use the plain-git form "
+            "instead: %s." % (release, path, mode, plain))
+    foreign = sorted(_staged_now(root) - set(gclib._parse_names_z(names)))
     if foreign:
         die("staged changes that are not part of the %s update:\n  %s\n"
-            "`gc update --%s` would %s them. Unstage them first — `git "
-            "restore --staged <file>` keeps your edits in the tree — or, if "
-            "that is what you mean, use the plain-git form (%s)."
+            "`gc update --%s` would %s. Unstage them first — `git restore "
+            "--staged <file>` keeps your edits in the tree — or, if that is "
+            "what you mean, use the plain-git form (%s)."
             % (release, "\n  ".join(foreign[:20]), mode,
                "commit them with the update" if mode == "finish"
-               else "discard", "`git commit`, then `gc update`"
-               if mode == "finish" else "`git merge --abort`"))
+               else "discard them", plain))
+    return set(gclib._parse_names_z(names))
 
 
 def _unfinished_link(root):
-    """(first_parent, tag) when HEAD is the link commit of a `--base`
-    update that never finished, else None. After a finish HEAD is the
-    merge, so a link at HEAD means the update was aborted or not yet
-    applied."""
+    """(first_parent, tag, link_commit) when HEAD is the link commit of a
+    `--base` update that never finished, else None. After a finish HEAD
+    is the merge, so a link at HEAD means the update was aborted or not
+    yet applied."""
     head = gclib.git(root, "rev-parse", "HEAD").stdout.strip()
     parents, msg = _commit_object(root, head)
     m = re.search(r"(?m)^Gc-Release-Link: (\S+)$", msg)
@@ -6961,36 +7013,65 @@ def _unfinished_link(root):
 def _update_finish(root, pending, dry_run):
     import migrate
     _, release = pending
+    # Foreign paths first: an unmerged path the update did not stage (a
+    # stash applied during the review) is the operator's, not a conflict
+    # of the update's, and the foreign refusal names it as such.
+    merged = _refuse_foreign_staged(root, pending, "finish")
     conflicts = _unmerged(root)
     if conflicts:
         die("the %s update still has conflicts — resolve each, `git add` "
             "it, then run `gc update --finish` again:\n  %s"
             % (release, "\n  ".join(conflicts)))
-    _refuse_foreign_staged(root, release, "finish")
+    # D15's sibling (build r2, critique-statespace 3): a path the merge
+    # staged and the operator has since UNSTAGED (`git restore --staged`)
+    # would be committed without the release's change, and the release
+    # would still count as installed — never offered again. So the tree
+    # and the index must agree on every path the merge staged; a "keep
+    # mine" resolution restores both, and passes.
+    unstaged = sorted(merged & (
+        _names(gclib.git(root, "diff", "--name-only", "-z", "--no-renames",
+                         "--no-ext-diff", "--", ":/", text=False))
+        | _names(gclib.git(root, "ls-files", "-z", "-o", "--", ":/",
+                           text=False))))
+    if unstaged:
+        die("paths the %s update staged differ between the tree and the "
+            "index (unstaged since the merge, or edited in the tree only):"
+            "\n  %s\n`gc update --finish` would commit the update without "
+            "those changes, and gc would count the release as installed. "
+            "Stage what you mean to commit (`git add <file>`), or keep your "
+            "own version in both (`git restore --source=HEAD --staged "
+            "--worktree <file>`)." % (release, "\n  ".join(unstaged[:20])))
     # The merged tree's own lib/ is what the commit installs.
     _refuse_bound_if_migrations(
         root, [mid for mid, _, _ in migrate.discover(root / "lib")],
         "gc update --finish REFUSED before committing", unmigrated=True)
     gclib.git(root, "commit", "--no-edit")
+    _staged_record(root).unlink(missing_ok=True)  # host-io: gc's own record, spent by the commit
     print("committed the %s update." % release, flush=True)
     sys.exit(_run_migrations(root, dry_run))
 
 
 def _update_abort(root, pending):
     _, release = pending
-    _refuse_foreign_staged(root, release, "abort")
+    _refuse_foreign_staged(root, pending, "abort")
+    # Hooks are NOT silenced here, by the table's rule: this creates no
+    # commit, and what its hooks fire on (post-index-change, and
+    # reference-transaction for ORIG_HEAD/HEAD — F24) is the restore
+    # itself, and gc commits nothing after it: the link reset below
+    # re-reads HEAD and moves it only off a link commit, old value pinned.
     gclib.git(root, "merge", "--abort", check=True,
               no_defaults="`merge --abort` takes no options — the "
               "table's merge pins would make it die '--abort expects "
               "no arguments'; it creates no commit, only restores "
               "HEAD/index/tree to before the update's merge")
+    _staged_record(root).unlink(missing_ok=True)  # host-io: gc's own record, spent by the abort
     link = _unfinished_link(root)
     if link:
         # A --base update made a link commit before its merge. Aborting the
         # update removes it too, so a wrong base can be restated (critique
         # pass 1, refute B2). Its tree is its first parent's, so the index
         # and the tree stay consistent.
-        gclib.git(root, "-c", "core.hooksPath=/dev/null", "update-ref",
+        gclib.git(root, "update-ref",
                   "-m", "gc update --abort: drop the --base %s link"
                   % link[1], "HEAD", link[0], link[2])
     print("aborted the %s update: HEAD, index and tree are as they were "
@@ -7023,6 +7104,14 @@ def cmd_update(args):
                 "and skipping its migrations would leave the instance "
                 "unmigrated. Run `gc update --finish` without it.")
         if pending is None:
+            orphan = _missing_merge_head(root)
+            if orphan:
+                die("a merge is pending whose MERGE_HEAD commit (%s) is "
+                    "missing from this repository — it may have been a gc "
+                    "update whose engine commit was pruned, but gc cannot "
+                    "tell. gc cannot %s it. `git merge --abort` restores the "
+                    "tree as it was before that merge; then run `gc update` "
+                    "again." % (orphan[:12], mode))
             die("no gc update is pending here (MERGE_HEAD is not a gc engine "
                 "commit) — nothing to %s" % mode)
         if args.finish:
@@ -7104,13 +7193,27 @@ def cmd_update(args):
             {c for _, c in tags.values()})):
         release_trees.setdefault(tree, commit)
 
-    # The base (AC5): the newest ancestor whose tree is a release
-    # history commit's tree.
+    # The base (AC5, as amended by D14): of EVERY ancestor whose tree is a
+    # release-history commit's tree, the one matched to the LATEST release
+    # commit by the release history's own ancestry — never by tag version
+    # or date. The first match in the instance's topological order is not
+    # that: a merged side branch carrying an older release's tree can come
+    # first (F23). `merge-base --independent` keeps the matched release
+    # commits no other matched one contains. More than one survives only
+    # when they sit on separate lines (a release/1.x beside main, AC11);
+    # the tie-break is the instance's own order — the first of those
+    # matches in its topological walk, normally the line it last installed
+    # from (a merged side branch can reorder that walk: open at the build
+    # r2 gate).
+    matches = [(c, release_trees[t]) for c, t in _commit_trees(root, "HEAD")
+               if t in release_trees]
     base = matched = None
-    for commit, tree in _commit_trees(root, "HEAD"):
-        if tree in release_trees:
-            base, matched = commit, release_trees[tree]
-            break
+    if matches:
+        rels = list(dict.fromkeys(m for _, m in matches))
+        tips = set(gclib.git(root, "merge-base", "--independent",
+                             *rels).stdout.split()) \
+            if len(rels) > 1 else set(rels)
+        base, matched = next((c, m) for c, m in matches if m in tips)
     link = _unfinished_link(root)
     relink = ("\nHEAD is the link commit of a `--base %s` update that was "
               "never finished. To state a different base, drop it first: "
@@ -7166,18 +7269,51 @@ def cmd_update(args):
     changed = _names(gclib.git(root, "diff", "--name-only", "-z",
                                "--no-renames", "--no-ext-diff", from_tree,
                                target_tree, "--", text=False))
-    # Modified, untracked AND ignored: git's merge overwrites an ignored
-    # file at a path the release adds, and an abort then deletes it
-    # (critique pass 1, refute 3).
-    dirty = _names(gclib.git(root, "ls-files", "-z", "-m", "-o",
-                             "--exclude-standard", "--", ":/", text=False)) \
-        | _names(gclib.git(root, "ls-files", "-z", "-o", "-i",
-                           "--exclude-standard", "--", ":/", text=False))
-    clash = sorted(changed & dirty)
+    # The class rule (review r1 item 4): working-tree entries the merge can
+    # overwrite or delete are refused — at a path the release changes, or
+    # at a parent or child of one (a release adding a FILE where an ignored
+    # DIRECTORY sits deletes its contents, and the reverse). git's merge
+    # overwrites an ignored file silently, and an abort then deletes it
+    # (critique pass 1, refute 3). Untracked non-ignored entries git's
+    # merge refuses by itself (F25); they are here anyway, so the refusal
+    # is gc's, before any write. A nested repository is listed as `kit/`:
+    # the slash is dropped so the parent/child test sees `kit` (build r2,
+    # critique-statespace 2).
+    # ASSUME-UNCHANGED entries are refused WHEREVER they are: when git's
+    # merge refuses part-way it resets the tree to HEAD and re-applies a
+    # stash that cannot see such an edit, so the edit is lost on any path,
+    # with gc saying nothing was changed (F29). NOT skip-worktree: git
+    # refuses a present, edited one itself, and an absent one (a real
+    # sparse checkout) takes the release in the index only; refusing them
+    # would refuse every sparse checkout (build r2, critique-statespace 6).
+    # NOT covered: a path the merge reaches only through rename detection
+    # (a directory-rename destination) is outside `changed`, so an IGNORED
+    # file there can still be overwritten — open at the build r2 gate.
+    dirty = {}
+    for kind, flags in (("modified", ("-m",)),
+                        ("untracked", ("-o", "--exclude-standard")),
+                        ("ignored", ("-o", "-i", "--exclude-standard"))):
+        for n in _names(gclib.git(root, "ls-files", "-z", *flags, "--",
+                                  ":/", text=False)):
+            dirty.setdefault(n.rstrip("/"), kind)
+    for entry in gclib._parse_names_z(gclib.git(
+            root, "ls-files", "-z", "-v", "--", ":/", text=False).stdout):
+        if entry[:1].islower():
+            dirty.setdefault(entry[2:], "assume-unchanged")
+    parents = lambda p: ["/".join(p.split("/")[:i])
+                         for i in range(1, p.count("/") + 1)]
+    changed_parents = {a for c in changed for a in parents(c)}
+    clash = sorted(d for d in dirty if dirty[d] == "assume-unchanged"
+                   or d in changed or d in changed_parents
+                   or any(a in changed for a in parents(d)))
     if clash:
-        die("uncommitted changes sit on paths this update changes — commit, "
-            "stash or remove them first. Nothing was changed.\n  %s"
-            % "\n  ".join(clash[:20]))
+        die("uncommitted changes sit on paths this update changes, or on "
+            "their parent or child paths, or are hidden from git — commit, "
+            "stash or remove them first%s. Nothing was changed.\n  %s"
+            % (" (an assume-unchanged file: `git update-index "
+               "--no-assume-unchanged <file>` lets git see its edit)"
+               if any(dirty[d] == "assume-unchanged" for d in clash) else "",
+               "\n  ".join("%s (%s)" % (d, dirty[d]) for d in clash[:20])))
     _refuse_bound_if_migrations(
         root, _release_migrations(root, target),
         "gc update REFUSED before changing anything",
@@ -7208,7 +7344,7 @@ def cmd_update(args):
                              "this instance was installed from. This commit "
                              "changes no file.\n\nGc-Release-Link: %s\n"
                              % (stated, stated, stated)).stdout.strip()
-        gclib.git(root, "-c", "core.hooksPath=/dev/null", "update-ref",
+        gclib.git(root, "update-ref",
                   "-m", "gc update --base %s" % stated, "HEAD", new_link,
                   head)
         print("linked %s to release %s (commit %s; no file changed)."
@@ -7233,6 +7369,16 @@ def cmd_update(args):
                             "; the link commit above stays (it changes no "
                             "file) — `git reset --keep HEAD^` drops it"
                             if stated else ", nothing was changed"))
+    # D15: what the merge staged, for --finish and --abort to subtract.
+    # A failed write leaves the update applied and those modes refusing
+    # with the plain-git forms, which is loud and loses nothing.
+    record = engine.encode() + b"\n" + b"\0".join(
+        os.fsencode(n) for n in sorted(_staged_now(root)))
+    try:
+        _staged_record(root).write_bytes(record)  # host-io: gc's own record under the instance's git dir
+    except OSError as e:
+        print("note: could not record what the merge staged (%s); finish "
+              "or abort with the plain-git forms below." % e)
     # The release's own change set (base -> release), not the index:
     # git's --stat garbles unmerged entries, and this is the question the
     # operator is asking — what did the engine change?

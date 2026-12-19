@@ -1,11 +1,11 @@
 name: pages
 
 # Publishes site/ (the one-page explainer) to GitHub Pages whenever it
-# changes on main. Skips while the repository is private: the account's
-# plan has no Pages on private repos, and a Pages site would be public
-# even if it did. Once the repo is public, set Settings → Pages → Source
-# to "GitHub Actions" and re-run this workflow (or push a change to
-# site/); a workflow token cannot switch Pages on by itself.
+# changes on main — in the public engine repo only: the job's `if:`
+# below names it, so an instance stamped from the template, which carries
+# this file, never publishes a site. In the engine repo, set Settings →
+# Pages → Source to "GitHub Actions" and re-run this workflow (or push a
+# change to site/); a workflow token cannot switch Pages on by itself.
 
 on:
   push:

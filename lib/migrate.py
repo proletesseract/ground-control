@@ -9,7 +9,7 @@ it, so migration code arriving with it cannot run in that same invocation
 as a call (F24). A fresh interpreter is what lets the finish migrate in
 the same keystroke — the whole point, because updating without migrating
 leaves the installed instance broken (D1); until then every command but
-`gc update` refuses the unmigrated tree.
+`gc update`, `gc help` and `gc witness` refuses the unmigrated tree.
 
 Versioning is deliberately dumb: sequential integers, one file per
 migration in lib/migrations/, no semver, no compatibility matrix.

@@ -3948,7 +3948,8 @@ _GIT_UNSAFE_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
 #   errors, a wrong config key is silently ignored (F45).
 #
 #   commit / merge — CREATE commits. `-c core.hooksPath=/dev/null`
-#   (D16): a staging pre-commit hook sweeps foreign files into gc's
+#   (D16; with config-defined hooks silenced too since GC-V01, HOOKS_OFF
+#   below): a staging pre-commit hook sweeps foreign files into gc's
 #   pathspec-scoped commit (F54) and a post-commit amend hook forges it
 #   straight through `--no-verify` (F55) — reachable with zero repo
 #   hooks via env-injected core.hooksPath, which this invocation-level
@@ -4001,7 +4002,10 @@ _GIT_UNSAFE_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
 #   update's merge no longer runs through this entry: it is DERIVED from
 #   it (update_merge_args), with --no-ff --no-commit (it stops for
 #   review) and the blank built from the CURRENT branch — which closes
-#   the F73 residual below for the update. What follows is the history
+#   the F73 residual below for the update on any branch whose name has
+#   no `=` (git splits a `-c` at its first `=`, so such a name blanks
+#   the wrong key; deferred to the update-input-hardening backlog item).
+#   What follows is the history
 #   of that residual, and still describes this entry's own static
 #   blank (`gc refresh --merge` merges on a task branch, where no
 #   instance mergeoptions apply). The blank here pins only
@@ -4072,7 +4076,15 @@ _GIT_UNSAFE_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
 # reference-transaction fires at tag/fetch/push/branch-creation and
 # post-index-change at add, so a hostile env-injected ref-hook can
 # ABORT archive-tag, update's fetch, or `gc new`'s provisioning cut —
-# a loud die at every check=True site. The two surviving check=False
+# a loud die at every check=True site. Newer git runs it even where no
+# ref moves: update's release fetch writes no ref (F19), yet git 2.56.1
+# runs reference-transaction over an EMPTY transaction there (2.39.5
+# does not — GC-V01 F24). Exempt by this rule, in writing: it can change
+# nothing gc commits, and its only power over the outcome is an abort,
+# which is loud and comes before every refusal of the update. The same
+# holds for `gc update --abort`'s `merge --abort` (post-index-change,
+# reference-transaction for ORIG_HEAD/HEAD): it creates no commit, and
+# gc commits nothing after it. The two surviving check=False
 # arms carry their real consequences, not a lost hint (GC-006):
 # provisioning's fetch swallows its abort and cuts from the clone's
 # HEAD — a possibly-stale BASE, with the provenance printed at
@@ -4087,6 +4099,30 @@ _GIT_UNSAFE_ENV = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
 # no-flags, or opt-out with a written reason. What it cannot assert is
 # the judgment's TRUTH: that stays a human's job (this round shipped
 # four false hook claims and the census was green; F65).
+# Since git 2.54 a hook can also be DEFINED IN CONFIG
+# (`hook.<name>.command` + `hook.<name>.event`, env-injectable like any
+# config), and `core.hooksPath=/dev/null` does not reach it: on git 2.56.1
+# such a hook rewrote `gc update --finish`'s merge commit through the pin
+# (GC-V01 F28, build r2 critique-refute 1). Only `hook.<event>.enabled=false`
+# silences it, per EVENT — and that key, in turn, does not silence a
+# hooksPath script. So every silenced call carries both: HOOKS_OFF. The
+# family is EVERY event githooks(5) documents (git 2.56.1), not the ones a
+# subcommand is known to fire: disabling an event a call never fires costs
+# nothing, and a per-call list is the "members met so far" a sweep misses.
+# git before 2.54 accepts the key and ignores it (probed, 2.39.5).
+# Declared residual: an event git adds after 2.56.1 is not in the list.
+_HOOK_EVENTS = (
+    "applypatch-msg", "pre-applypatch", "post-applypatch", "pre-commit",
+    "pre-merge-commit", "prepare-commit-msg", "commit-msg", "post-commit",
+    "pre-rebase", "post-checkout", "post-merge", "pre-push", "pre-receive",
+    "update", "proc-receive", "post-receive", "post-update",
+    "reference-transaction", "push-to-checkout", "pre-auto-gc",
+    "post-rewrite", "sendemail-validate", "fsmonitor-watchman",
+    "p4-changelist", "p4-prepare-changelist", "p4-post-changelist",
+    "p4-pre-submit", "post-index-change")
+HOOKS_OFF = ("-c", "core.hooksPath=/dev/null") + tuple(
+    t for e in _HOOK_EVENTS for t in ("-c", "hook.%s.enabled=false" % e))
+
 # Shape per entry: (flags before the subcommand, flags after it).
 _GIT_SUBCOMMAND_DEFAULTS = {
     "status": ((), ("--untracked-files=normal",)),
@@ -4134,12 +4170,17 @@ _GIT_SUBCOMMAND_DEFAULTS = {
     # residual (GC-006 plan step 7).
     "push": ((), ("--signed=false", "--no-follow-tags",
                   "--recurse-submodules=no")),
-    "commit": (("-c", "core.hooksPath=/dev/null"), ("--no-gpg-sign",)),
-    "merge": (("-c", "core.hooksPath=/dev/null",
-               "-c", "branch.main.mergeoptions="),
+    "commit": (HOOKS_OFF, ("--no-gpg-sign",)),
+    "merge": (HOOKS_OFF + ("-c", "branch.main.mergeoptions="),
               ("--no-gpg-sign", "--no-verify-signatures", "--ff",
                "--strategy=ort", "--commit", "--no-squash")),
     "tag": ((), ("--no-sign",)),
+    # update-ref moves a ref, and reference-transaction fires at it
+    # (GC-V01 F18): its one caller, `gc update`'s --base link (set and
+    # dropped), is gc writing the instance branch, so it is silenced like
+    # a commit. In the table, not at the sites, since GC-V01 build r2: the
+    # pin grew past one token pair (F28).
+    "update-ref": (HOOKS_OFF, ()),
 }
 
 
@@ -4150,8 +4191,10 @@ def update_merge_args(branch):
     `--commit` give way to `--no-ff --no-commit` — the update STOPS with
     the release merged and uncommitted (GC-V01 D7), and a fresh stamp
     whose tip IS the base must not fast-forward; the mergeoptions blank
-    names the CURRENT branch, closing F73 for the update (any instance
-    branch, not only `main`); and `--no-autostash` and
+    names the CURRENT branch, closing F73 for the update on any instance
+    branch, not only `main` — except one whose name contains `=`, which
+    `-c` splits at the wrong place (deferred: update-input-hardening);
+    and `--no-autostash` and
     `--no-rerere-autoupdate` are added — autostash would stash and
     reapply the operator's dirty work around the merge, and rerere would
     silently stage a recorded resolution into the reviewed result."""
