@@ -6946,9 +6946,10 @@ def _finish_lines(release, linked=False):
 # update's.
 # FROZEN FORMAT, shared across releases: the OUTGOING release's gc writes it
 # when the merge stops, and the INCOMING release's gc (the merged tree's own
-# bin/gc) reads it at `--finish`. Bytes: the engine commit's sha, "\n", then
-# the staged paths joined by NUL. Never change it within a major; see
-# docs/releasing.md, "The staged record".
+# bin/gc) reads it at `--finish` and `--abort`. Bytes: the engine commit's
+# sha, "\n", then the staged paths joined by NUL. A change would make those
+# modes refuse at best, or let foreign staged work through at worst. Never
+# change it within a major; see docs/releasing.md, "The staged record".
 _STAGED_RECORD = "gc-update-staged"
 
 
@@ -7037,8 +7038,7 @@ def _update_finish(root, pending, dry_run):
     # mine" resolution restores both, and passes.
     unstaged = sorted(merged & (
         _names(gclib.git(root, "diff", "--name-only", "-z", "--no-renames",
-                         "--no-ext-diff", "--ignore-submodules=none", "--",
-                         ":/", text=False))
+                         "--no-ext-diff", "--", ":/", text=False))
         | _names(gclib.git(root, "ls-files", "-z", "-o", "--", ":/",
                            text=False))))
     if unstaged:
