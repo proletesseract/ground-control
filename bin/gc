@@ -6758,9 +6758,10 @@ def cmd_launch(args):
 # GitHub "Use this template" stamp is ONE parentless commit whose tree is the
 # template's (F16), and no commit of the source is ever reachable from the
 # instance branch. A release therefore arrives as a LOCALLY MADE "engine
-# commit" — the release's exact tree, parented on the instance's BASE (its
-# newest commit whose tree equals a commit of the release history) — merged
-# like a vendor branch. The three-way merge (base -> release vs base ->
+# commit" — the release's exact tree, parented on the instance's BASE (of
+# its commits whose tree equals a commit of the release history, the one
+# whose release commit comes latest in the release history's own ancestry,
+# D14) — merged like a vendor branch. The three-way merge (base -> release vs base ->
 # instance) is what keeps instance work: no list of engine-owned paths.
 #
 # The update STOPS with that merge applied and uncommitted (D6, D7): the
@@ -6943,6 +6944,11 @@ def _finish_lines(release, linked=False):
 # the git dir, not a ref (D5). First line: the engine commit it belongs to,
 # so a record left by a plain-`git commit` finish is never read as the next
 # update's.
+# FROZEN FORMAT, shared across releases: the OUTGOING release's gc writes it
+# when the merge stops, and the INCOMING release's gc (the merged tree's own
+# bin/gc) reads it at `--finish`. Bytes: the engine commit's sha, "\n", then
+# the staged paths joined by NUL. Never change it within a major; see
+# docs/releasing.md, "The staged record".
 _STAGED_RECORD = "gc-update-staged"
 
 
@@ -6955,7 +6961,8 @@ def _staged_now(root):
     """Every path the index holds differently from HEAD, unmerged ones
     included."""
     return _names(gclib.git(root, "diff", "--cached", "--name-only", "-z",
-                            "--no-renames", "--no-ext-diff", "HEAD", "--",
+                            "--no-renames", "--no-ext-diff",
+                            "--ignore-submodules=none", "HEAD", "--",
                             text=False))
 
 
@@ -7030,7 +7037,8 @@ def _update_finish(root, pending, dry_run):
     # mine" resolution restores both, and passes.
     unstaged = sorted(merged & (
         _names(gclib.git(root, "diff", "--name-only", "-z", "--no-renames",
-                         "--no-ext-diff", "--", ":/", text=False))
+                         "--no-ext-diff", "--ignore-submodules=none", "--",
+                         ":/", text=False))
         | _names(gclib.git(root, "ls-files", "-z", "-o", "--", ":/",
                            text=False))))
     if unstaged:
@@ -7075,7 +7083,9 @@ def _update_abort(root, pending):
                   "-m", "gc update --abort: drop the --base %s link"
                   % link[1], "HEAD", link[0], link[2])
     print("aborted the %s update: HEAD, index and tree are as they were "
-          "before it%s. Uncommitted work outside the update is untouched."
+          "before it%s. Uncommitted work outside the update is untouched, "
+          "except an ignored file at a directory-rename destination, which "
+          "the merge may have overwritten."
           % (release, " (the --base link commit is removed too)"
              if link else ""))
 
@@ -7203,8 +7213,9 @@ def cmd_update(args):
     # when they sit on separate lines (a release/1.x beside main, AC11);
     # the tie-break is the instance's own order — the first of those
     # matches in its topological walk, normally the line it last installed
-    # from (a merged side branch can reorder that walk: open at the build
-    # r2 gate).
+    # from. A merged side branch can reorder that walk; accepted as built
+    # (D21), residual under waiver 9 (D20) and backlog item
+    # `update-dirty-check-asks-git`.
     matches = [(c, release_trees[t]) for c, t in _commit_trees(root, "HEAD")
                if t in release_trees]
     base = matched = None
@@ -7260,8 +7271,12 @@ def cmd_update(args):
     from_tree = _tree(root, matched if stated else base)
 
     # ---- refusals, all before the first write (AC2, AC7) ----
+    # --ignore-submodules=none: a submodule's `ignore=all` (or
+    # diff.ignoreSubmodules) would hide a staged pointer change, which the
+    # finish would then commit as part of the update (review r2, C1).
     r = gclib.git(root, "diff", "--cached", "--quiet", "--no-ext-diff",
-                  "--no-textconv", "HEAD", "--", check=False)
+                  "--no-textconv", "--ignore-submodules=none", "HEAD", "--",
+                  check=False)
     if r.returncode != 0:
         die("the index has staged changes — the update's finish commits the "
             "index, so it would mix them in. Commit or unstage them (`git "
@@ -7288,7 +7303,8 @@ def cmd_update(args):
     # would refuse every sparse checkout (build r2, critique-statespace 6).
     # NOT covered: a path the merge reaches only through rename detection
     # (a directory-rename destination) is outside `changed`, so an IGNORED
-    # file there can still be overwritten — open at the build r2 gate.
+    # file there can still be overwritten. Deferred (D19) to backlog item
+    # `update-dirty-check-asks-git`.
     dirty = {}
     for kind, flags in (("modified", ("-m",)),
                         ("untracked", ("-o", "--exclude-standard")),

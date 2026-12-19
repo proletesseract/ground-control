@@ -10268,6 +10268,22 @@ model_reasoning_effort = "high"
           and _rp(inst, "MERGE_HEAD") == eng,
           "rc=%s %s" % (r.returncode, r.stderr[:300]))
     sh(inst, "git", "restore", "--staged", "domains/scratch.md")
+    # A staged submodule pointer is foreign work too, even where config
+    # hides submodules from `git diff` (review r2, C1). Mutation: drop
+    # --ignore-submodules=none from _staged_now -> the gitlink is invisible
+    # -> --finish commits it under the update -> red.
+    sh(inst, "git", "config", "diff.ignoreSubmodules", "all")
+    sh(inst, "git", "update-index", "--add", "--cacheinfo",
+       "160000,%s,kit" % stamp)
+    r = _ugc("update", "--finish")
+    check("C1: --finish refuses a staged submodule pointer even under "
+          "diff.ignoreSubmodules=all",
+          r.returncode != 0 and "kit" in r.stderr
+          and "not part of the v1.1.0 update" in r.stderr
+          and _rp(inst, "HEAD") == stamp and _rp(inst, "MERGE_HEAD") == eng,
+          "rc=%s %s" % (r.returncode, r.stderr[:300]))
+    sh(inst, "git", "rm", "-q", "--cached", "kit")
+    sh(inst, "git", "config", "--unset", "diff.ignoreSubmodules")
     r = _ugc("update", "--abort", "--dry-run")
     check("--dry-run with --abort is refused (nothing to preview)",
           r.returncode != 0 and _rp(inst, "MERGE_HEAD") == eng, r.stderr[:200])
@@ -10405,6 +10421,21 @@ model_reasoning_effort = "high"
           r.returncode != 0 and "the index has staged changes" in r.stderr
           and _rp(inst, "MERGE_HEAD") is None, r.stderr[:300])
     sh(inst, "git", "rm", "-q", "--cached", "domains/staged.md")
+    # ...including a submodule pointer that config hides from `git diff`
+    # (review r2, C1). Mutation: drop --ignore-submodules=none from the
+    # pre-merge check -> the update starts -> MERGE_HEAD appears -> red.
+    sh(inst, "git", "config", "diff.ignoreSubmodules", "all")
+    sh(inst, "git", "update-index", "--add", "--cacheinfo",
+       "160000,%s,kit" % _rp(inst, "HEAD"))
+    r = _ugc("update")
+    check("C1: a staged submodule pointer refuses the update even under "
+          "diff.ignoreSubmodules=all",
+          r.returncode != 0 and "the index has staged changes" in r.stderr
+          and _rp(inst, "MERGE_HEAD") is None, r.stderr[:300])
+    if _rp(inst, "MERGE_HEAD"):
+        _ugc("update", "--abort")
+    sh(inst, "git", "rm", "-q", "--cached", "kit")
+    sh(inst, "git", "config", "--unset", "diff.ignoreSubmodules")
     (inst / "CLAUDE.md").write_text((inst / "CLAUDE.md").read_text()
                                     + "uncommitted edit\n")
     r = _ugc("update")

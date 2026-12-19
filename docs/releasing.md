@@ -78,3 +78,16 @@ uninstall the release. Its engine commit is still in the instance's
 history, so gc still counts that release as installed: it will not offer
 it again, and the next `gc update` brings only newer releases. That is
 how git merges behave.
+
+## The staged record
+
+When an update's merge stops, gc writes `gc-update-staged` in the
+instance's git directory: the engine commit's sha, a newline, then every
+path the merge staged, joined by NUL bytes. `gc update --finish` and
+`--abort` read it to tell the update's own changes from anything the
+operator staged during the review. Two releases share this file. The
+OUTGOING release's gc writes it, and `--finish` runs the INCOMING
+release's gc, from the merged tree, which reads it. The format is frozen
+within a major: a release that changed it would refuse its own update
+at `--finish`. A change waits for a major and must still read the old
+form.
