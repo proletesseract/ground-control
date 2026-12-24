@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Remote: connection check</title>
+<style>
+:root{--bg:#e9ede8;--card:#fff;--ink:#17231d;--mut:#56645c;--line:#cdd6cf;--go:#0d6b48;--bad:#b3341f}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1512;--card:#1a231e;--ink:#e9f0eb;--mut:#a1b0a7;--line:#34413a;--go:#62d3a0;--bad:#ff9079}}
+body{font:17px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--ink);margin:0;padding:18px;max-width:430px}
+h1{font-size:24px;margin:0 0 12px}p{margin:8px 0}
+.row{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin:10px 0}
+.ok{color:var(--go);font-weight:650}.no{color:var(--bad);font-weight:650}
+button{font:inherit;font-weight:650;border-radius:14px;min-height:56px;width:100%;border:0;background:var(--go);color:var(--card)}
+#bar{height:14px;border-radius:7px;background:var(--line);overflow:hidden;margin-top:8px}#bar i{display:block;height:100%;width:0;background:var(--go)}
+audio{width:100%;margin-top:8px}
+</style></head><body>
+<h1>Connection check</h1>
+<p>This page proves the phone reaches the desktop, and that Chrome lets the
+page use the microphone. Nothing is sent anywhere: the recording stays on
+this phone.</p>
+<div class="row">Reached the desktop: <span class="ok">yes</span> (you are reading this)</div>
+<div class="row">Secure page (HTTPS): <span id="sec"></span></div>
+<div class="row">Microphone: <span id="mic">not tried yet</span>
+ <div id="bar"><i></i></div><audio id="play" controls hidden></audio></div>
+<button id="go">Record 4 seconds</button>
+<p><a href="/">Back to the demo</a></p>
+<script>
+const $=i=>document.getElementById(i);
+$('sec').innerHTML=window.isSecureContext?'<span class="ok">yes</span>':'<span class="no">no, so Chrome will block the microphone</span>';
+$('go').onclick=async()=>{
+  const mic=$('mic');let s;
+  try{s=await navigator.mediaDevices.getUserMedia({audio:true})}
+  catch(e){mic.innerHTML='<span class="no">blocked ('+e.name+')</span>';return}
+  mic.textContent='recording…';$('go').disabled=true;
+  const ac=new(window.AudioContext||webkitAudioContext)(),an=ac.createAnalyser();an.fftSize=512;
+  ac.createMediaStreamSource(s).connect(an);
+  const d=new Uint8Array(512),parts=[],r=new MediaRecorder(s);let peak=0,raf;
+  r.ondataavailable=e=>parts.push(e.data);
+  (function f(){an.getByteTimeDomainData(d);const l=Math.min(1,Math.sqrt(d.reduce((a,v)=>a+(v-128)**2,0)/512)/28);peak=Math.max(peak,l);$('bar').firstChild.style.width=(l*100)+'%';raf=requestAnimationFrame(f)})();
+  r.onstop=()=>{cancelAnimationFrame(raf);s.getTracks().forEach(t=>t.stop());ac.close();
+    mic.innerHTML=peak>0.08?'<span class="ok">works</span>, it heard you':'<span class="no">recorded silence</span>, check the permission';
+    const a=$('play');a.src=URL.createObjectURL(new Blob(parts,{type:r.mimeType}));a.hidden=false;$('go').disabled=false};
+  r.start();setTimeout(()=>r.stop(),4000);
+};
+</script></body></html>

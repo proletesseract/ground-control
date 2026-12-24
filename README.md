@@ -455,6 +455,7 @@ the pipeline.
 | `gc done <task>` | Close a patch task (`outcome: patched`); refuses a dirty clone. It stays patchable |
 | `gc archive-tag <task>` | Tag checkpoint chain before branch tidying |
 | `gc ui [--port N] [--no-browser]` | Open the backlog UI over this instance in your browser (host only) |
+| `gc remote --demo [--port N]` | Serve the phone remote's page, for your phone over Tailscale (host only; demo with fake replies so far — `remote/README.md`) |
 | `gc codex-login [--mint \| --from-host [path] \| --status] [--replace] [--share-host-login]` | Give the container its OWN ChatGPT login for Codex launches of a `[gc] auth = "chatgpt"` mode: `--mint` signs in on the host into the instance's private `.gc/codex-home` and copies it into the `gc-codex-config` volume; no flag runs the device-code flow in a container; `--from-host <path>` copies an explicit file. Refuses while the volume already holds a grant unless `--replace` (a login started in a populated home revokes that grant). `--status` shows what the volume holds (host only) |
 | `gc update [--finish \| --abort] [--major] [--base <tag>]` | Install the newest release of your major into the working tree, NOT committed; `--finish` commits it and runs pending migrations, `--abort` restores the tree |
 | `gc help` | Context-aware "where am I, what can I do" |

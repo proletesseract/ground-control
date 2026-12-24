@@ -369,6 +369,9 @@ credential never lands in a transcript.
   --abort` restores the tree. `--major` allows a new major release.
 - `gc ui [--port N] [--no-browser]` — open the backlog UI over this
   instance in the operator's browser (host only; `ui/README.md`).
+- `gc remote --demo [--port N]` — serve the phone remote's page for the
+  operator's phone over Tailscale (host only; demo with fake replies so
+  far; `remote/README.md`).
 - `gc backlog supersede <old> --by <new> --project <p>` — the
   convergence keystroke: one item's work is now another's. Restamps
   `<old>` in place as `superseded` with a `superseded_by:` pointer, so

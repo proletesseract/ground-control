@@ -1245,7 +1245,8 @@ def run(tmp):
                 "gc override build TT-1-demo --reason x", "gc new testproj TT-2",
                 "gc apply-proposal x", "gc reopen recon TT-1-demo",
                 "gc launch TT-1-demo build", "gc launch TT-1-demo build --dry-run",
-                "gc push TT-1-demo", "gc ui", "gc ui --no-browser"]:
+                "gc push TT-1-demo", "gc ui", "gc ui --no-browser",
+                "gc remote --demo"]:
         expect_block("model blocked: %s" % cmd.split()[1], hook(root, S, "Bash", {"command": cmd}), "human keystroke")
     expect_allow("model may run gc status", hook(root, S, "Bash", {"command": "gc status --all"}))
 
@@ -13427,6 +13428,32 @@ model_reasoning_effort = "high"
     check("bare gc ui passes only --root (server keeps its own defaults)",
           r.returncode == 0 and "STUB-ARGV " + json.dumps(["--root", str(uii.resolve())])
           in r.stdout, r.stdout[-400:] + r.stderr[-400:])
+    # gc remote (GC2-phone-remote slice 1): the same thin-launcher shape,
+    # but the server is found BESIDE bin/gc (so the task clone's gc can be
+    # tried from an instance root that has no remote/ yet), and only
+    # --demo exists so far.
+    (uii / "remote" / "server.py").write_text(
+        "import json, sys\nprint('STUB-ARGV ' + json.dumps(sys.argv[1:]))\n")
+    r = gc_tty(uii, "remote")
+    check("gc remote without --demo refuses and names slice 2 (the real "
+          "remote is not built)", r.returncode != 0
+          and "slice 2" in r.stderr and "STUB-ARGV" not in r.stdout,
+          r.stdout[-300:] + r.stderr[-300:])
+    r = gc(uii, "remote", "--demo")
+    check("gc remote refuses without a terminal (it would hang a `!` "
+          "line's session)", r.returncode == 1
+          and "terminal window of its own" in r.stderr
+          and "STUB-ARGV" not in r.stdout, r.stderr[-300:])
+    r = gc_tty(uii, "remote", "--demo", "--port", "5999")
+    check("gc remote --demo execs remote/server.py with --root pinned, "
+          "--demo and --port passed through",
+          r.returncode == 0 and "STUB-ARGV " + json.dumps(
+              ["--root", str(uii.resolve()), "--demo", "--port", "5999"])
+          in r.stdout, r.stdout[-400:] + r.stderr[-400:])
+    r = subprocess.run([sys.executable, str(root / "remote" / "test_remote.py")],
+                       capture_output=True, text=True)
+    check("remote/test_remote.py passes (the remote's own unit tests)",
+          r.returncode == 0, (r.stdout + r.stderr)[-1500:])
     (uii / "ui" / "server.py").unlink()
     r = gc_tty(uii, "ui")
     check("gc ui without ui/server.py refuses and names gc update",
@@ -13442,6 +13469,7 @@ model_reasoning_effort = "high"
     shutil.rmtree(uii, ignore_errors=True)
     _rd = (root / "README.md").read_text()
     check("README has a gc ui row", "| `gc ui" in _rd)
+    check("README has a gc remote row", "| `gc remote" in _rd)
 
     print("\n== GC-006: the gc-subcommand census (three buckets) ==")
     # Every subcommand registered in bin/gc's parser must be accounted
@@ -13552,6 +13580,12 @@ model_reasoning_effort = "high"
     # `--from-backlo` prefix typo, or quoting --session-id outside
     # docker/README.md.
     _NON_GC_FLAGS = {
+        ("remote/README.md", "--bg"):
+            "tailscale serve flag the run section quotes verbatim: keeps "
+            "the serve mapping after the command returns",
+        ("remote/README.md", "--https"):
+            "tailscale serve flag the run section quotes verbatim: the "
+            "tailnet HTTPS port that proxies to the remote's loopback port",
         ("docker/README.md", "--session-id"):
             "claude/docker argv element the container guide quotes",
         ("docker/README.md", "--dangerously-skip-permissions"):

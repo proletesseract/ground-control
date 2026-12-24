@@ -19,7 +19,7 @@ import gclib  # noqa: E402
 
 GATE_CMDS = ("round", "approve", "override", "apply-proposal", "new", "reopen",
              "add-reference", "update", "launch", "promote", "push", "refresh",
-             "commit", "record", "done", "ui", "create", "token",
+             "commit", "record", "done", "ui", "remote", "create", "token",
              "trial")
 # `gc backlog <sub>` subcommands that are human keystrokes. List-style
 # read-only subcommands (future) are not blanket-blocked; key on the

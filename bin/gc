@@ -7438,6 +7438,33 @@ def cmd_ui(args):
     os.execv(sys.executable, argv)
 
 
+def cmd_remote(args):
+    """Run the phone remote's server (remote/server.py) over THIS instance.
+    A thin launcher like gc ui: pins --root and execs the server, which
+    holds the terminal. Host-only for the same reason gc ui is. Slice 1 of
+    GC2-phone-remote ships only --demo (fake tasks, canned replies); the
+    refusal without it is here so it is said before anything starts."""
+    root = require_root()
+    if not args.demo:
+        die("gc remote: only `gc remote --demo` exists so far. The real "
+            "remote (live sessions, real replies) is not built yet: it is "
+            "slice 2 of GC2-phone-remote.")
+    _require_terminal(root, "the server holds the terminal until you stop "
+                      "it, which would hang that session.")
+    # Beside THIS gc, not under the root: the same file in an instance,
+    # and the task clone's own server when a build tries the clone's gc
+    # from the instance root (playbook build.md), as the remote is new.
+    server = Path(__file__).resolve().parent.parent / "remote" / "server.py"
+    if not server.is_file():
+        die("%s not found — this instance predates the phone remote; "
+            "`gc update` brings it in." % server)
+    argv = [sys.executable, str(server), "--root", str(root), "--demo"]
+    if args.port is not None:
+        argv += ["--port", str(args.port)]
+    sys.stdout.flush()
+    os.execv(sys.executable, argv)
+
+
 # ----------------------------------------------------------- codex-login ----
 
 def _host_codex_auth(path):
@@ -7934,6 +7961,14 @@ def main():
                    help="frontend development only: also accept this "
                         "Origin (the vite dev server)")
     s.set_defaults(fn=cmd_ui)
+    s = sub.add_parser("remote")
+    s.add_argument("--demo", action="store_true",
+                   help="fake tasks and canned replies (the only mode "
+                        "so far)")
+    s.add_argument("--port", type=int,
+                   help="port on 127.0.0.1 (default 4527; `tailscale "
+                        "serve` must point at the same one)")
+    s.set_defaults(fn=cmd_remote)
     s = sub.add_parser("update")
     s.add_argument("--finish", action="store_true",
                    help="commit the reviewed update, then run its migrations")
