@@ -66,8 +66,11 @@ def _mutation_preflight(root):
     `gc_commit` call-site command (grep `gc_commit(` in this file for the
     current list; a hand count here went stale), plus `gc commit`, which
     commits work repos with git directly. Excluded, deliberately: bind,
-    launch, status, help, archive-tag (mutate-but-never-commit or
-    read-only), `update` (runs its own `git merge` — the established
+    status, help, archive-tag (mutate-but-never-commit or read-only),
+    launch (it commits only the event log it just wrote, after the session,
+    through gc_commit(strict=False), which refuses the in-progress states
+    itself; a preflight that died there would cut off the launch's
+    after-session lines — the census exemption in tests/test_matrix.py), `update` (runs its own `git merge` — the established
     exemption, see cmd_update), and the no-`--confirm` SHOW of promote and
     create (a read).
 
@@ -6225,6 +6228,82 @@ def _engine_version(root):
         return {"release": None, "commit": None}
 
 
+def _event_log_mode_line(root):
+    """The one line each launch prints about where its event log goes
+    (criterion 14): `.gc/settings.json` is not in git, so a fresh clone
+    would otherwise stop backing up without a word. Never raises."""
+    try:
+        mode, recipient = gclib.event_log_storage(root)
+    except ValueError as e:
+        return ("gc launch: event log: local only — the storage setting is "
+                "unusable (%s); nothing will be backed up" % e)
+    if mode == "local":
+        return ("gc launch: event log: local only (no backup is committed; "
+                "docs/event-log.md)")
+    if mode == "plain":
+        probe = "domains/d/projects/p/tasks/t/%s/x.jsonl" % events.EVENTS_DIR
+        if gclib.git(root, "check-ignore", "-q", "--", probe,
+                     check=False).returncode == 0:
+            return ("gc launch: event log: plain — but .gitignore still "
+                    "excludes events/, so nothing is committed (remove its "
+                    "events/ line; docs/event-log.md)")
+        return ("gc launch: event log: plain — the event files are committed "
+                "with the task")
+    short = recipient if len(recipient) <= 20 else \
+        recipient[:10] + "…" + recipient[-6:]
+    if shutil.which("age") is None:
+        return ("gc launch: event log: encrypted backup to %s — but `age` is "
+                "not on PATH, so this launch will NOT be backed up" % short)
+    return "gc launch: event log: encrypted backup to %s" % short
+
+
+def _event_log_commit(root, task_dir, task, launch_id):
+    """At session end, commit what the storage mode sends off this machine
+    — the task's last close may already have run, and nothing else would.
+    `encrypted`: encrypt this launch's file (the launcher knows it is
+    finished, even if its `session_ended` could not be written) and every
+    other finished file with no backup yet, then commit the task's whole
+    `event-backups/`, which also retries a backup an earlier commit missed.
+    `plain`: commit the task's `events/`. `local`: nothing. Fails closed
+    and says so in one line per problem; never raises (criterion 13)."""
+    try:
+        mode, recipient = gclib.event_log_storage(root)
+    except ValueError:
+        return  # already said, in the launch's mode line
+    if mode == "local":
+        return
+    if mode == "encrypted":
+        ids = events.finished_unbacked(task_dir)
+        own = events.events_dir(task_dir) / (launch_id + ".jsonl")
+        if launch_id not in ids and own.is_file() \
+                and not os.path.lexists(events.backup_path(task_dir, launch_id)):
+            ids.insert(0, launch_id)
+        for lid in ids:
+            try:
+                events.backup_launch(task_dir, lid, recipient)
+            except Exception as e:  # noqa: BLE001 — never in the way
+                print("\ngc launch: event log: backup of launch %s FAILED — "
+                      "%s. Nothing was committed; the plain log stays local "
+                      "only." % (lid, e), file=sys.stderr)
+        target, what = task_dir / events.BACKUP_DIR, "encrypted backup"
+    else:
+        target, what = events.events_dir(task_dir), "event files"
+    try:
+        rel = os.path.relpath(target, root)
+        pending = target.is_dir() and gclib.git(
+            root, "status", "--porcelain", "--", rel, check=False).stdout.strip()
+        if not pending:
+            return
+        ok = gclib.gc_commit(root, "[%s] event log: %s" % (task, what),
+                             [str(target)], strict=False)
+    except Exception:  # noqa: BLE001 — never in the way
+        ok = False
+    if not ok:
+        print("\ngc launch: event log: the %s could not be committed; the "
+              "next launch or close of this task commits it" % what,
+              file=sys.stderr)
+
+
 def cmd_launch(args):
     """Contained stage session: derive mounts/env from task config, print
     the docker argv, run it, and keep the mounted creds file fresh across
@@ -6761,6 +6840,7 @@ def cmd_launch(args):
         # never blocks it (criterion 13): with no socket in the directory,
         # the hooks exit before starting Python.
         (Path(creds_dir) / "events").mkdir(mode=0o700)  # host-io: per-launch private dir, event socket
+        print(_event_log_mode_line(root), file=sys.stderr)
         collector = None
         if cli == "claude":
             collector = events.Collector(launch_ev, Path(creds_dir) / "events")
@@ -6860,6 +6940,7 @@ def cmd_launch(args):
             launch_ev.ended(provider_session_id=session_id,
                             exit_code=proc.poll(),
                             duration_s=round(time.monotonic() - started, 1))
+            _event_log_commit(root, task_dir, args.task, launch_ev.id)
     # The TUI has handed the terminal back: say once what logging lost.
     # A socket no hook ever reached means this machine's container could
     # not connect to it (F18 is one machine) — the session's own events are

@@ -40,13 +40,16 @@ count, redacts and caps the text, and appends. No sender supplies those
 fields: what a session sends is the payload, never where it stands.
 """
 import fcntl
+import gzip
 import importlib.machinery
 import importlib.util
 import json
 import os
 import re
+import shutil
 import socket
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -113,15 +116,21 @@ EVENT_TYPES = {
                                  "launcher_opening", "counted"),
     },
     # The end of one agent turn: ALL the text it showed since the prompt
-    # (read from the transcript, F16/F24) beside the hook's own copy of the
-    # last message, which the transcript does not yet hold at a Stop (F27),
-    # any message the operator queued mid-turn, the turn's tokens (each
-    # model request once), and where the context stood at its end.
+    # (read from the transcript once the turn's end mark is in it, F16/F24,
+    # F28) beside the hook's own copy of the last message, any message the
+    # operator queued mid-turn, the turn's tokens (each model request once),
+    # and where the context stood at its end. `ended_by` names how it ended
+    # (stop, interrupt, api_error, or session_end for a turn the exit cut
+    # off); `turn_key` is the same from every hook that reports the turn: a
+    # turn already written complete is not written again (SessionEnd's
+    # backstop, F29), and a later report of a turn written partial points
+    # back to it in `refs`. `ended_at` is the end mark's own time.
     "agent_turn_ended": {
         "actors": ("agent",),
         "file": "session",
-        "hooks": ("Stop",),
+        "hooks": ("Stop", "StopFailure", "Interrupt", "SessionEnd"),
         "data": _SESSION_DATA + ("text", "hook_final", "partial",
+                                 "ended_by", "turn_key", "ended_at",
                                  "queued", "model",
                                  "effort", "harness_version", "tokens",
                                  "context_tokens", "context_limit",
@@ -258,14 +267,31 @@ def events_dir(task_dir):
 
 
 _ignored_ok = set()
+_plain = {}
+
+
+def _plain_mode(root):
+    """Whether the instance's settings name the `plain` storage mode — the
+    one setting under which an event file may be committed. Read once per
+    process (only the operator edits `.gc/settings.json`); an unreadable
+    setting is not `plain`, so the writer keeps refusing."""
+    key = str(root)
+    if key not in _plain:
+        try:
+            _plain[key] = gclib.event_log_storage(root)[0] == "plain"
+        except ValueError:
+            _plain[key] = False
+    return _plain[key]
 
 
 def _require_ignored(root, path):
-    """Refuse a destination git would commit. Asked of git itself, never
+    """Refuse a destination git would commit, unless the instance's
+    settings name the `plain` storage mode. Asked of git itself, never
     reimplemented: `check-ignore` exits 0 only for an ignored path, and a
     TRACKED file is reported not ignored (its next change would be
-    committed), which is the answer wanted here. The plain-commit storage
-    mode, which lifts this, arrives with the storage setting (slice 3)."""
+    committed), which is the answer wanted here."""
+    if _plain_mode(root):
+        return
     key = (str(root), str(path))
     if key in _ignored_ok:
         # Asked once per file per process: a session sends an event per
@@ -416,6 +442,101 @@ def load_events(task_dir, errors=None):
     return out
 
 
+# --------------------------------------------------------------- backup ----
+
+# Beside `events/`, not in it: git cannot re-include a file under an
+# excluded directory. A contained session cannot write here (F2).
+BACKUP_DIR = "event-backups"
+BACKUP_SUFFIX = ".jsonl.gz.age"
+AGE_TIMEOUT = 120
+
+
+def backup_path(task_dir, launch_id):
+    return Path(task_dir) / BACKUP_DIR / (launch_id + BACKUP_SUFFIX)
+
+
+def _last_line(path, size=65536):
+    with open(path, "rb") as f:  # host-io: the task's own event file, read-only
+        f.seek(0, 2)
+        f.seek(max(0, f.tell() - size))
+        lines = f.read().splitlines()
+    return lines[-1] if lines else b""
+
+
+def finished_unbacked(task_dir):
+    """The launch ids whose event file is finished — it ends with
+    `session_ended`, after which nothing more is written to it — and has
+    no backup yet. A launch whose launcher died has no `session_ended`, so
+    its file stays local; any launch picks up a finished one that an
+    earlier backup failed on."""
+    d = events_dir(task_dir)
+    if not d.is_dir():
+        return []
+    out = []
+    for path in sorted(d.glob("*.jsonl")):
+        launch_id = path.name[:-len(".jsonl")]
+        if (path.name == HOST_FILE or path.is_symlink() or not path.is_file()
+                or not _SESSION_ID_RE.match(launch_id)
+                or os.path.lexists(backup_path(task_dir, launch_id))):
+            continue
+        try:
+            last = json.loads(_last_line(path))
+        except (OSError, ValueError):
+            continue
+        if isinstance(last, dict) and last.get("type") == "session_ended":
+            out.append(launch_id)
+    return out
+
+
+def backup_launch(task_dir, launch_id, recipient):
+    """Compress one launch's finished event file and encrypt the whole of
+    it to `recipient` with `age`, as `event-backups/<id>.jsonl.gz.age`.
+    Written once: the ciphertext goes to a temp name and is hard-linked
+    into place, which refuses an existing file, so a backup is never
+    rewritten. Raises EventError on any failure, leaving nothing at the
+    final name — fail closed: no plain text, and no partial ciphertext."""
+    src = events_dir(task_dir) / (launch_id + ".jsonl")
+    dest = backup_path(task_dir, launch_id)
+    age = shutil.which("age")
+    if age is None:
+        raise EventError("`age` is not on PATH")
+    try:
+        fd = os.open(str(src), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as f:  # host-io: the task's own event file, read-only
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                raise EventError("%s is not a regular file" % src.name)
+            plain = f.read()
+        if dest.parent.is_symlink():
+            raise EventError("%s is a symlink" % dest.parent)
+        dest.parent.mkdir(exist_ok=True)  # host-io: the task's backup dir, host-written only
+    except OSError as e:
+        raise EventError("could not read %s: %s" % (src.name, e))
+    tmp = dest.parent / (".%s.gc-tmp.%d" % (dest.name, os.getpid()))
+    try:
+        # Flags only: which recipient, which output. mtime=0 keeps the
+        # gzip header free of the time it was made.
+        r = subprocess.run([age, "--encrypt", "--recipient", recipient,
+                            "--output", str(tmp)],
+                           input=gzip.compress(plain, mtime=0),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                           timeout=AGE_TIMEOUT)
+        if r.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+            raise EventError("age failed (exit %s): %s" % (
+                r.returncode, r.stderr.decode("utf-8", "replace").strip()[:300]))
+        os.link(tmp, dest)
+    except FileExistsError:
+        raise EventError("%s already exists — a backup is never rewritten"
+                         % dest.name)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise EventError("could not encrypt %s: %s" % (src.name, e))
+    finally:
+        try:
+            os.unlink(tmp)  # host-io: the backup's own temp file, host-written only
+        except OSError:
+            pass
+    return dest
+
+
 # ------------------------------------------------------- reused patterns ----
 
 _ENGINE_BIN = Path(__file__).resolve().parent.parent / "bin"
@@ -452,42 +573,57 @@ def _pattern(script, attr):
 # The most text one string field keeps; the rest is cut and the cut
 # recorded in `data.truncated` ({field path: original length}).
 MAX_TEXT = 200_000
-REDACTED = "[REDACTED]"
+
+# Secrets these sessions hold, beside the secret guard's Anthropic-key
+# pattern (F14, D22): fixed shapes with near-zero false matches, never a
+# guess from randomness. Each is replaced by `[REDACTED:<kind>]` — the kind
+# names what was removed, never any part of it.
+EXTRA_SECRETS = (
+    # Classic, OAuth, user-to-server, server-to-server and refresh tokens,
+    # and fine-grained personal access tokens.
+    ("github-token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}"
+                                r"|github_pat_[A-Za-z0-9_]{22,})")),
+    # Access key ids, long-lived (AKIA) and temporary (ASIA).
+    ("aws-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+)
 
 
-def _scrub(value, path, key_re, cuts, counts):
+def _scrub(value, path, patterns, cuts, counts):
     if isinstance(value, str):
-        if key_re is not None:
-            value, n = key_re.subn(REDACTED, value)
-            counts[0] += n
+        for kind, rx in patterns:
+            value, n = rx.subn("[REDACTED:%s]" % kind, value)
+            if n:
+                counts[kind] = counts.get(kind, 0) + n
         if len(value) > MAX_TEXT:
             cuts[path] = len(value)
             value = value[:MAX_TEXT]
         return value
     if isinstance(value, dict):
         return {k: _scrub(v, "%s.%s" % (path, k) if path else str(k),
-                          key_re, cuts, counts)
+                          patterns, cuts, counts)
                 for k, v in value.items()}
     if isinstance(value, list):
-        return [_scrub(v, "%s[%d]" % (path, i), key_re, cuts, counts)
+        return [_scrub(v, "%s[%d]" % (path, i), patterns, cuts, counts)
                 for i, v in enumerate(value)]
     return value
 
 
 def scrub(data):
-    """Redact Anthropic keys (the secret guard's own pattern, F14) and cap
-    every string at MAX_TEXT, before anything is written. Records what it
-    did in `data`: `redactions` (a count) and `truncated`, each only when
-    non-zero. Fails closed: without the guard's pattern nothing is
-    written."""
+    """Redact Anthropic keys (the secret guard's own pattern, F14), GitHub
+    tokens and AWS access key ids (D22), and cap every string at MAX_TEXT,
+    before anything is written. Records what it did in `data`:
+    `redactions` (a count per kind, e.g. {"github-token": 1}) and
+    `truncated`, each only when non-empty. Fails closed: without the
+    guard's pattern nothing is written."""
     key_re = _pattern("gc-secret-guard", "KEY")
     if key_re is None:
         raise EventError("the secret guard's key pattern could not be "
                          "loaded, so nothing can be redacted — not written")
-    cuts, counts = {}, [0]
-    out = _scrub(data, "", key_re, cuts, counts)
-    if counts[0]:
-        out["redactions"] = counts[0]
+    cuts, counts = {}, {}
+    out = _scrub(data, "", (("anthropic-key", key_re),) + EXTRA_SECRETS,
+                 cuts, counts)
+    if counts:
+        out["redactions"] = counts
     if cuts:
         out["truncated"] = cuts
     return out
@@ -544,11 +680,11 @@ class LaunchEvents:
         except Exception:
             pass
 
-    def emit(self, etype, data, actor):
+    def emit(self, etype, data, actor, refs=()):
         try:
             return emit(self.root, self.task_dir, etype, data, actor=actor,
                         stage=self.stage, round=self.round,
-                        phase=self.phase(), session=self.id)
+                        phase=self.phase(), session=self.id, refs=refs)
         except Exception as e:  # noqa: BLE001 — never in the way
             self.note_failure(etype, e)
             return None
@@ -603,9 +739,8 @@ def _keep(table, key, value=True):
 def sum_usage(usage_by_message, seen=None):
     """Tokens over model requests, each counted once by message id (F16:
     several transcript lines share one id and its usage). With `seen`,
-    ids already counted in an earlier turn are skipped and new ones added
-    — so a request whose record was not yet flushed at one Stop is counted
-    at the next (Assumption 2)."""
+    ids already counted in an earlier event of the launch are skipped, so
+    no request is counted twice."""
     total = dict.fromkeys(_TOKEN_KEYS, 0)
     total["requests"] = 0
     for mid, u in (usage_by_message or {}).items():
@@ -637,7 +772,11 @@ class Collector:
         self.replies = 0
         self._opening_seen = False
         self._usage_seen = {}
-        self._turns = 0
+        self._turn_keys = {}
+        # A turn that ended before this collector started is an earlier
+        # launch's — what SessionEnd's backstop finds in a resumed
+        # conversation that exits before a turn of its own.
+        self._since = datetime.now(timezone.utc)
         self._agent_started = {}
         self._sock = None
         self._thread = None
@@ -728,10 +867,19 @@ class Collector:
         if etype not in SENDER_TYPES:
             raise EventError("%r is not a type a session may send" % (etype,))
         data = dict(msg.get("data") or {})
-        getattr(self, "_on_" + etype, lambda d: None)(data)
+        # A handler returns False for a message it drops on purpose (a turn
+        # already written complete) — not a failure, so nothing is logged —
+        # or the earlier event ids the new one refs.
+        refs = getattr(self, "_on_" + etype, lambda d: None)(data)
+        if refs is False:
+            return None
         data["replies"] = self.replies
         spec = EVENT_TYPES[etype]
-        return self.launch.emit(etype, scrub(data), spec["actors"][0])
+        written = self.launch.emit(etype, scrub(data), spec["actors"][0],
+                                   refs=refs or ())
+        if etype == "agent_turn_ended" and written is not None:
+            self._note_turn(written)
+        return written
 
     # Per-type stamping: facts the host holds, never the sender's word.
 
@@ -753,12 +901,40 @@ class Collector:
         data.update(command=command, machine_fired=machine,
                     launcher_opening=opening, counted=counted)
 
+    @staticmethod
+    def _turn_id(data):
+        key = data.get("turn_key")
+        return None if key is None else (
+            _key(data.get("provider_session_id")), _key(key))
+
     def _on_agent_turn_ended(self, data):
-        before = data.pop("usage_before", None) or {}
-        usage = dict(before) if self._turns else {}
-        usage.update(data.pop("usage_by_message", None) or {})
-        self._turns += 1
-        data["tokens"] = sum_usage(usage, self._usage_seen)
+        """A turn already written complete is dropped (SessionEnd's
+        backstop for a turn its own hook reported), and so is one that
+        ended before this launch began (a resumed conversation's last
+        turn, which the earlier launch logged). One written only
+        partial — its end mark never came, or an interrupt left none, so
+        the next turn's records join it under the same key — is written
+        again, pointing back to the earlier event."""
+        earlier = self._turn_keys.get(self._turn_id(data))
+        if earlier is not None and earlier[1]:
+            return False
+        try:
+            ended = datetime.fromisoformat(
+                str(data.get("ended_at")).replace("Z", "+00:00"))
+        except ValueError:
+            ended = None
+        if ended is not None and ended.tzinfo is not None \
+                and ended < self._since:
+            return False
+        data["tokens"] = sum_usage(data.pop("usage_by_message", None),
+                                   self._usage_seen)
+        return [earlier[0]] if earlier is not None else None
+
+    def _note_turn(self, event):
+        key = self._turn_id(event["data"])
+        if key is not None:
+            _keep(self._turn_keys, key,
+                  (event["id"], event["data"].get("partial") is False))
 
     def _on_subagent_started(self, data):
         _keep(self._agent_started, _key(data.get("agent_id")),

@@ -13,81 +13,166 @@ connection to the Unix socket `gc launch` mounts read-only at
 command tests for it and exits before Python starts when it is absent, so
 a host session pays nothing. $GC_EVENT_SOCKET overrides the path (tests).
 
-Agent turns (Stop) take the last message, model, effort and context
-window from the hook's payload, and read the transcript (F16, F24) for
-every earlier text block of the turn, any message queued mid-turn, the
-harness version, and the usage of each model request by message id — the
-collector counts each id once across turns. The transcript does not yet
-hold the turn's last record at a Stop (F27), so that request's usage is
-counted at the next Stop. The
-format is the harness's internal one, so it is read defensively: a field
-that is not there is sent as null, never guessed. A sub-agent's final
-report and tokens come from its own transcript the same way.
+An agent turn is reported by whichever hook ends it — Stop, Interrupt or
+StopFailure — and once more by SessionEnd as a backstop for the launch's
+last turn. The harness writes a turn's last records only after its Stop
+hooks finish (F27), so Stop and StopFailure run this in the background
+(`"async": true`) and it waits, at most TURN_WAIT, for the turn's end mark
+to reach the transcript (F28, F31); then it reads the whole turn (F16,
+F24): every text block, any message queued mid-turn, the harness version,
+the usage of each model request by message id, and the context in use at
+its end. Model, effort and context window come from the payload (F30).
+Each turn carries a key the collector writes it under once, so the
+backstop lands only when the background hook was killed at exit (F29).
+The format is the harness's internal one, so it is read defensively: a
+field that is not there is sent as null, never guessed. A sub-agent's
+final report and tokens come from its own transcript, which does not lag
+(F32).
 
 Never in the way: it prints nothing (a prompt hook's stdout reaches the
-model), waits at most a couple of seconds, and every failure exits 0.
-Standard library only; nothing from the engine's lib is imported.
+model) except the one line that keeps `/afk` from costing a turn (F33),
+waits at most a few seconds, and every failure exits 0. Standard library
+only; nothing from the engine's lib is imported.
 """
 import json
 import os
 import socket
 import sys
+import time
 
 TAIL_BYTES = 8_000_000
 SEND_TIMEOUT = 2.0
+# How long a turn end waits for its end mark to reach the transcript; seen
+# after 0.1-0.2 s in every probe (F28, F31).
+TURN_WAIT = 3.0
+POLL = 0.05
 # lib/events.py SOCKET_DIR_IN_CONTAINER + SOCKET_NAME; the matrix pins it.
 DEFAULT_SOCKET = "/run/event-log/sock"
 
 
-def read_records(path):
-    """The transcript's records (the last TAIL_BYTES of it), and whether
-    the read started mid-file."""
-    if not path:
-        return [], False
-    try:
-        with open(path, "rb") as f:  # host-io: the harness's own transcript, path from the hook payload (in-container)
-            f.seek(0, 2)
-            size = f.tell()
-            start = max(0, size - TAIL_BYTES)
-            f.seek(start)
-            lines = f.read().decode("utf-8", "replace").splitlines()
-    except OSError:
-        return [], False
-    if start:
-        lines = lines[1:]  # the first line is cut
-    out = []
-    for line in lines:
+class Transcript:
+    """A transcript's records: its last TAIL_BYTES at the first read, then
+    only what has been appended since — so a record keeps its index across
+    the polls of one wait. `cut` says the first read began mid-file. An
+    unfinished last line waits for the next read (the harness ends every
+    line with a newline)."""
+
+    def __init__(self, path):
+        self.path, self.records, self.cut = path, [], False
+        self._pos, self._rest = None, b""
+        self.read()
+
+    def read(self):
+        if not self.path:
+            return
         try:
-            d = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(d, dict):
-            out.append(d)
-    return out, bool(start)
+            with open(self.path, "rb") as f:  # host-io: the harness's own transcript, path from the hook payload (in-container)
+                first = self._pos is None
+                if first:
+                    f.seek(0, 2)
+                    self._pos = max(0, f.tell() - TAIL_BYTES)
+                    self.cut = bool(self._pos)
+                f.seek(self._pos)
+                data = f.read()
+        except OSError:
+            return
+        self._pos += len(data)
+        lines = (self._rest + data).split(b"\n")
+        self._rest = lines.pop()
+        if first and self.cut:
+            lines = lines[1:]  # the first line is cut
+        for line in lines:
+            try:
+                d = json.loads(line.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            if isinstance(d, dict):
+                self.records.append(d)
 
 
 def _content(rec):
     return (rec.get("message") or {}).get("content")
 
 
+def end_mark(r):
+    """Which way a record ends a turn, else None. The harness's own marks:
+    `stop_hook_summary` / `turn_duration` after a turn's Stop hooks (F24); a
+    user record naming the message an interrupt cut (`interruptedMessageId`)
+    and a synthetic assistant record for an API error (`isApiErrorMessage`),
+    neither followed by a stop mark (F31)."""
+    t = r.get("type")
+    if t == "system" and r.get("subtype") in ("stop_hook_summary",
+                                              "turn_duration"):
+        return "stop"
+    if t == "user" and r.get("interruptedMessageId"):
+        return "interrupt"
+    if t == "assistant" and r.get("isApiErrorMessage") is True:
+        return "api_error"
+    return None
+
+
 def turn_starts(main):
-    """Where each turn begins: just after the harness's own end-of-turn
-    records (`stop_hook_summary`, `turn_duration`), which it writes once a
-    turn's Stop hooks have run (F24) — so at this Stop the last of them
-    closes the PREVIOUS turn. A run of them is one end. Splitting here
-    asks the harness, rather than guessing which user records open a turn:
-    a typed prompt, a task notification, a sub-agent's hand-back and a
-    message queued while the agent worked can each open one."""
+    """Where each turn begins: just after a turn's end mark. A run of stop
+    marks with no assistant record between them is one end; an interrupt
+    or API-error mark always ends its own turn. Splitting here asks the
+    harness, rather than guessing which user records open a turn: a typed
+    prompt, a task notification, a sub-agent's hand-back and a message
+    queued while the agent worked can each open one."""
     starts = []
     for i, r in enumerate(main):
-        if r.get("type") == "system" and r.get("subtype") in (
-                "stop_hook_summary", "turn_duration"):
-            if starts and not any(m.get("type") == "assistant"
-                                  for m in main[starts[-1]:i]):
-                starts[-1] = i + 1  # the same end, one record on
-            else:
-                starts.append(i + 1)
+        mark = end_mark(r)
+        if mark is None:
+            continue
+        if mark == "stop" and starts and not any(
+                m.get("type") == "assistant" for m in main[starts[-1]:i]):
+            starts[-1] = i + 1  # the same end, one record on
+        else:
+            starts.append(i + 1)
     return starts
+
+
+def _chat(r):
+    return r.get("type") in ("user", "assistant") and not r.get("isSidechain")
+
+
+def open_turn_start(main, starts, prompt_id, final):
+    """Where the turn being reported starts, judged at the first read. Its
+    end mark is written a moment after the hook starts (F28), so either it
+    is not in yet — this turn's records follow the last end mark — or it
+    is, and the last end mark is this turn's own, possibly with the next
+    turn's opening records already after it. Decided, in order:
+
+    - nothing but non-chat records after the last mark: it is this turn's;
+    - an assistant record after it: this turn is still open (no next turn
+      gets a model reply within the moment the race lasts);
+    - only user records after it, and a hook copy of the last message
+      (Stop, StopFailure): the closed turn is this one only if it ends with
+      that text — and, when the payload's prompt id is on the records after
+      the mark and not on the closed turn, those records are this turn's
+      (two turns ending in the same words);
+    - no hook copy (Interrupt): the prompt id where it tells, else open.
+
+    The prompt id alone is not enough: before 2.1.357 consecutive turns
+    often share one (replayed over recorded transcripts, build r3)."""
+    last = starts[-1] if starts else 0
+    prev = starts[-2] if len(starts) > 1 else 0
+    after, closed = main[last:], main[prev:last]
+
+    def holds(seg):
+        return bool(prompt_id) and any(
+            r.get("type") == "user" and r.get("promptId") == prompt_id
+            for r in seg)
+    if not any(_chat(r) for r in after):
+        return prev
+    if any(r.get("type") == "assistant" for r in after):
+        return last
+    if final is not None:
+        if texts(closed)[-1:] != [final]:
+            return last
+        return last if holds(after) and not holds(closed) else prev
+    if holds(after):
+        return last
+    return prev if holds(closed) else last
 
 
 def texts(recs):
@@ -105,7 +190,8 @@ def texts(recs):
 def usage_by_message(recs):
     out = {}
     for r in recs:
-        if r.get("type") != "assistant":
+        # An API error's record is the harness's, not a model request (F31).
+        if r.get("type") != "assistant" or r.get("isApiErrorMessage"):
             continue
         m = r.get("message") or {}
         u = m.get("usage")
@@ -151,34 +237,65 @@ def _window(value):
     return value if isinstance(value, int) else None
 
 
+# The hook that ends a turn, and how its turn is recorded as ending.
+HOOK_ENDS = {"Stop": "stop", "Interrupt": "interrupt",
+             "StopFailure": "api_error"}
+
+
 def turn(payload):
-    """The turn's record. What the transcript held (`text`) and the hook's
-    own copy of the last message (`hook_final`) are kept side by side,
-    raw. The harness writes a turn's last record only after its Stop hooks
-    finish (F27; its docs say to use `last_assistant_message`), so at this
-    point the transcript normally lacks it: the turn is then `partial`, and
-    that request's tokens are counted at the next Stop. Model, effort and
-    context window come from the payload (documented on Stop since
-    2.1.345), the transcript only where the payload has none."""
+    """The turn that just ended, or — from SessionEnd — the launch's last
+    turn, as a backstop. None when there is nothing to report.
+
+    "This turn" starts where `open_turn_start` says; when its end mark is
+    not written yet, it waits (at most TURN_WAIT) for the first one after
+    that start. The backstop does not wait: at SessionEnd the transcript
+    is complete (F29), and a turn with no end mark there was cut off by
+    the exit.
+
+    What the transcript held (`text`) and the hook's own copy of the last
+    message (`hook_final`) are kept side by side, raw (D20). `partial`: the
+    end mark was not seen, or the read began mid-file with no turn
+    boundary, so the start or the end of the text may be missing. Model,
+    effort and context window come from the payload (F30), the transcript
+    only where the payload has none."""
+    hook = payload.get("hook_event_name")
+    backstop = hook == "SessionEnd"
     final = payload.get("last_assistant_message")
     final = final if isinstance(final, str) and final else None
-    recs, cut = read_records(payload.get("transcript_path"))
-    main = [r for r in recs if not r.get("isSidechain")]
-    starts = turn_starts(main)
-    begin = starts[-1] if starts else 0
-    this = main[begin:]
-    # The turn before is sent too: its last request, which the transcript
-    # did not hold at that Stop (F27), is counted now. The collector counts
-    # each id once, and only takes the earlier turn after a Stop of its own
-    # launch — a resumed conversation's earlier turns belong to the earlier
-    # launch.
-    before = main[(starts[-2] if len(starts) > 1 else 0):begin] \
-        if starts else []
+    tr = Transcript(payload.get("transcript_path"))
+    deadline = time.monotonic() + (0 if backstop else TURN_WAIT)
+    start = None
+    while True:
+        main = [r for r in tr.records if not r.get("isSidechain")]
+        starts = turn_starts(main)
+        if start is None and backstop:
+            # The launch's last turn with output: the one still open if a
+            # model reply follows the last end mark, else the last closed
+            # one. Records a local command (/model, /export) writes after it
+            # are no turn.
+            last = starts[-1] if starts else 0
+            start = last if any(r.get("type") == "assistant"
+                                for r in main[last:]) else \
+                (starts[-2] if len(starts) > 1 else 0)
+        elif start is None:
+            start = open_turn_start(main, starts, payload.get("prompt_id"),
+                                    final)
+        end = next((e for e in starts if e > start), None)
+        if end is not None or time.monotonic() >= deadline:
+            break
+        time.sleep(POLL)
+        tr.read()
+    this = main[start:end]
+    if backstop and not any(r.get("type") == "assistant" for r in this):
+        return None
     shown = texts(this)
-    partial = bool((cut and not starts)
-                   or (final is not None and shown[-1:] != [final]))
-    last = next((r for r in reversed(this) if r.get("type") == "assistant"),
-                None) or {}
+    partial = end is None or (tr.cut and start == 0)
+    if backstop:
+        ended_by = end_mark(main[end - 1]) if end else "session_end"
+    else:
+        ended_by = HOOK_ENDS.get(hook)
+    last = next((r for r in reversed(this) if r.get("type") == "assistant"
+                 and not r.get("isApiErrorMessage")), None) or {}
     queued = []
     for r in this:
         # Typed while the agent worked: an attachment while it waits
@@ -216,6 +333,15 @@ def turn(payload):
         "text": "\n\n".join(shown) if shown else None,
         "hook_final": final,
         "partial": partial,
+        "ended_by": ended_by,
+        # The same from every hook that reports this turn: the collector
+        # drops a report of a turn it already wrote complete.
+        "turn_key": next((r.get("uuid") for r in this
+                          if _chat(r) and r.get("uuid")), None),
+        # When the turn ended, by the harness's own clock (its end mark):
+        # a background report can reach the collector after the next
+        # prompt, so `at` is receipt order, not turn order.
+        "ended_at": main[end - 1].get("timestamp") if end else None,
         "queued": queued,
         "model": _str(payload.get("model")) or msg.get("model"),
         "effort": _str(payload.get("effort")) or last.get("effort")
@@ -226,17 +352,18 @@ def turn(payload):
                                  if isinstance(r.get("version"), str)),
                                 None),
         "usage_by_message": usage_by_message(this),
-        "usage_before": usage_by_message(before),
         "context_tokens": used,
         "context_limit": limit,
         "compact_window": compact,
-        "provider_data": {"stop_hook_active": payload.get("stop_hook_active")},
+        "provider_data": {k: payload[k] for k in (
+            "stop_hook_active", "source", "reason", "via", "error",
+            "error_details") if k in payload},
     }
     return data
 
 
 def subagent_end(payload):
-    recs, _ = read_records(payload.get("agent_transcript_path"))
+    recs = Transcript(payload.get("agent_transcript_path")).records
     shown = texts(recs)
     final = payload.get("last_assistant_message")
     text = final if isinstance(final, str) and final else (
@@ -248,11 +375,29 @@ def subagent_end(payload):
 
 
 def compaction(payload):
-    recs, _ = read_records(payload.get("transcript_path"))
+    """PostCompact runs this in the background: the boundary record, which
+    holds the token counts, is written after the sync hooks (F31). This
+    compaction's boundary is the one just before the summary record that
+    carries the payload's `prompt_id`; it waits at most TURN_WAIT for it,
+    and with no prompt id to match the counts are null, never a guess. Two
+    compactions inside one turn share a prompt id, and the first match
+    ends the wait, so the second can report the first's counts."""
+    tr = Transcript(payload.get("transcript_path"))
+    pid = payload.get("prompt_id")
+    deadline = time.monotonic() + TURN_WAIT
     meta = {}
-    for r in recs:
-        if r.get("type") == "system" and r.get("subtype") == "compact_boundary":
-            meta = r.get("compactMetadata") or {}
+    while True:
+        boundary = None
+        for r in tr.records:
+            if r.get("type") == "system" and r.get("subtype") == "compact_boundary":
+                boundary = r
+            elif (r.get("isCompactSummary") and boundary is not None
+                  and pid and r.get("promptId") == pid):
+                meta = boundary.get("compactMetadata") or {}
+        if meta or not pid or time.monotonic() >= deadline:
+            break
+        time.sleep(POLL)
+        tr.read()
     summary = payload.get("compact_summary")
     return {"trigger": payload.get("trigger") or meta.get("trigger"),
             "pre_tokens": meta.get("preTokens"),
@@ -305,6 +450,19 @@ def send(path, msg):
         s.close()
 
 
+# What keeps `/afk` from costing a turn: a prompt hook's block (F33). The
+# prompt is still logged by this same call, before the block is printed.
+AFK_BLOCK = {"decision": "block",
+             "reason": "Away — noted in the event log.",
+             "hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                    "suppressOriginalPrompt": True}}
+
+
+def is_afk(payload):
+    words = (payload.get("prompt") or "").split()
+    return words[:1] == ["/afk"]
+
+
 def main():
     path = os.environ.get("GC_EVENT_SOCKET") or DEFAULT_SOCKET
     if len(sys.argv) < 2 or sys.argv[1] not in BUILDERS:
@@ -313,9 +471,14 @@ def main():
     payload = json.loads(sys.stdin.read() or "{}")
     if not isinstance(payload, dict):
         return
-    data = BUILDERS[etype](payload)
-    data["provider_session_id"] = payload.get("session_id")
-    send(path, {"type": etype, "data": data})
+    try:
+        data = BUILDERS[etype](payload)
+        if data is not None:
+            data["provider_session_id"] = payload.get("session_id")
+            send(path, {"type": etype, "data": data})
+    finally:
+        if etype == "prompt_submitted" and is_afk(payload):
+            print(json.dumps(AFK_BLOCK))
 
 
 if __name__ == "__main__":

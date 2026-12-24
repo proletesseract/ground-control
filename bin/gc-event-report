@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""gc-event-report — one task's event log as plain numbers (GC2-001).
+
+    bin/gc-event-report <task-slug>
+
+Prints a row per operator prompt — when, stage, phase, the gap since the
+agent's last turn ended, how much the agent had shown since his previous
+prompt, and how long his reply was — then totals: agent turns, time the
+gate was open, and tokens. Facts read from the log, nothing estimated: it
+computes no time-answering figure (D6). Not a `gc` command and not a
+skill; it only reads, so it runs on the host or inside a session. It
+exists so the same numbers can be re-read after later V2 tasks, before
+any report or UI does it.
+
+Sizes are characters. "Shown" is every agent turn's text since the
+operator's previous prompt (a hand-back can open turns of its own), with
+the hook's copy of the last message added where the turn is partial and
+its text lacks it.
+"""
+import sys
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
+import events  # noqa: E402
+import gclib  # noqa: E402
+
+
+def _t(ev):
+    try:
+        return datetime.fromisoformat(str(ev.get("at")).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _gap(a, b):
+    if a is None or b is None:
+        return None
+    return (b - a).total_seconds()
+
+
+def _dur(seconds):
+    if seconds is None:
+        return "-"
+    seconds = int(round(seconds))
+    h, rest = divmod(seconds, 3600)
+    m, s = divmod(rest, 60)
+    return "%d:%02d:%02d" % (h, m, s) if h else "%d:%02d" % (m, s)
+
+
+def shown(ev):
+    d = ev.get("data") or {}
+    text = d.get("text") or ""
+    final = d.get("hook_final") or ""
+    if d.get("partial") and final and final not in text:
+        text = (text + "\n\n" + final) if text else final
+    return len(text)
+
+
+def gate_seconds(evs):
+    """Per round, from its first event in the `gate` phase to the
+    transition that closed or reopened it — or to its last event, while
+    it is still open."""
+    total, firsts, lasts, closes = 0.0, {}, {}, {}
+    for ev in evs:
+        key = (ev.get("stage"), ev.get("round"))
+        t = _t(ev)
+        if ev.get("phase") == "gate":
+            firsts.setdefault(key, t)
+            lasts[key] = t
+        d = ev.get("data") or {}
+        if ev.get("type") == "transition" and d.get("kind") in (
+                "round_closed", "reopened", "overridden"):
+            closes.setdefault(key, t)
+    for key, start in firsts.items():
+        end = closes.get(key) or lasts[key]
+        g = _gap(start, end)
+        if g and g > 0:
+            total += g
+    return total
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1].startswith("-"):
+        print(__doc__.strip().splitlines()[2].strip(), file=sys.stderr)
+        return 2
+    root = gclib.find_root(Path.cwd())
+    if root is None:
+        print("gc-event-report: run it from inside a Ground Control instance",
+              file=sys.stderr)
+        return 2
+    task_dir = gclib.find_task(root, sys.argv[1])
+    if task_dir is None:
+        print("gc-event-report: no task named %r here" % sys.argv[1],
+              file=sys.stderr)
+        return 2
+    errors = []
+    evs = events.load_events(task_dir, errors)
+    print("%-19s  %-7s %-3s %-8s %8s %8s %6s" % (
+        "time (UTC)", "stage", "rnd", "phase", "gap", "shown", "reply"))
+    last_turn, chars, turns = {}, {}, 0
+    tokens = dict.fromkeys(events._TOKEN_KEYS, 0)
+    sub_tokens = dict(tokens)
+    for ev in evs:
+        d = ev.get("data") or {}
+        launch = ev.get("session")
+        if ev.get("type") == "agent_turn_ended":
+            turns += 1
+            last_turn[launch] = _t(ev)
+            chars[launch] = chars.get(launch, 0) + shown(ev)
+            for k in tokens:
+                tokens[k] += (d.get("tokens") or {}).get(k) or 0
+        elif ev.get("type") == "subagent_ended":
+            for k in sub_tokens:
+                sub_tokens[k] += (d.get("tokens") or {}).get(k) or 0
+        elif ev.get("type") == "prompt_submitted" and d.get("counted"):
+            t = _t(ev)
+            print("%-19s  %-7s %-3s %-8s %8s %8d %6d" % (
+                t.strftime("%Y-%m-%d %H:%M:%S") if t else "?",
+                ev.get("stage") or "-", ev.get("round") or "-",
+                ev.get("phase") or "-",
+                _dur(_gap(last_turn.get(launch), t)),
+                chars.pop(launch, 0), len(d.get("text") or "")))
+    print()
+    print("agent turns:      %d" % turns)
+    print("gate open:        %s" % _dur(gate_seconds(evs)))
+    for label, tk in (("tokens (turns):", tokens),
+                      ("tokens (sub-agents):", sub_tokens)):
+        print("%-17s %s" % (label, ", ".join(
+            "%s %d" % (k.replace("_tokens", "").replace("_input", ""), v)
+            for k, v in tk.items())))
+    if errors:
+        print("\n%d line(s) skipped as unreadable" % len(errors))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

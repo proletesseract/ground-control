@@ -121,6 +121,30 @@
           {
             "type": "command",
             "command": "[ -S /run/event-log/sock ] || exit 0; exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-event agent_turn_ended",
+            "async": true,
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "StopFailure": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -S /run/event-log/sock ] || exit 0; exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-event agent_turn_ended",
+            "async": true,
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Interrupt": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -S /run/event-log/sock ] || exit 0; exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-event agent_turn_ended",
             "timeout": 10
           }
         ]
@@ -179,6 +203,7 @@
           {
             "type": "command",
             "command": "[ -S /run/event-log/sock ] || exit 0; exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-event context_compacted",
+            "async": true,
             "timeout": 10
           }
         ]
@@ -275,6 +300,15 @@
           {
             "type": "command",
             "command": "exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-tab-status end"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -S /run/event-log/sock ] || exit 0; exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-event agent_turn_ended",
+            "timeout": 5
           }
         ]
       }

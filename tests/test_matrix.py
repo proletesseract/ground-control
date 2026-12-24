@@ -13625,6 +13625,8 @@ model_reasoning_effort = "high"
         (".claude/skills/gc-review/SKILL.md", "--first-parent"):
             "git log flag in the re-review recipe: separates the task's "
             "own commits from a `gc refresh --merge`",
+        ("docs/event-log.md", "--decrypt"):
+            "age CLI flag in the command that decrypts an event-log backup",
     }
     _reg_flags = set()
     for _n in _a4.walk(_a4.parse((root / "bin" / "gc").read_text())):
@@ -13858,9 +13860,21 @@ model_reasoning_effort = "high"
     # NOTE: this proves REACHABILITY, not ordering — a preflight moved
     # below the writes would still pass; the merge-preflight placement
     # test above is the ordering check.
+    # One reasoned exemption, by what stops the harm there (not by what
+    # stands in front of it): gc launch commits only the encrypted event-log
+    # backups it just wrote (GC2-001), after the session — a preflight that
+    # dies there would cut off the launch's after-session lines. Its commit
+    # is gc_commit(strict=False), which refuses the in-progress states
+    # itself (require_no_merge) and returns, and is pathspec-scoped to the
+    # backup files, so a parked keystroke's files are never swept; the next
+    # keystroke's preflight recovers the parked one. The commit's scope is
+    # pinned by the backup checks in run_event_log (its commit names only
+    # event-backups/ files); strict=False is held by reading, not a test.
+    _PREFLIGHT_EXEMPT = {"cmd_launch"}
     unguarded = [c for c in sorted(_fn_calls) if c.startswith("cmd_")
                  and "gc_commit" in _reach(c)
-                 and "_mutation_preflight" not in _reach(c)]
+                 and "_mutation_preflight" not in _reach(c)
+                 and c not in _PREFLIGHT_EXEMPT]
     check("every gc_commit-reaching command runs the mutation preflight",
           not unguarded, str(unguarded))
     # cmd_update is the documented own-merge exemption — pinned as
@@ -19671,6 +19685,8 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
         {"type": "system", "subtype": "compact_boundary",
          "compactMetadata": {"preTokens": 900, "postTokens": 50,
                              "trigger": "auto"}},
+        {"type": "user", "isCompactSummary": True, "promptId": "pc",
+         "message": {"content": "the summary"}},
         user("why is the sky blue"),
         asst("m1", "Looking into it.", {"input_tokens": 10,
                                         "output_tokens": 5,
@@ -19695,6 +19711,9 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
                                             "output_tokens": 7,
                                             "cache_creation_input_tokens": 3},
              effort="max"),
+        # The turn's end mark, already written when the sender reads (F28).
+        {"type": "system", "subtype": "stop_hook_summary"},
+        {"type": "system", "subtype": "turn_duration"},
     ])
     sid = "11111111-2222-3333-4444-555555555555"
     script = [
@@ -19719,7 +19738,7 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
         ["prompt_submitted", {"session_id": sid, "prompt":
                               "<task-notification>done</task-notification>"},
          None],
-        ["agent_turn_ended", {"session_id": sid,
+        ["agent_turn_ended", {"session_id": sid, "hook_event_name": "Stop",
                               "transcript_path": str(main_t),
                               "cwd": str(root), "context_window": {
                                   "context_window_size": 200000}}, None],
@@ -19729,7 +19748,8 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
          str(rd_s1 / "gate.md")],
         ["prompt_submitted", {"session_id": sid, "prompt": "/afk"}, None],
         ["context_compacted", {"session_id": sid, "transcript_path":
-                               str(main_t), "trigger": "manual"}, None],
+                               str(main_t), "trigger": "manual",
+                               "prompt_id": "pc"}, None],
         ["prompt_submitted", {"session_id": sid, "prompt": "ok go"}, None],
     ]
     (tmp / "ev-script.json").write_text(json.dumps(script))
@@ -19793,8 +19813,9 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
         check("a key in a prompt is redacted before it is written",
               "sk-ant-" not in (ltasks / ("EV-S1/events/%s.jsonl"
                                            % s1[0]["session"])).read_text()
-              and "[REDACTED]" in p[1]["data"]["text"]
-              and p[1]["data"].get("redactions") == 1, p[1]["data"]["text"])
+              and "[REDACTED:anthropic-key]" in p[1]["data"]["text"]
+              and p[1]["data"].get("redactions") == {"anthropic-key": 1},
+              p[1]["data"]["text"])
         t = by["agent_turn_ended"][0]["data"]
         # Mutation: taking only the last text block; treating the queued
         # or the isMeta user record as a prompt (the turn would start after
@@ -19802,7 +19823,7 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
         check("an agent turn carries ALL the text it showed since the prompt, "
               "and the message queued mid-turn, once",
               t["text"] == "Looking into it.\n\nRayleigh scattering."
-              and t["partial"] is False
+              and t["partial"] is False and t["ended_by"] == "stop"
               and t["queued"] == [{"text": "also check the sea",
                                    "origin": "human"}], str(t)[:500])
         # Mutation: summing every transcript line's usage (m1 twice).
@@ -19995,25 +20016,22 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
            for d in p5] == [(True, False, False), (False, False, True),
                             (False, False, True)], str(p5)[:400])
 
-    # Usage across Stops: a request first seen at the second Stop is counted
-    # there, none twice; and a launch's FIRST Stop never takes the turn
-    # before (a resumed conversation's earlier turn is the earlier launch's).
+    # Usage across turn events: a request id already counted in this
+    # launch is never counted again. Mutation: sum_usage without the
+    # launch's seen-set (the second turn would count "a" again: 5).
     le2 = ev.LaunchEvents(root, ctask, cst, "plan", "claude", log=clog)
     col2 = ev.Collector(le2, Path(_tf.mkdtemp(prefix="gcev-")))
     u = lambda n: {"input_tokens": n, "output_tokens": 0}  # noqa: E731
     col2.handle(json.dumps({"type": "agent_turn_ended", "data": dict(
         dict.fromkeys(ev.EVENT_TYPES["agent_turn_ended"]["data"]),
-        usage_by_message={"a": u(1)}, usage_before={"old": u(100)})}).encode())
+        usage_by_message={"a": u(1)})}).encode())
     col2.handle(json.dumps({"type": "agent_turn_ended", "data": dict(
         dict.fromkeys(ev.EVENT_TYPES["agent_turn_ended"]["data"]),
-        usage_by_message={"c": u(4)}, usage_before={"a": u(1), "b": u(2)})}
-    ).encode())
+        usage_by_message={"a": u(1), "c": u(4)})}).encode())
     tk = [e["data"]["tokens"]["input_tokens"]
           for e in session_events("EV-S1").get(le2.id, [])]
-    # Mutation: counting usage_before on the first Stop, or no seen-set.
-    check("each request's tokens are counted once across turns, and a "
-          "launch's first turn never takes the turn before it",
-          tk == [1, 6], str(tk))
+    check("each request's tokens are counted once across a launch's turns",
+          tk == [1, 4], str(tk))
 
     # The sender never prints and never fails: no socket, a dead socket.
     snd = str(root / "bin" / "gc-event")
@@ -20029,12 +20047,11 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
               for x in (r1, r2, r3)), str([(x.returncode, x.stdout,
                                             x.stderr[-200:]) for x in (r1, r2, r3)]))
 
-    # Criterion 1 at a Stop: the harness writes the turn's last record only
-    # after its Stop hooks finish (F27), so the hook's copy is kept beside
-    # what the transcript held, and the turn is partial. Model and effort
-    # come from the payload when it carries them (documented since
-    # 2.1.345). Mutation: no hook_final; partial not set; model read only
-    # from the transcript (here its last record has none).
+    # Criterion 1 when the turn's end mark never reaches the transcript
+    # within the wait (TURN_WAIT): the hook's copy is kept beside what the
+    # transcript held, and the turn is partial. Model and effort come from
+    # the payload (F30). Mutation: no hook_final; partial not set; model
+    # read only from the transcript (here its last record has none).
     pt = tmp / "ev-partial.jsonl"
     # The assistant record carries no model and no version; the prompt
     # record carries the version (F24). Mutation: harness_version read
@@ -20050,6 +20067,7 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
     col3.start()
     sh(root, snd, "agent_turn_ended", stdin=json.dumps({
         "session_id": "s", "transcript_path": str(pt),
+        "hook_event_name": "Stop",
         "last_assistant_message": "the unflushed end",
         "model": "claude-from-payload", "effort": "xhigh"}),
        env={"GC_EVENT_SOCKET": str(cdir3 / ev.SOCKET_NAME)})
@@ -20060,7 +20078,7 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
           "effort from the payload",
           len(pe) == 1 and pe[0]["text"] == "first part"
           and pe[0]["hook_final"] == "the unflushed end"
-          and pe[0]["partial"] is True
+          and pe[0]["partial"] is True and pe[0]["ended_by"] == "stop"
           and pe[0]["model"] == "claude-from-payload"
           and pe[0]["effort"] == "xhigh"
           and pe[0]["harness_version"] == "8.8.8", str(pe)[:400])
@@ -20190,7 +20208,9 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
                 {"type": "system", "subtype": "stop_hook_summary"},
                 {"type": "system", "subtype": "turn_duration"},
                 opener,
-                asst("c2", reply, {"input_tokens": 7, "output_tokens": 1})]
+                asst("c2", reply, {"input_tokens": 7, "output_tokens": 1}),
+                {"type": "system", "subtype": "stop_hook_summary"},
+                {"type": "system", "subtype": "turn_duration"}]
     handback = {"type": "user", "isMeta": True, "origin": {"kind": "peer"},
                 "message": {"content": "<agent-message from=\"x\">done"}}
     queued_open = {"type": "user", "promptSource": "queued",
@@ -20205,7 +20225,8 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
         tp = transcript(tmp / ("ev-open%d.jsonl" % i),
                         closed_then(opener, reply))
         sh(root, snd, "agent_turn_ended", stdin=json.dumps({
-            "session_id": "s", "transcript_path": tp}),
+            "session_id": "s", "transcript_path": tp,
+            "hook_event_name": "Stop"}),
            env={"GC_EVENT_SOCKET": str(cdir6 / ev.SOCKET_NAME)})
     col6.stop()
     t6 = [e["data"] for e in session_events("EV-S1").get(le6.id, [])]
@@ -20219,6 +20240,404 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
           and t6[1]["queued"] == [{"text": "typed while you worked",
                                    "origin": "human"}],
           str(t6)[:500])
+
+    # --- slice 3: a turn is read once its end mark is in (F28, F31) ---
+    # Each record gets a uuid, as the harness's do: the turn key is the
+    # uuid of the turn's first user or assistant record.
+    def uid(rec, u):
+        return dict(rec, uuid=u)
+
+    STOP_MARKS = [{"type": "system", "subtype": "stop_hook_summary"},
+                  {"type": "system", "subtype": "turn_duration"}]
+
+    def run_sender(steps, session="s"):
+        """Run the real sender for each (type, payload, before) step against
+        a fresh collector; `before` runs first (or is a (delay, fn) pair
+        run on a timer while the sender waits). Returns the written events'
+        data, each step's stdout, and each step's wall time."""
+        lex = ev.LaunchEvents(root, ctask, cst, "plan", "claude", log=clog)
+        cdx = Path(_tf.mkdtemp(prefix="gcev-"))
+        colx = ev.Collector(lex, cdx)
+        colx.start()
+        outs, times = [], []
+        for etype, payload, before in steps:
+            timer = None
+            if isinstance(before, tuple):
+                timer = _thr.Timer(before[0], before[1])
+                timer.start()
+            elif before is not None:
+                before()
+            t0 = _time.monotonic()
+            rr = sh(root, snd, etype, stdin=json.dumps(
+                dict({"session_id": session}, **payload)),
+                env={"GC_EVENT_SOCKET": str(cdx / ev.SOCKET_NAME)})
+            times.append(_time.monotonic() - t0)
+            outs.append(rr.stdout)
+            if timer is not None:
+                timer.join()
+        colx.stop()
+        return ([e for e in session_events("EV-S1").get(lex.id, [])],
+                outs, times)
+
+    def append(path, recs):
+        def go():
+            with open(path, "a") as fh:
+                fh.write("".join(json.dumps(r) + "\n" for r in recs))
+        return go
+
+    closed = [uid(user("earlier"), "u0"),
+              uid(asst("e1", "earlier answer"), "a0")] + STOP_MARKS
+    final_rec = uid(asst("f2", "the last word", {"input_tokens": 40,
+                                                 "output_tokens": 9}), "a2")
+
+    # The end mark arrives while the background Stop hook waits: the turn is
+    # complete, its last request counted in it. Mutation: no wait loop in
+    # turn() (the read would stop at the first look: partial, no f2).
+    tw = tmp / "ev-wait.jsonl"
+    transcript(tw, closed + [uid(dict(user("go on"), promptId="P2"), "u1"),
+                             uid(asst("f1", "working", tool=True), "a1")])
+    got, _, took = run_sender([("agent_turn_ended", {
+        "hook_event_name": "Stop", "transcript_path": str(tw),
+        "prompt_id": "P2", "last_assistant_message": "the last word"},
+        (0.4, append(tw, [final_rec] + STOP_MARKS)))])
+    d = got[0]["data"] if len(got) == 1 else {}
+    check("a background Stop waits for the turn's end mark, then sends the "
+          "whole turn: complete, with its own last request",
+          d.get("partial") is False and d.get("ended_by") == "stop"
+          and d.get("text") == "working\n\nthe last word"
+          and d.get("hook_final") == "the last word"
+          and d.get("tokens", {}).get("requests") == 2
+          and d.get("tokens", {}).get("output_tokens") == 10
+          and d.get("turn_key") == "u1" and 0.3 < took[0] < 2.5,
+          "%s %.2fs" % (str(d)[:400], took[0]))
+
+    # The end mark already in AND the next turn already begun (its prompt
+    # follows at once): the prompt id says which turn is this one.
+    # Mutation: open_turn_start without the prompt-id test (the records
+    # after the last mark would read as this turn, still open: a wait to
+    # the bound, then the NEXT turn's prompt sent as partial).
+    tb = tmp / "ev-beat.jsonl"
+    transcript(tb, closed + [uid(dict(user("go on"), promptId="P2"), "u1"),
+                             final_rec] + STOP_MARKS
+               + [uid(dict(user("next one"), promptId="P3"), "u3")])
+    got, _, took = run_sender([("agent_turn_ended", {
+        "hook_event_name": "Stop", "transcript_path": str(tb),
+        "prompt_id": "P2", "last_assistant_message": "the last word"},
+        None)])
+    d = got[0]["data"] if len(got) == 1 else {}
+    check("when the end mark beat the read and the next prompt follows it, "
+          "the payload's prompt id picks this turn, at once",
+          d.get("turn_key") == "u1" and d.get("partial") is False
+          and d.get("text") == "the last word" and took[0] < 2.0,
+          "%s %.2fs" % (str(d)[:300], took[0]))
+
+    # Interrupt (Esc): no Stop and no stop mark; the turn ends at the user
+    # record naming the cut message (F31). Mutation: end_mark without the
+    # interruptedMessageId arm (the turn would wait out and go partial).
+    ti = tmp / "ev-int.jsonl"
+    transcript(ti, closed + [uid(dict(user("write a lot"), promptId="P4"),
+                                 "u4")])
+    got, _, _ = run_sender([("agent_turn_ended", {
+        "hook_event_name": "Interrupt", "transcript_path": str(ti),
+        "prompt_id": "P4", "source": "user", "reason": "stop",
+        "via": "terminal"},
+        (0.3, append(ti, [uid(dict(asst("i1", "1. Paris, the"),
+                                   isAbortedMidStream=True), "a4"),
+                          uid({"type": "user", "interruptedMessageId": "i1",
+                               "message": {"content": [{
+                                   "type": "text", "text":
+                                   "[Request interrupted by user]"}]}},
+                              "u5")])))])
+    d = got[0]["data"] if len(got) == 1 else {}
+    check("an interrupted turn is recorded as ended by interrupt: its cut "
+          "text, its tokens, the interrupt's source in provider_data",
+          d.get("ended_by") == "interrupt" and d.get("partial") is False
+          and d.get("text") == "1. Paris, the" and d.get("hook_final") is None
+          and d.get("tokens", {}).get("requests") == 1
+          and d.get("provider_data", {}).get("source") == "user",
+          str(d)[:400])
+
+    # StopFailure: the turn ends at the harness's API-error record, which
+    # is shown text but not a model request. Mutation: usage_by_message
+    # counting isApiErrorMessage records (requests would be 2).
+    tf_ = tmp / "ev-fail.jsonl"
+    err = uid(dict(asst("e-uuid", "API Error: output limit",
+                        {"input_tokens": 0, "output_tokens": 0}),
+                   isApiErrorMessage=True), "a6")
+    transcript(tf_, closed + [uid(dict(user("long please"), promptId="P6"),
+                                  "u6"),
+                              uid(asst("r1", None, tool=True), "a5")])
+    got, _, _ = run_sender([("agent_turn_ended", {
+        "hook_event_name": "StopFailure", "transcript_path": str(tf_),
+        "prompt_id": "P6", "error": "max_output_tokens",
+        "last_assistant_message": "API Error: output limit"},
+        (0.3, append(tf_, [err])))])
+    d = got[0]["data"] if len(got) == 1 else {}
+    check("a turn an API error ended: ended_by api_error, the error type in "
+          "provider_data, the error record not counted as a request",
+          d.get("ended_by") == "api_error" and d.get("partial") is False
+          and d.get("text") == "API Error: output limit"
+          and d.get("tokens", {}).get("requests") == 1
+          and d.get("provider_data", {}).get("error") == "max_output_tokens",
+          str(d)[:400])
+
+    # SessionEnd is the backstop for the launch's last turn (F29): the same
+    # key as the Stop's report, so the collector writes the turn once.
+    # Mutation: no turn_key dedup in _on_agent_turn_ended (two events).
+    tsx = tmp / "ev-end.jsonl"
+    transcript(tsx, closed + [uid(dict(user("go on"), promptId="P2"), "u1"),
+                              final_rec] + STOP_MARKS)
+    got, _, took = run_sender([
+        ("agent_turn_ended", {"hook_event_name": "Stop",
+                              "transcript_path": str(tsx), "prompt_id": "P2",
+                              "last_assistant_message": "the last word"},
+         None),
+        ("agent_turn_ended", {"hook_event_name": "SessionEnd",
+                              "transcript_path": str(tsx),
+                              "reason": "prompt_input_exit"}, None)])
+    check("SessionEnd's backstop for a turn already reported is dropped: "
+          "one event per turn",
+          len(got) == 1 and got[0]["data"]["turn_key"] == "u1",
+          str([e["data"].get("turn_key") for e in got]))
+    # ...and when the Stop never got through (killed at exit), the backstop
+    # IS the record, sent without waiting. Mutation: the backstop waiting
+    # for an end mark (TURN_WAIT on every exit), or returning None.
+    got, _, took = run_sender([
+        ("agent_turn_ended", {"hook_event_name": "SessionEnd",
+                              "transcript_path": str(tsx),
+                              "reason": "prompt_input_exit"}, None)])
+    d = got[0]["data"] if len(got) == 1 else {}
+    check("a last turn whose own hook never reported is sent by SessionEnd, "
+          "complete, ended_by read from its end mark",
+          d.get("turn_key") == "u1" and d.get("ended_by") == "stop"
+          and d.get("partial") is False and d.get("text") == "the last word"
+          and took[0] < 2.0, "%s %.2fs" % (str(d)[:300], took[0]))
+    # A turn the exit cut off (no end mark) is sent as such; an empty
+    # transcript sends nothing. Mutation: the `backstop and not any(_chat)`
+    # return removed (an empty event); ended_by from the hook name.
+    tcut = tmp / "ev-cut.jsonl"
+    transcript(tcut, closed + [uid(user("half done"), "u7"),
+                               uid(asst("h1", "half", tool=True), "a7")])
+    tnone = tmp / "ev-none.jsonl"
+    transcript(tnone, [{"type": "system", "subtype": "local_command"}])
+    got, _, took = run_sender([
+        ("agent_turn_ended", {"hook_event_name": "SessionEnd",
+                              "transcript_path": str(tcut)}, None),
+        ("agent_turn_ended", {"hook_event_name": "SessionEnd",
+                              "transcript_path": str(tnone)}, None)])
+    d = got[0]["data"] if got else {}
+    check("a turn the exit cut off is sent as ended_by session_end, partial; "
+          "a transcript with no turn sends nothing",
+          len(got) == 1 and d.get("ended_by") == "session_end"
+          and d.get("partial") is True and d.get("text") == "half"
+          and max(took) < 2.0, "%s %s" % (str(d)[:300], took))
+    # The same key from another provider session is another turn.
+    # Mutation: keying the dedup by turn_key alone.
+    got, _, _ = run_sender([
+        ("agent_turn_ended", {"hook_event_name": "SessionEnd",
+                              "transcript_path": str(tsx)}, None),
+        ("agent_turn_ended", {"hook_event_name": "SessionEnd",
+                              "transcript_path": str(tsx),
+                              "session_id": "other-session"}, None)])
+    check("the turn key is per provider session",
+          len(got) == 2, str([e["data"].get("provider_session_id")
+                              for e in got]))
+
+    # A turn whose end mark never came (an interrupt during a tool call can
+    # leave none) is reported partial; the next turn's report then carries
+    # the same key, and must still be written — pointing back to it, with
+    # only its own new requests counted (refute r3, finding 1).
+    # Mutation: _on_agent_turn_ended dropping any seen key (the second
+    # turn would vanish), or not passing refs.
+    # An end mark stamped just ahead of now: a turn that ended before the
+    # collector started is an earlier launch's and is dropped (below).
+    soon = _time.strftime("%Y-%m-%dT%H:%M:%S.000Z",
+                          _time.gmtime(_time.time() + 60))
+    tn = tmp / "ev-nomark.jsonl"
+    transcript(tn, closed + [uid(dict(user("run it"), promptId="P2"), "u2"),
+                             uid(asst("n1", "running", tool=True), "a2")])
+    got, _, _ = run_sender([
+        ("agent_turn_ended", {"hook_event_name": "Interrupt",
+                              "transcript_path": str(tn), "prompt_id": "P2",
+                              "source": "user"}, None),
+        ("agent_turn_ended", {"hook_event_name": "Stop",
+                              "transcript_path": str(tn), "prompt_id": "P3",
+                              "last_assistant_message": "next answer"},
+         append(tn, [uid(dict(user("and now"), promptId="P3"), "u3"),
+                     uid(asst("n2", "next answer"), "a3"),
+                     dict(STOP_MARKS[0], timestamp=soon),
+                     dict(STOP_MARKS[1], timestamp=soon)]))])
+    check("a turn written partial does not swallow the next report with its "
+          "key: both written, the second refs the first, no request twice",
+          len(got) == 2 and got[0]["data"]["partial"] is True
+          and got[1]["data"]["partial"] is False
+          and got[0]["data"]["turn_key"] == got[1]["data"]["turn_key"] == "u2"
+          and got[1]["refs"] == [got[0]["id"]]
+          and got[0]["data"]["tokens"]["requests"] == 1
+          and got[1]["data"]["tokens"]["requests"] == 1
+          # Mutation: ended_at not taken from the end mark.
+          and got[1]["data"]["ended_at"] == soon
+          and got[0]["data"]["ended_at"] is None,
+          str([(e["data"].get("turn_key"), e["data"].get("partial"),
+                e["refs"]) for e in got]))
+
+    # A resumed conversation that exits before a turn of its own: the
+    # backstop finds the earlier launch's last turn, which ended before this
+    # launch began, and it is not written again here (build r3 divergence
+    # consult). Mutation: dropping the ended_at < start test.
+    told = tmp / "ev-resumed.jsonl"
+    transcript(told, [uid(user("earlier"), "u0"),
+                      uid(asst("e1", "earlier answer"), "a0"),
+                      dict(STOP_MARKS[0], timestamp="2026-12-01T10:00:00Z"),
+                      dict(STOP_MARKS[1], timestamp="2026-12-01T10:00:00Z")])
+    got, _, _ = run_sender([
+        ("agent_turn_ended", {"hook_event_name": "SessionEnd",
+                              "transcript_path": str(told)}, None)])
+    check("a resumed launch's backstop does not re-log the earlier launch's "
+          "last turn", got == [], str([e["data"] for e in got])[:300])
+
+    # A local command just before /exit writes user records after the last
+    # end mark; SessionEnd reports the last turn WITH output, never those
+    # (refute r3, finding 2). Mutation: the backstop taking its start from
+    # open_turn_start (an event with no text, ended_by session_end).
+    tlc = tmp / "ev-localcmd.jsonl"
+    transcript(tlc, closed + [
+        uid({"type": "user", "message": {"content":
+             "<command-name>/model</command-name>"}}, "u8"),
+        uid({"type": "user", "message": {"content":
+             "<local-command-stdout>Set model</local-command-stdout>"}},
+            "u9")])
+    got, _, _ = run_sender([
+        ("agent_turn_ended", {"hook_event_name": "SessionEnd",
+                              "transcript_path": str(tlc),
+                              "prompt_id": "P-fresh"}, None)])
+    d = got[0]["data"] if len(got) == 1 else {}
+    check("local commands before the exit are no turn: SessionEnd reports "
+          "the last turn with output",
+          d.get("turn_key") == "u0" and d.get("text") == "earlier answer"
+          and d.get("ended_by") == "stop" and d.get("partial") is False,
+          str([e["data"] for e in got])[:400])
+
+    # Compaction: the boundary is written after the sync hooks (F31); this
+    # compaction's is the one before the summary record carrying the
+    # payload's prompt id. Mutation: taking the last boundary regardless
+    # (the earlier 900/50 below), or not waiting for it.
+    tc_ = tmp / "ev-compact.jsonl"
+    transcript(tc_, [{"type": "system", "subtype": "compact_boundary",
+                      "compactMetadata": {"preTokens": 900,
+                                          "postTokens": 50}},
+                     {"type": "user", "isCompactSummary": True,
+                      "promptId": "C1", "message": {"content": "s1"}}])
+    got, _, _ = run_sender([("context_compacted", {
+        "hook_event_name": "PostCompact", "transcript_path": str(tc_),
+        "prompt_id": "C2", "trigger": "manual", "compact_summary": "s2"},
+        (0.3, append(tc_, [{"type": "system", "subtype": "compact_boundary",
+                            "compactMetadata": {"preTokens": 26131,
+                                                "postTokens": 5367}},
+                           {"type": "user", "isCompactSummary": True,
+                            "promptId": "C2",
+                            "message": {"content": "s2"}}])))])
+    d = got[0]["data"] if len(got) == 1 else {}
+    check("a compaction's token counts come from its own boundary, waited for",
+          d.get("pre_tokens") == 26131 and d.get("post_tokens") == 5367,
+          str(d)[:300])
+
+    # /afk is logged, then blocked so it costs no turn (F33); any other
+    # prompt prints nothing. Mutation: no AFK_BLOCK print; printing for
+    # every prompt; printing instead of sending.
+    got, outs, _ = run_sender([
+        ("prompt_submitted", {"prompt": "/afk"}, None),
+        ("prompt_submitted", {"prompt": "/afkish"}, None),
+        ("prompt_submitted", {"prompt": "back now"}, None)])
+    blk = {}
+    try:
+        blk = json.loads(outs[0])
+    except ValueError:
+        pass
+    check("/afk is logged with its name and then blocked; other prompts "
+          "print nothing",
+          [e["data"]["command"] for e in got] == ["afk", "afkish", None]
+          and got[0]["data"]["counted"] is False
+          and blk.get("decision") == "block"
+          and blk.get("hookSpecificOutput", {}).get(
+              "suppressOriginalPrompt") is True
+          and outs[1] == "" and outs[2] == "", str(outs)[:300])
+
+    # Redaction labelled by kind (D22). Mutation: dropping EXTRA_SECRETS, a
+    # bare [REDACTED] label, or a single count.
+    secrets = ("key sk-ant-api03-" + "k" * 30 + " gh ghp_" + "a" * 36
+               + " pat github_pat_11ABCDEFG0" + "x" * 12 + "_" + "y" * 59
+               + " oauth gho_" + "b" * 36 + " aws AKIAIOSFODNN7EXAMPLE"
+               + " not ghp_short nor AKIAshort")
+    got, _, _ = run_sender([("prompt_submitted", {"prompt": secrets}, None)])
+    d = got[0]["data"] if got else {}
+    check("each secret is replaced by its kind's label and counted per kind",
+          d.get("redactions") == {"anthropic-key": 1, "github-token": 3,
+                                  "aws-key": 1}
+          and "[REDACTED:github-token]" in d.get("text", "")
+          and "[REDACTED:aws-key]" in d.get("text", "")
+          and "ghp_short" in d.get("text", "")
+          and "AKIAshort" in d.get("text", "")
+          and "AKIAIOSFODNN7EXAMPLE" not in json.dumps(got), str(d)[:500])
+
+    # Wiring for the turn ends: the two hooks that lag run in the
+    # background, Interrupt cannot (its `async` is ignored) and SessionEnd
+    # gets its own timeout so its 1.5 s budget does not cut it (F31).
+    # Mutation: dropping `async` from the Stop entry, or SessionEnd's timeout.
+    def gc_event_entry(hk, t):
+        for grp in sj_all["hooks"].get(hk, []):
+            for h in grp.get("hooks", []):
+                if h.get("command", "").endswith("bin/gc-event %s" % t):
+                    return h
+        return {}
+    sj_all = json.loads((root / ".claude/settings.json").read_text())
+    check("Stop, StopFailure and PostCompact send from the background; "
+          "Interrupt does not; SessionEnd carries its own timeout",
+          gc_event_entry("Stop", "agent_turn_ended").get("async") is True
+          and gc_event_entry("StopFailure", "agent_turn_ended").get("async")
+          is True
+          and gc_event_entry("PostCompact", "context_compacted").get("async")
+          is True
+          and "async" not in gc_event_entry("Interrupt", "agent_turn_ended")
+          and gc_event_entry("SessionEnd", "agent_turn_ended").get(
+              "timeout", 0) >= 2,
+          str({h: gc_event_entry(h, "agent_turn_ended") for h in
+               ("Stop", "StopFailure", "Interrupt", "SessionEnd")})[:500])
+
+    # The report script reads EV-S1's log as written above: a row per
+    # counted prompt, and the turn total. Mutation: rows for uncounted
+    # prompts; totals from a different type.
+    evs1 = ev.load_events(ltasks / "EV-S1")
+    n_counted = sum(1 for e in evs1 if e["type"] == "prompt_submitted"
+                    and e["data"].get("counted"))
+    n_turns = sum(1 for e in evs1 if e["type"] == "agent_turn_ended")
+    rr = subprocess.run([sys.executable, str(root / "bin/gc-event-report"),
+                         "EV-S1"], cwd=str(root), capture_output=True,
+                        text=True)
+    rows = [ln for ln in rr.stdout.splitlines() if ln[:2] == "20"]
+    check("the report prints a row per operator prompt and the turn total",
+          rr.returncode == 0 and len(rows) == n_counted
+          and "agent turns:      %d" % n_turns in rr.stdout
+          and "gate open:" in rr.stdout and "tokens (turns):" in rr.stdout,
+          rr.stdout[-600:] + rr.stderr[-300:])
+    # Mutation: dropping disable-model-invocation (the model could mark the
+    # operator away itself).
+    afk = (root / ".claude/skills/afk/SKILL.md")
+    check("/afk is a skill the model cannot invoke",
+          afk.is_file() and "disable-model-invocation: true" in
+          afk.read_text())
+    doc = (root / "docs/event-log.md")
+    dtext = doc.read_text() if doc.is_file() else ""
+    check("docs/event-log.md gives the line, the types, the limit, the three "
+          "storage modes, key setup, decrypt and the lost-key warning",
+          all(k in dtext for k in (
+              "## The line", "## The types", "not proof",
+              "Local only", "Encrypted backup", "Plain commit",
+              "age-keygen", "age --decrypt", "Losing the private key",
+              "Context and usage are never one field",
+              "What later V2 pieces are expected to add")),
+          [k for k in ("## The line", "not proof", "age --decrypt")
+           if k not in dtext])
 
     # Memory: the collector's tables are keyed by values a sender chooses;
     # keys are cut and tables capped. Mutation: storing raw ids, no cap.
@@ -20259,6 +20678,656 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
     check("the sender's default socket is where the launcher mounts it",
           'DEFAULT_SOCKET = "%s"' % sock_in
           in (root / "bin/gc-event").read_text())
+
+    print("\n== GC2-001: event-log storage — local, encrypted backup, plain ==")
+    # `.gc/settings.json` names where a launch's event file goes:
+    # "local" (default), "encrypted" (gzip + age to eventLogRecipient,
+    # committed under event-backups/), or "plain". Each arm below sets the
+    # setting, launches a fresh task through the real `gc launch`, and
+    # reads the result off disk and git. The settings file is restored
+    # after the block, so later checks see what earlier sections left.
+    import gzip as _gz
+    import hashlib as _hl
+    st_cfg = root / ".gc" / "settings.json"
+    st_orig = st_cfg.read_bytes() if st_cfg.is_file() else None
+    st_base = json.loads(st_orig) if st_orig else {}
+    st_key = "age1" + "q" * 58
+    st_marker = "zebra-quokka-storage-marker-7731"
+    st_gi = root / ".gitignore"
+    st_gi_orig = st_gi.read_bytes()
+
+    def st_settings(**kw):
+        st_cfg.parent.mkdir(exist_ok=True)
+        st_cfg.write_text(json.dumps(dict(st_base, **kw)))
+
+    # A stub `age`: logs its argv and the bytes it got on stdin (one JSON
+    # line per call), writes a recognisable ciphertext stand-in derived
+    # from those bytes to --output, and exits as GC_AGE_MODE says
+    # ("ok" 0; "fail" non-zero writing nothing; "partial" writes the output
+    # THEN exits non-zero).
+    st_age = tmp / "ev-stub-age"
+    st_age.mkdir()
+    (st_age / "age").write_text(r'''#!/usr/bin/env python3
+import hashlib, json, os, sys
+a = sys.argv[1:]
+data = sys.stdin.buffer.read()
+with open(os.environ["GC_AGE_LOG"], "a") as f:
+    f.write(json.dumps({"argv": a, "stdin": data.hex()}) + "\n")
+mode = os.environ.get("GC_AGE_MODE", "ok")
+if mode == "fail":
+    sys.stderr.write("age: stub failure\n")
+    sys.exit(1)
+out = a[a.index("--output") + 1]
+with open(out, "wb") as f:
+    f.write(b"AGE-STUB\n" + hashlib.sha256(data).hexdigest().encode() + b"\n")
+sys.exit(3 if mode == "partial" else 0)
+''')
+    (st_age / "age").chmod(0o755)
+    st_n = [0]
+
+    def st_env(age=True, mode="ok", script=None):
+        """senv, with the stub age prepended (or not), a fresh age log."""
+        st_n[0] += 1
+        log = tmp / ("ev-age-log-%d.jsonl" % st_n[0])
+        e = dict(senv, GC_AGE_LOG=str(log), GC_AGE_MODE=mode)
+        if age:
+            e["PATH"] = "%s:%s" % (st_age, senv["PATH"])
+        if script:
+            e["GC_EV_SCRIPT"] = script
+        return e, log
+
+    def st_calls(log):
+        return [json.loads(ln) for ln in log.read_text().splitlines()] \
+            if log.exists() else []
+
+    def st_head():
+        return sh(root, "git", "rev-parse", "HEAD").stdout.strip()
+
+    def st_ids(slug):
+        d = ltasks / slug / "events"
+        return {p.name[:-len(".jsonl")] for p in d.glob("*.jsonl")
+                if p.name != ev.HOST_FILE} if d.is_dir() else set()
+
+    def st_bk(slug, lid):
+        return ltasks / slug / "event-backups" / (lid + ".jsonl.gz.age")
+
+    def st_launch(slug, env, new=False):
+        """One launch; returns (result, new launch ids, head before)."""
+        before, h0 = st_ids(slug), st_head()
+        r = gc_tty(root, "launch", slug, "plan", *(("--new",) if new else ()),
+                   *lmode, env=env)
+        return r, sorted(st_ids(slug) - before), h0
+
+    st_mode_re = re.compile(r"^gc launch: event log: (local only|"
+                            r"encrypted backup to|plain)")
+
+    def st_mode_lines(r):
+        return [ln for ln in r.stderr.splitlines() if st_mode_re.match(ln)]
+
+    def st_fail_lines(r):
+        return [ln for ln in r.stderr.splitlines()
+                if "FAILED" in ln and "Nothing was committed" in ln]
+
+    def st_changed(rev="HEAD"):
+        return sh(root, "git", "diff-tree", "--no-commit-id", "--name-only",
+                  "-r", rev).stdout.split()
+
+    try:
+        # --- local: no settings key at all ---
+        st_settings()
+        gc(root, "new", "evproj", "EV-ST-L0")
+        r, ids, h0 = st_launch("EV-ST-L0", st_env(age=False)[0])
+        ml = st_mode_lines(r)
+        # Mutation: not printing the mode line, or printing it twice (e.g.
+        # once before and once after the container).
+        check("storage: a launch with no storage setting prints exactly one "
+              "event-log mode line, saying local only",
+              r.returncode == 0 and len(ml) == 1 and "local only" in ml[0],
+              r.stderr[-500:])
+        # Mutation: backing up / committing when no recipient is set
+        # (defaulting the mode to "encrypted").
+        check("storage: with no setting a launch writes no event-backups/ "
+              "and adds no commit",
+              len(ids) == 1 and not (ltasks / "EV-ST-L0/event-backups").exists()
+              and st_head() == h0, "%s %s" % (ids, r.stderr[-300:]))
+
+        # --- local, explicit, with a working age on PATH ---
+        st_settings(eventLogStorage="local", eventLogRecipient=st_key)
+        gc(root, "new", "evproj", "EV-ST-L1")
+        env, log = st_env()
+        r, ids, h0 = st_launch("EV-ST-L1", env)
+        ml = st_mode_lines(r)
+        # Mutation: the mode line deriving "encrypted" from the recipient
+        # alone, ignoring an explicit "local".
+        check("storage: explicit local mode prints one line saying local "
+              "only, even with a recipient named",
+              r.returncode == 0 and len(ml) == 1 and "local only" in ml[0],
+              r.stderr[-500:])
+        # Mutation: _event_log_backup running whenever a recipient is set
+        # (the stub would be called and a backup committed).
+        check("storage: explicit local mode never calls age, writes no "
+              "event-backups/ and adds no commit",
+              len(ids) == 1 and not st_calls(log)
+              and not (ltasks / "EV-ST-L1/event-backups").exists()
+              and st_head() == h0, "%s %s" % (ids, st_calls(log)))
+
+        # --- plain: the mode line only ---
+        st_settings(eventLogStorage="plain")
+        gc(root, "new", "evproj", "EV-ST-P")
+        r, ids, h0 = st_launch("EV-ST-P", st_env()[0])
+        ml = st_mode_lines(r)
+        # Mutation: plain falling through to the local-only wording.
+        check("storage: plain mode prints one mode line naming plain",
+              r.returncode == 0 and len(ml) == 1
+              and ml[0].startswith("gc launch: event log: plain"),
+              r.stderr[-500:])
+        # The engine's ignore line is still there: the line says nothing
+        # will be committed, and nothing is. Mutation: the mode line not
+        # asking git (it would promise a commit that never comes).
+        check("storage: plain mode with events/ still ignored says nothing "
+              "is committed, and commits nothing",
+              len(ml) == 1 and "still excludes events/" in ml[0]
+              and st_head() == h0, ml)
+
+        # --- encrypted, fail closed (5a: no age on PATH) ---
+        st_settings(eventLogStorage="encrypted", eventLogRecipient=st_key)
+        gc(root, "new", "evproj", "EV-ST-F0")
+        env, log = st_env(age=False)
+        r, ids, h0 = st_launch("EV-ST-F0", env)
+        ml = st_mode_lines(r)
+        # Mutation: dropping the shutil.which("age") arm of the mode line
+        # (it would promise a backup that cannot happen).
+        check("storage: encrypted mode with no age on PATH says in its one "
+              "mode line the launch will NOT be backed up",
+              len(ml) == 1 and "encrypted backup to" in ml[0]
+              and "NOT be backed up" in ml[0], r.stderr[-500:])
+        # Mutation: letting the missing-age EventError escape (rc != 0 /
+        # traceback), or not printing the failure line, or committing.
+        check("storage: encrypted with no age fails closed — no backup, no "
+              "commit, exit 0, one FAILED/Nothing-was-committed line",
+              r.returncode == 0 and len(ids) == 1
+              and not st_bk("EV-ST-F0", ids[0]).exists()
+              and st_head() == h0 and len(st_fail_lines(r)) == 1
+              and "Traceback" not in r.stderr,
+              "rc=%s %s %s" % (r.returncode, ids, r.stderr[-500:]))
+        # Nothing to commit is not a failed commit. Mutation: dropping the
+        # `if not pending: return` (gc_commit returns False for nothing
+        # staged, and the line would claim a commit failed).
+        check("storage: a launch with nothing to commit does not say a "
+              "commit failed", "could not be committed" not in r.stderr,
+              r.stderr[-400:])
+
+        # --- 5b: age exits non-zero, writing nothing ---
+        gc(root, "new", "evproj", "EV-ST-F1")
+        env, log = st_env(mode="fail")
+        r, f1_ids, h0 = st_launch("EV-ST-F1", env)
+        ml = st_mode_lines(r)
+        # Mutation: ignoring age's exit code (treating any run as success).
+        check("storage: age exiting non-zero fails closed — no backup, no "
+              "commit, exit 0, one FAILED/Nothing-was-committed line",
+              r.returncode == 0 and len(f1_ids) == 1 and len(st_calls(log)) == 1
+              and not st_bk("EV-ST-F1", f1_ids[0]).exists()
+              and not os.path.lexists(st_bk("EV-ST-F1", f1_ids[0]))
+              and st_head() == h0 and len(st_fail_lines(r)) == 1,
+              "rc=%s %s %s" % (r.returncode, f1_ids, r.stderr[-500:]))
+        # Mutation: the mode line keyed on the outcome rather than the
+        # setting (an age that is present but fails is still "encrypted").
+        check("storage: encrypted mode with age on PATH prints one mode line "
+              "naming the encrypted backup, with no NOT-backed-up warning",
+              len(ml) == 1 and "encrypted backup to" in ml[0]
+              and "NOT" not in ml[0], r.stderr[-500:])
+
+        # --- 5c: age writes output, THEN exits non-zero ---
+        gc(root, "new", "evproj", "EV-ST-F2")
+        env, log = st_env(mode="partial")
+        r, ids, h0 = st_launch("EV-ST-F2", env)
+        # Mutation: having age write straight to the final name (or
+        # checking only that the output file is non-empty): the partial
+        # ciphertext would then sit at the backup name.
+        check("storage: age that writes output then exits non-zero leaves "
+              "nothing at the backup name — no commit, exit 0, one "
+              "FAILED/Nothing-was-committed line",
+              r.returncode == 0 and len(ids) == 1 and len(st_calls(log)) == 1
+              and not os.path.lexists(st_bk("EV-ST-F2", ids[0]))
+              and st_head() == h0 and len(st_fail_lines(r)) == 1,
+              "rc=%s %s %s" % (r.returncode, ids, r.stderr[-500:]))
+
+        # --- 3 + 7: success, with a hand-written dead-launcher file ---
+        gc(root, "new", "evproj", "EV-ST-OK")
+        dead_id = "0190dead-0000-7000-8000-00000000dead"
+        (ltasks / "EV-ST-OK/events").mkdir(exist_ok=True)
+        (ltasks / ("EV-ST-OK/events/%s.jsonl" % dead_id)).write_text(
+            json.dumps({"id": "x1", "type": "session_started",
+                        "session": dead_id, "data": {}}) + "\n"
+            + json.dumps({"id": "x2", "type": "prompt_submitted",
+                          "session": dead_id, "data": {}}) + "\n")
+        st_script = tmp / "ev-storage-script.json"
+        st_script.write_text(json.dumps([
+            ["prompt_submitted", {"session_id": "st-sid-0001",
+                                  "prompt": "please remember " + st_marker,
+                                  "prompt_id": "pst"}, None]]))
+        env, log = st_env(script=str(st_script))
+        r, ids, h0 = st_launch("EV-ST-OK", env)
+        ids = [i for i in ids if i != dead_id]
+        lid = ids[0] if len(ids) == 1 else None
+        bk = st_bk("EV-ST-OK", lid) if lid else None
+        calls = st_calls(log)
+        plain_bytes = (ltasks / ("EV-ST-OK/events/%s.jsonl" % lid)).read_bytes() \
+            if lid else b""
+        # Sanity for the leak check below: the marker DID reach the plain
+        # event file, so its absence from git means something.
+        check("storage: the scripted prompt reached the launch's plain event "
+              "file (precondition for the leak check)",
+              st_marker.encode() in plain_bytes, plain_bytes[-300:])
+        # Mutation: naming the backup by anything but the launch id (the
+        # provider id, a timestamp), or not backing up at all.
+        check("storage: an encrypted launch writes event-backups/<launch-id>"
+              ".jsonl.gz.age, named by its own event file, and exits 0",
+              r.returncode == 0 and bk is not None and bk.is_file(),
+              "rc=%s %s %s" % (r.returncode, ids, r.stderr[-500:]))
+        argv = calls[0]["argv"] if len(calls) == 1 else []
+
+        def _after(flag):
+            return argv[argv.index(flag) + 1] \
+                if flag in argv and argv.index(flag) + 1 < len(argv) else None
+        # Mutation: passing the wrong recipient (or a passphrase / -a mode),
+        # or piping to stdout instead of --output.
+        check("storage: age is called once, with --encrypt, --recipient <the "
+              "configured key> and --output <path>",
+              len(calls) == 1 and "--encrypt" in argv
+              and _after("--recipient") == st_key and _after("--output"),
+              str(calls)[:500])
+        got = bytes.fromhex(calls[0]["stdin"]) if len(calls) == 1 else b""
+        try:
+            unz = _gz.decompress(got)
+        except Exception as e:  # noqa: BLE001
+            unz = ("not gzip: %s" % e).encode()
+        # Mutation: sending the plain file uncompressed, compressing only a
+        # tail / a filtered view, or reading it before session_ended landed.
+        check("storage: age's stdin is gzip that decompresses to exactly the "
+              "launch's event file",
+              got[:2] == b"\x1f\x8b" and unz == plain_bytes and plain_bytes,
+              "%r vs %r" % (unz[-200:], plain_bytes[-200:]))
+        # Mutation: writing anything but age's own output to the backup
+        # name (e.g. the gzip plaintext).
+        check("storage: the backup holds exactly what age wrote for that input",
+              bk is not None and bk.is_file() and bk.read_bytes()
+              == b"AGE-STUB\n" + _hl.sha256(got).hexdigest().encode() + b"\n",
+              repr(bk.read_bytes()[:200]) if bk and bk.is_file() else "none")
+        changed = st_changed()
+        # Mutation: not committing the backup, or committing the task dir
+        # (sweeping events/ or state into the backup commit).
+        check("storage: the backup is committed in one commit whose changed "
+              "paths are only under event-backups/",
+              st_head() != h0
+              and sh(root, "git", "rev-parse", "HEAD^").stdout.strip() == h0
+              and changed and all("/EV-ST-OK/event-backups/" in p
+                                  for p in changed)
+              and any(p.endswith(lid + ".jsonl.gz.age") for p in changed),
+              str(changed))
+        gg = sh(root, "git", "grep", "-F", "-l", st_marker)
+        tracked_ev = sh(root, "git", "ls-files", "--",
+                        str(ltasks / "EV-ST-OK/events")).stdout
+        # Mutation: committing the plain event file beside (or instead of)
+        # the ciphertext; or the age stub's input landing in a tracked file.
+        check("storage: the plain event text is in no tracked file and "
+              "events/ stays untracked",
+              gg.returncode == 1 and not gg.stdout and not tracked_ev,
+              gg.stdout[:300] + tracked_ev[:300])
+        # Mutation: dropping the session_ended test in finished_unbacked
+        # (a dead launcher's file would be encrypted and committed).
+        check("storage: an event file whose last event is not session_ended "
+              "gets no backup",
+              not os.path.lexists(st_bk("EV-ST-OK", dead_id))
+              and sorted(p.name for p in
+                         (ltasks / "EV-ST-OK/event-backups").iterdir())
+              == [lid + ".jsonl.gz.age"] if lid else False,
+              str(sorted(p.name for p in (ltasks / "EV-ST-OK/event-backups")
+                         .iterdir())) if (ltasks / "EV-ST-OK/event-backups")
+              .is_dir() else "no dir")
+
+        # --- 4: a second launch never rewrites the first backup ---
+        b1 = bk.read_bytes() if bk and bk.is_file() else None
+        i1 = bk.stat().st_ino if bk and bk.is_file() else None
+        env, log = st_env()
+        r, ids2, h0 = st_launch("EV-ST-OK", env, new=True)
+        lid2 = ids2[0] if len(ids2) == 1 else None
+        # Mutation: re-encrypting every finished file each launch (an
+        # os.replace / rewrite of the existing name changes inode/bytes).
+        check("storage: a second launch leaves the first backup's bytes and "
+              "inode unchanged",
+              b1 is not None and bk.read_bytes() == b1
+              and bk.stat().st_ino == i1, r.stderr[-300:])
+        # Mutation: backing up only the first launch of a task, or naming
+        # every backup the same.
+        check("storage: a second launch writes its own backup, for its own "
+              "launch id, and age is called only for it",
+              r.returncode == 0 and lid2 and lid2 != lid
+              and st_bk("EV-ST-OK", lid2).is_file()
+              and len(st_calls(log)) == 1, "%s %s" % (ids2, st_calls(log)))
+
+        # --- 6: a later success picks up the earlier failure (5b) ---
+        env, log = st_env()
+        r, ids3, h0 = st_launch("EV-ST-F1", env, new=True)
+        lid3 = ids3[0] if len(ids3) == 1 else None
+        changed = st_changed()
+        both = [st_bk("EV-ST-F1", f1_ids[0]) if f1_ids else None,
+                st_bk("EV-ST-F1", lid3) if lid3 else None]
+        # Mutation: backing up only the current launch's file (the earlier
+        # failed one would stay unbacked forever), or one commit per file.
+        check("storage: after a failed backup, the next successful launch "
+              "backs up both launch files in one commit",
+              r.returncode == 0 and all(p is not None and p.is_file()
+                                        for p in both)
+              and sh(root, "git", "rev-parse", "HEAD^").stdout.strip() == h0
+              and sorted(Path(p).name for p in changed)
+              == sorted(p.name for p in both if p is not None),
+              "%s %s %s" % (ids3, changed, r.stderr[-300:]))
+
+        # A backup an earlier launch wrote but could not commit is
+        # committed by the next launch (the whole event-backups/ is the
+        # pathspec). Mutation: committing only the files this launch wrote.
+        orphan = ltasks / "EV-ST-OK/event-backups/orphan0001-aaaa.jsonl.gz.age"
+        orphan.write_bytes(b"AGE-STUB\nleft uncommitted\n")
+        env, log = st_env()
+        r, ids4, h0 = st_launch("EV-ST-OK", env, new=True)
+        changed = st_changed()
+        check("storage: a backup left uncommitted is committed by the next "
+              "launch, with that launch's own",
+              r.returncode == 0 and len(ids4) == 1
+              and any(Path(p).name == orphan.name for p in changed)
+              and any(Path(p).name == ids4[0] + ".jsonl.gz.age"
+                      for p in changed),
+              "%s %s" % (changed, r.stderr[-300:]))
+    finally:
+        if st_orig is None:
+            st_cfg.unlink(missing_ok=True)
+        else:
+            st_cfg.write_bytes(st_orig)
+
+    # --- 8: plain mode lifts the writer's not-ignored refusal; nothing
+    # else does. The writer caches the plain-mode answer per root in
+    # ev._plain and each allowed path in ev._ignored_ok for the life of the
+    # process; both are cleared around every arm so each arm reads the
+    # settings and asks git afresh.
+    gc(root, "new", "evproj", "EV-ST-W")
+    wtask8 = ltasks / "EV-ST-W"
+    host8 = wtask8 / "events" / ev.HOST_FILE
+    st_gi.write_text("".join(
+        ln for ln in st_gi_orig.decode().splitlines(keepends=True)
+        if ln.strip() != "domains/*/projects/*/tasks/*/events/"))
+
+    def st_emit():
+        ev._plain.clear()
+        ev._ignored_ok.clear()
+        before = host8.read_bytes() if host8.exists() else b""
+        try:
+            got = ev.emit(root, wtask8, "transition", {"kind": "round_opened"},
+                          actor="keystroke")
+            err = None
+        except ev.EventError as e:
+            got, err = None, str(e)
+        after = host8.read_bytes() if host8.exists() else b""
+        ev._plain.clear()
+        ev._ignored_ok.clear()
+        return got, err, before, after
+
+    try:
+        for label, kw in (("no setting", {}),
+                          ("local", {"eventLogStorage": "local"}),
+                          ("encrypted", {"eventLogStorage": "encrypted",
+                                         "eventLogRecipient": st_key})):
+            st_settings(**kw)
+            got, err, b8, a8 = st_emit()
+            # Mutation: _require_ignored skipping the git check for any
+            # mode but "local" (or _plain_mode returning True when a
+            # recipient is set).
+            check("storage: with %s, the writer still refuses an events path "
+                  "git would not ignore, by name, writing nothing" % label,
+                  got is None and err and "not git-ignored" in err and a8 == b8,
+                  str(err))
+        st_settings(eventLogStorage="plain")
+        got, err, b8, a8 = st_emit()
+        # Mutation: deleting the `if _plain_mode(root): return` arm of
+        # _require_ignored.
+        check("storage: with eventLogStorage plain, the writer writes to an "
+              "events path git would not ignore",
+              err is None and got and a8.startswith(b8) and a8 != b8
+              and json.loads(a8.splitlines()[-1])["id"] == got["id"], str(err))
+        # Plain mode with the ignore line gone: the launch commits the
+        # task's events/ when it ends, and nothing else. Mutation:
+        # _event_log_commit returning unless the mode is encrypted.
+        r, idsw, h0 = st_launch("EV-ST-W", st_env()[0])
+        chw = st_changed() if st_head() != h0 else []
+        check("storage: plain mode commits the task's event files when the "
+              "launch ends",
+              r.returncode == 0 and len(idsw) == 1
+              and any(Path(p).name == idsw[0] + ".jsonl" for p in chw)
+              and all("/EV-ST-W/events/" in p for p in chw)
+              and "still excludes" not in r.stderr,
+              "%s %s" % (chw, r.stderr[-400:]))
+    finally:
+        st_gi.write_bytes(st_gi_orig)
+        if st_orig is None:
+            st_cfg.unlink(missing_ok=True)
+        else:
+            st_cfg.write_bytes(st_orig)
+        ev._plain.clear()
+        ev._ignored_ok.clear()
+
+    # --- 9: the settings reader ---
+    def st_read(content):
+        r9 = tmp / ("ev-store-%d" % st_n[0])
+        st_n[0] += 1
+        (r9 / ".gc").mkdir(parents=True)
+        if content is not None:
+            (r9 / ".gc/settings.json").write_text(json.dumps(content))
+        try:
+            return _gl_ev.event_log_storage(r9)
+        except ValueError as e:
+            return "ValueError: %s" % e
+
+    for label, content, want in (
+            # Mutation: raising (or returning "encrypted") on a missing file.
+            ("no settings file", None, ("local", None)),
+            # Mutation: a default other than "local" when no key is set.
+            ("a settings file with no event-log keys", {"launchMode": "x"},
+             ("local", None)),
+            # Mutation: dropping the recipient-implies-encrypted default.
+            ("a recipient with no mode", {"eventLogRecipient": st_key},
+             ("encrypted", st_key)),
+            # Mutation: dropping "plain" from EVENT_LOG_STORAGE.
+            ("plain", {"eventLogStorage": "plain"}, ("plain", None))):
+        got = st_read(content)
+        check("storage: event_log_storage reads %s as %s" % (label, want),
+              got == want, str(got))
+    for label, content, needle in (
+            # Mutation: dropping the encrypted-needs-a-recipient refusal.
+            ("encrypted with no recipient", {"eventLogStorage": "encrypted"},
+             "eventLogRecipient"),
+            # Mutation: dropping the membership test on the mode.
+            ("an unknown mode", {"eventLogStorage": "cloud"}, "eventLogStorage"),
+            # Mutation: dropping the isinstance(str) test on the recipient.
+            ("a non-string recipient", {"eventLogRecipient": 42},
+             "eventLogRecipient")):
+        got = st_read(content)
+        check("storage: event_log_storage refuses %s with ValueError naming "
+              "the key" % label,
+              isinstance(got, str) and got.startswith("ValueError: ")
+              and needle in got, str(got))
+
+
+    # --- the sweep's uncaught sites, asserted directly (build r3) ---
+    # bin/gc-event loaded as a module, so turn identification, the reader
+    # and the cut are tested on exact record lists. Each check names the
+    # mutation it reds.
+    import importlib.machinery as _ilm_ev
+    import importlib.util as _ilu_ev
+    _gev_ld = _ilm_ev.SourceFileLoader(
+        "_gc_event_t", str(root / "bin" / "gc-event"))
+    gev = _ilu_ev.module_from_spec(
+        _ilu_ev.spec_from_loader(_gev_ld.name, _gev_ld))
+    _gev_ld.exec_module(gev)
+
+    def U(pid, u, text="q"):
+        return {"type": "user", "promptId": pid, "uuid": u,
+                "message": {"content": text}}
+
+    def A(text, u="a"):
+        return {"type": "assistant", "uuid": u, "message": {
+            "id": "m-" + u, "content": [{"type": "text", "text": text}],
+            "usage": {"input_tokens": 1, "output_tokens": 1}}}
+    SM = [{"type": "system", "subtype": "stop_hook_summary"},
+          {"type": "system", "subtype": "turn_duration"}]
+    IM = {"type": "user", "interruptedMessageId": "m-x", "uuid": "im",
+          "message": {"content": [{"type": "text",
+                                   "text": "[Request interrupted by user]"}]}}
+
+    def ots(main, pid, final):
+        return gev.open_turn_start(main, gev.turn_starts(main), pid, final)
+    # Each case: records at the first read, the payload's prompt id and
+    # last message, and the index where this turn starts.
+    cases = [
+        # A model reply after the last mark: still open, even when the
+        # closed turn ends in the same words and shares the prompt id.
+        # Mutation: dropping the assistant-after rule (site 5).
+        ("assistant after the mark", [U("P", "u0"), A("same")] + SM
+         + [U("P", "u1"), A("working", "a1")], "P", "same", 4),
+        # Harness < 2.1.357: consecutive turns share a prompt id; the
+        # closed turn's last words decide. Mutation: no text check (6).
+        ("a shared prompt id, different words", [U("P", "u0"), A("old")]
+         + SM + [U("P", "u1")], "P", "new", 4),
+        # Two turns ending in the same words: the prompt id on the records
+        # after the mark says this turn is open. Mutation: the final branch
+        # always closed (7).
+        ("the same words, different prompt ids", [U("P1", "u0"),
+         A("Done.")] + SM + [U("P2", "u1")], "P2", "Done.", 4),
+        # Interrupt (no last message), the prompt id on both sides: open.
+        # Mutation: dropping `holds(after) -> last` (8).
+        ("interrupt, the id on both sides", [U("P", "u0"), A("x")] + SM
+         + [U("P", "u1")], "P", None, 4),
+        # Interrupt whose mark is already in, the next prompt after it:
+        # the interrupted turn. Mutation: the no-final branch always open
+        # (9).
+        ("interrupt, the mark already in", [U("P0", "u0"), A("x")] + SM
+         + [U("P", "u1"), A("cut", "a1"), IM, U("P2", "u2")], "P", None, 4),
+    ]
+    got_c = [(n, ots(m, pid, fin), want) for n, m, pid, fin, want in cases]
+    check("open_turn_start picks this turn in every read state the replay "
+          "found (assistant after, shared id, same words, interrupt)",
+          all(g == w for _, g, w in got_c),
+          str([(n, g, w) for n, g, w in got_c if g != w]))
+    # An interrupt mark always ends its own turn, even with no reply before
+    # it. Mutation: merging interrupt/API marks like stop marks (site 3).
+    check("an interrupt mark with no reply before it still ends its own turn",
+          gev.turn_starts([U("P0", "u0"), A("x")] + SM + [U("P", "u1"), IM])
+          == [4, 6],
+          str(gev.turn_starts([U("P0", "u0"), A("x")] + SM
+                              + [U("P", "u1"), IM])))
+
+    # The reader holds back an unfinished last line until the next read.
+    # Mutation: parsing every line at once (site 20) — the half line is
+    # dropped, then its tail.
+    half = tmp / "ev-half.jsonl"
+    whole = json.dumps(A("complete record", "h1")) + "\n"
+    half.write_text(json.dumps(U("P", "h0")) + "\n" + whole[:20])
+    trh = gev.Transcript(str(half))
+    n_first = len(trh.records)
+    with open(half, "a") as fh:
+        fh.write(whole[20:])
+    trh.read()
+    check("the transcript reader holds back a half-written line until it is "
+          "whole", n_first == 1 and len(trh.records) == 2
+          and trh.records[1].get("uuid") == "h1",
+          "%d %s" % (n_first, trh.records))
+
+    # A read that starts mid-file with no turn boundary before this turn is
+    # partial even when the end mark is seen. Mutation: dropping the cut
+    # clause of `partial` (site 14).
+    cutf = tmp / "ev-cut-tail.jsonl"
+    tail = (json.dumps(A("the end", "c1")) + "\n"
+            + "".join(json.dumps(r) + "\n" for r in SM))
+    cutf.write_text(json.dumps(U("P", "c0", "x" * 500)) + "\n" + tail)
+    saved_tail = gev.TAIL_BYTES
+    gev.TAIL_BYTES = len(tail) + 10
+    try:
+        dc = gev.turn({"hook_event_name": "Stop", "transcript_path": str(cutf),
+                       "last_assistant_message": "the end"})
+    finally:
+        gev.TAIL_BYTES = saved_tail
+    check("a turn read from mid-file with no boundary is partial",
+          dc["partial"] is True and dc["text"] == "the end", str(dc)[:300])
+
+    # An unreadable storage setting never lifts the writer's refusal.
+    # Mutation: _plain_mode treating ValueError as plain (site 28).
+    gc(root, "new", "evproj", "EV-ST-X")
+    st_gi.write_text("".join(
+        ln for ln in st_gi_orig.decode().splitlines(keepends=True)
+        if ln.strip() != "domains/*/projects/*/tasks/*/events/"))
+    st_cfg.parent.mkdir(exist_ok=True)
+    st_cfg.write_text("{not json")
+    ev._plain.clear()
+    ev._ignored_ok.clear()
+    try:
+        bad = _refusal(lambda: ev.emit(root, ltasks / "EV-ST-X", "transition",
+                                       {"kind": "round_opened"},
+                                       actor="keystroke"))
+    finally:
+        st_gi.write_bytes(st_gi_orig)
+        if st_orig is None:
+            st_cfg.unlink(missing_ok=True)
+        else:
+            st_cfg.write_bytes(st_orig)
+        ev._plain.clear()
+        ev._ignored_ok.clear()
+    check("an unreadable storage setting does not let an event be committed",
+          bad is not None and "not git-ignored" in bad, str(bad))
+
+    # backup_launch, called directly with the stub age (sites 36-38).
+    bt = tmp / "ev-bk-task"
+    (bt / "events").mkdir(parents=True)
+    end_line = json.dumps({"type": "session_ended"}) + "\n"
+    (bt / "events/bkone-0001.jsonl").write_text(end_line)
+    (tmp / "ev-bk-elsewhere.jsonl").write_text(end_line)
+    os.symlink(tmp / "ev-bk-elsewhere.jsonl", bt / "events/bklink-0001.jsonl")
+    saved_env = {k: os.environ.get(k) for k in ("PATH", "GC_AGE_LOG",
+                                                "GC_AGE_MODE")}
+    os.environ.update(PATH="%s:%s" % (st_age, os.environ.get("PATH", "")),
+                      GC_AGE_LOG=str(tmp / "ev-bk-age.log"), GC_AGE_MODE="ok")
+    try:
+        first = ev.backup_launch(bt, "bkone-0001", st_key)
+        first_bytes = first.read_bytes()
+        # Written once. Mutation: os.replace instead of os.link (36).
+        again = _refusal(lambda: ev.backup_launch(bt, "bkone-0001", st_key))
+        # A symlinked event file is not followed. Mutation: no O_NOFOLLOW
+        # (37).
+        linked = _refusal(lambda: ev.backup_launch(bt, "bklink-0001", st_key))
+        # A symlinked backup directory is refused, nothing written through
+        # it. Mutation: deleting the dest.parent.is_symlink() refusal (38).
+        bt2 = tmp / "ev-bk-task2"
+        (bt2 / "events").mkdir(parents=True)
+        (bt2 / "events/bktwo-0001.jsonl").write_text(end_line)
+        (tmp / "ev-bk-target").mkdir()
+        os.symlink(tmp / "ev-bk-target", bt2 / ev.BACKUP_DIR)
+        via_link = _refusal(lambda: ev.backup_launch(bt2, "bktwo-0001",
+                                                      st_key))
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    check("a backup is never rewritten: the second write is refused, the "
+          "first's bytes stand",
+          again is not None and "already exists" in again
+          and first.read_bytes() == first_bytes, str(again))
+    check("a symlinked event file is not followed into a backup",
+          linked is not None
+          and not os.path.lexists(ev.backup_path(bt, "bklink-0001")),
+          str(linked))
+    check("a symlinked backup directory is refused and nothing lands behind it",
+          via_link is not None and "symlink" in via_link
+          and not any((tmp / "ev-bk-target").iterdir()), str(via_link))
 
     # Criterion 8: every declared type and kind is emitted somewhere in
     # this matrix. A type added to the table with no emitting site (or
