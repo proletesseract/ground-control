@@ -12,6 +12,11 @@ permissions:
 
 jobs:
   tests:
+    # Only in the public engine repo. An instance stamped from the
+    # template carries this file and starts with Actions ENABLED (GC-V01
+    # F16); without the guard every instance would run the suite on
+    # every push. A fork that wants CI changes the name here.
+    if: ${{ github.repository == 'proletesseract/ground-control' }}
     # A hosted VM, never a `container:` job: under /.dockerenv the
     # ctx-guard hook goes silent and nine of its checks cannot pass.
     runs-on: ubuntu-24.04

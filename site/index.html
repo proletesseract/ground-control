@@ -888,14 +888,14 @@ svg text{font-family:var(--body);fill:var(--ink)}
 <div class="side">
 <h2 style="font-size:clamp(26px,3vw,38px)">Template and instances</h2>
 <figure class="plate">
-<div class="fig bk-s"><svg class="v-w" viewBox="0 0 520 170" role="img" aria-label="The public template holds the engine: constitution, stage skills, the gc CLI, images and tests. You clone it as a private instance holding your domains, projects and tasks. Engine updates arrive with gc update and governance changes arrive as proposals.">
+<div class="fig bk-s"><svg class="v-w" viewBox="0 0 520 170" role="img" aria-label="The public template holds the engine: constitution, stage skills, the gc CLI, images and tests. You stamp a private instance from it, holding your domains, projects and tasks. Engine releases arrive with gc update, reviewed before they are committed, and governance changes arrive as proposals.">
 <defs><marker id="m9" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--ink)"/></marker></defs>
 <rect class="s-node" x="14" y="24" width="178" height="124" rx="8"/>
 <text class="t-m t-mut" x="28" y="48">PUBLIC</text>
 <text class="t-h" x="28" y="74">Template</text>
 <text class="t-s" x="28" y="96">constitution · stage skills</text><text class="t-s" x="28" y="113">gc CLI · images · tests</text><text class="t-s" x="28" y="130">no domains</text>
 <g class="s-ln w2"><path d="M192 56H322" marker-end="url(#m9)"/><path d="M192 90H322" marker-end="url(#m9)"/><path d="M192 124H322" marker-end="url(#m9)"/></g>
-<text class="t-m" x="257" y="48" text-anchor="middle" style="font-size:10.5px">git clone</text>
+<text class="t-m" x="257" y="48" text-anchor="middle" style="font-size:10.5px">use template</text>
 <text class="t-m" x="257" y="82" text-anchor="middle" style="font-size:10.5px">gc update</text>
 <text class="t-m" x="257" y="116" text-anchor="middle" style="font-size:10.5px">proposals</text>
 <rect class="s-solid" x="328" y="24" width="178" height="124" rx="8"/>
@@ -903,13 +903,13 @@ svg text{font-family:var(--body);fill:var(--ink)}
 <text class="t-h t-on" x="342" y="74">Your instance</text>
 <text class="t-s t-on" x="342" y="96">domains · projects · tasks</text><text class="t-s t-on" x="342" y="113">the written record</text>
 </svg>
-<svg class="v-n nv sm" viewBox="0 0 300 300" role="img" aria-label="The public template holds the engine: constitution, stage skills, the gc CLI, images and tests. You clone it as a private instance holding your domains, projects and tasks. Engine updates arrive with gc update and governance changes as proposals.">
+<svg class="v-n nv sm" viewBox="0 0 300 300" role="img" aria-label="The public template holds the engine: constitution, stage skills, the gc CLI, images and tests. You stamp a private instance from it, holding your domains, projects and tasks. Engine releases arrive with gc update, reviewed before they are committed, and governance changes as proposals.">
 <defs><marker id="n10" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M1 1.5 9 5 1 8.5z" fill="var(--ink)"/></marker></defs>
 <rect class="s-node" x="30" y="10" width="240" height="112" rx="8"/>
 <text class="t-m t-mut" x="44" y="32">PUBLIC</text><text class="t-h" x="44" y="56">Template</text>
 <text class="t-s" x="44" y="77">constitution · stage skills</text><text class="t-s" x="44" y="94">gc CLI · images · tests</text><text class="t-s" x="44" y="111">no domains</text>
 <g class="s-ln w2"><path d="M46 122V189" marker-end="url(#n10)"/><path d="M136 122V189" marker-end="url(#n10)"/><path d="M226 122V189" marker-end="url(#n10)"/></g>
-<text class="t-m" x="54" y="160" style="font-size:10.5px;letter-spacing:0">git clone</text><text class="t-m" x="144" y="160" style="font-size:10.5px;letter-spacing:0">gc update</text><text class="t-m" x="234" y="160" style="font-size:10.5px;letter-spacing:0">proposals</text>
+<text class="t-m" x="54" y="160" style="font-size:10.5px;letter-spacing:0">template</text><text class="t-m" x="144" y="160" style="font-size:10.5px;letter-spacing:0">gc update</text><text class="t-m" x="234" y="160" style="font-size:10.5px;letter-spacing:0">proposals</text>
 <rect class="s-solid" x="30" y="196" width="240" height="94" rx="8"/>
 <text class="t-m t-on" x="44" y="218">PRIVATE</text><text class="t-h t-on" x="44" y="242">Your instance</text>
 <text class="t-s t-on" x="44" y="263">domains · projects · tasks</text><text class="t-s t-on" x="44" y="280">the written record</text>
@@ -927,12 +927,12 @@ svg text{font-family:var(--body);fill:var(--ink)}
 <section class="band" id="start"><div class="wrap">
 <div class="head">
 <h2>Get started</h2>
-<p class="lede">You need Python 3.11+ with PyYAML, git with an identity, Docker Desktop running, and the Claude Code CLI on a Claude subscription. It runs on Linux, macOS, and Windows inside WSL2. Clone the template as your instance, then start Claude Code in it on <code>/gc-setup</code>: it checks the prerequisites again, walks you through the rest, and offers a throwaway trial if you just want to see it work.</p>
+<p class="lede">You need Python 3.11+ with PyYAML, git with an identity, Docker Desktop running, and the Claude Code CLI on a Claude subscription. It runs on Linux, macOS, and Windows inside WSL2. Make your instance from the template on GitHub (<b>Use this template</b>, as a private repository) and clone it, then start Claude Code in it on <code>/gc-setup</code>: it checks the prerequisites again, walks you through the rest, and offers a throwaway trial if you just want to see it work.</p>
 </div>
-<div class="codehead"><span class="muted" style="font-size:14px">From a fresh clone to your first stage session</span><button class="btn copy" data-for="qs" id="copy-qs">Copy</button></div>
-<pre class="term" id="qs"><code>git clone https://github.com/proletesseract/ground-control.git gc-&lt;name&gt;
+<div class="codehead"><span class="muted" style="font-size:14px">From your new instance to your first stage session</span><button class="btn copy" data-for="qs" id="copy-qs">Copy</button></div>
+<pre class="term" id="qs"><code><span class="c"># on GitHub: Use this template → Create a new repository (private)</span>
+git clone &lt;your-new-repo-url&gt; gc-&lt;name&gt;
 cd gc-&lt;name&gt;
-git remote rename origin upstream
 
 claude '/gc-setup'
 
