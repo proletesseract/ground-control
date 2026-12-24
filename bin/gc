@@ -5664,11 +5664,20 @@ def _derived_chain(root, image):
 def _image_version(image):
     """The image's gc.claude-code-version label, "" when it has none or
     docker cannot find it."""
-    r = subprocess.run(
-        ["docker", "image", "inspect", "-f",
-         '{{index .Config.Labels "gc.claude-code-version"}}', image],
-        capture_output=True, text=True)
-    return r.stdout.strip() if r.returncode == 0 else ""
+    return _image_label(image, "gc.claude-code-version") or ""
+
+
+def _image_label(image, label):
+    """One label of an image as docker prints it, None when docker cannot
+    find the image. Never raises: the event log reads it too (D19)."""
+    try:
+        r = subprocess.run(
+            ["docker", "image", "inspect", "-f",
+             '{{index .Config.Labels "%s"}}' % label, image],
+            capture_output=True, text=True)
+    except Exception:  # noqa: BLE001 — a label must never stop a launch
+        return None
+    return r.stdout.strip() if r.returncode == 0 else None
 
 
 def _refresh_image(root, image):
@@ -6200,63 +6209,20 @@ def _installed_release(root):
         return None
 
 
-class _LaunchEvents:
-    """`session_started` / `session_ended` for one launch, in that launch's
-    own event file. The file is named by an id gc makes here — never the
-    provider's session id, which Codex reports only after it starts and
-    Claude changes on an in-container resume (D12); that id is a field.
-    Stage and round are stamped as they stood at launch: a round can close
-    while its session runs. Both writes go through `emit_quietly`, so
-    logging never stops or blocks the launch (criterion 13)."""
+# Which image label holds the agent CLI's build-time version (D19).
+_HARNESS_LABEL = {"claude": "gc.claude-code-version",
+                  "codex": "gc.codex-version"}
 
-    def __init__(self, root, task_dir, state, stage, provider):
-        # Nothing here may raise: this runs after docker has started.
-        self.root, self.task_dir, self.provider = root, task_dir, provider
-        self.id = events.new_id()
-        self.stage, self.state = stage, state
-        try:
-            self.round = (state.get("round")
-                          if state.get("stage") == stage
-                          and gclib.has_open_round(state) else None)
-        except Exception:
-            self.round = None
 
-    def _phase(self):
-        """A fact, not a judgement (D2): `patch` in a patch session, `gate`
-        once the launch's round has a gate.md, otherwise `pre-gate`."""
-        if self.stage == "patch":
-            return "patch"
-        if self.round is None:
-            return None
-        try:
-            rd = gclib.round_dir(self.task_dir, self.stage, self.round,
-                                 self.state)
-            return "gate" if (rd / "gate.md").exists() else "pre-gate"
-        except Exception:
-            return None
-
-    def _emit(self, etype, data):
-        events.emit_quietly(self.root, self.task_dir, etype,
-                            dict(provider=self.provider, **data),
-                            actor="keystroke", stage=self.stage,
-                            round=self.round, phase=self._phase(),
-                            session=self.id)
-
-    def started(self, **data):
-        try:
-            head = gclib.git(self.root, "rev-parse", "-q", "--verify",
-                             "HEAD", check=False).stdout.strip() or None
-            engine = {"release": _installed_release(self.root),
-                      "commit": head}
-        except Exception:
-            engine = {"release": None, "commit": None}
-        # The harness's own version is only visible inside the container;
-        # the in-container sender reports it (slice 2). Missing, not guessed.
-        self._emit("session_started", dict(data, engine=engine,
-                                           harness_version=None))
-
-    def ended(self, **data):
-        self._emit("session_ended", data)
+def _engine_version(root):
+    """{release, commit} for `session_started`: the newest `Gc-Release:`
+    trailer reachable from HEAD, and HEAD. Never raises."""
+    try:
+        head = gclib.git(root, "rev-parse", "-q", "--verify", "HEAD",
+                         check=False).stdout.strip() or None
+        return {"release": _installed_release(root), "commit": head}
+    except Exception:
+        return {"release": None, "commit": None}
 
 
 def cmd_launch(args):
@@ -6532,6 +6498,16 @@ def cmd_launch(args):
               file=sys.stderr)
         witness_model = None
 
+    # The launcher's own opening prompt, decided once: build_argv passes
+    # it, and the event log's reply count skips it (criterion 4). None when
+    # `--` passed arguments, or on a resume — that conversation already ran
+    # its stage skill. Codex spells a skill mention `$name` (measured: the
+    # project skill loads from the opening prompt), claude `/name`.
+    opening_prompt = ("%sgc-%s %s" % ("$" if cli == "codex" else "/",
+                                      args.stage, args.task)
+                      if not args.claude_args and resume_from is None
+                      else None)
+
     def build_argv(creds_source, session_id):
         argv = ["docker", "run", "--rm"]
         # -t only when stdin is a terminal: docker refuses -it without a
@@ -6577,6 +6553,12 @@ def cmd_launch(args):
         else:
             argv += _mount_spec(gclib.CLAUDE_CONFIG_VOLUME,
                                 gclib.CLAUDE_HOME_IN_CONTAINER, kind="volume")
+            # The event collector's socket (GC2-001): its per-launch
+            # directory read-only, so a session can connect to the socket
+            # but cannot delete or replace it (F18). Claude only: Codex's
+            # inner events are out of scope (D12).
+            argv += _mount_spec(str(Path(creds_source) / "events"),
+                                events.SOCKET_DIR_IN_CONTAINER, readonly=True)
         # The usage guard: the host's script read-only, so the session
         # cannot rewrite the guard's code; its state dir rw, shared
         # by every container on the volume (their flock holds — one VM
@@ -6700,12 +6682,8 @@ def cmd_launch(args):
         # empty positional instead; build r6 critique (refute 3) kept
         # the filter from mangling mixed vectors.
         extra = list(args.claude_args or [])
-        if not extra and resume_from is None:
-            # A resumed conversation already ran its stage skill. Codex
-            # spells a skill mention `$name` (measured: the project skill
-            # loads from the opening prompt), claude `/name`.
-            extra = ["%sgc-%s %s" % ("$" if cli == "codex" else "/",
-                                     args.stage, args.task)]
+        if opening_prompt is not None:
+            extra = [opening_prompt]
         elif not any(a.strip() for a in extra):
             extra = []
         return argv + extra
@@ -6773,7 +6751,26 @@ def cmd_launch(args):
             die("could not pre-bind the session: %s" % err)
 
     log_path = root / ".gc" / "launches.log"
+    launch_ev = events.LaunchEvents(root, task_dir, state, args.stage, cli,
+                                    log=log_path,
+                                    opening_prompt=opening_prompt)
     with tempfile.TemporaryDirectory(prefix="gc-launch-") as creds_dir:
+        # The collector's socket directory (build_argv above). A socket
+        # that cannot be opened switches logging off for this launch with
+        # one line — said now, before the TUI owns the terminal — and
+        # never blocks it (criterion 13): with no socket in the directory,
+        # the hooks exit before starting Python.
+        (Path(creds_dir) / "events").mkdir(mode=0o700)  # host-io: per-launch private dir, event socket
+        collector = None
+        if cli == "claude":
+            collector = events.Collector(launch_ev, Path(creds_dir) / "events")
+            try:
+                collector.start()
+            except Exception as e:  # noqa: BLE001 — never block a launch
+                launch_ev.note_failure("collector", e)
+                print("gc launch: event log: session events are off for "
+                      "this launch — %s" % e, file=sys.stderr)
+                collector = None
         argv = build_argv(creds_dir, session_id)
         print(shlex.join(argv))
         # The .env mask source (build_argv above): zero bytes, read-only.
@@ -6798,6 +6795,16 @@ def cmd_launch(args):
         # preflight resolved from the ambient PATH, while the argv stays
         # display-stable (C4 — child_env is .env-influenced; argv[0] must
         # not resolve against it).
+        # Read before docker starts, so session_started is written the
+        # moment it does: a hook's first event cannot sort ahead of it.
+        start_facts = dict(
+            provider_session_id=session_id,
+            resumed_provider_session_id=resume_from, mode=mode,
+            model=launch_model, image=image,
+            image_harness_version=(_image_label(
+                image, _HARNESS_LABEL.get(cli, "")) or "").replace(
+                "<no value>", "") or None,
+            engine=_engine_version(root))
         proc = subprocess.Popen(argv, env=child_env,
                                 executable=shutil.which("docker"))
         started = time.monotonic()
@@ -6807,7 +6814,6 @@ def cmd_launch(args):
         with open(log_path, "a") as f:  # host-io: .gc/launches.log, host-side audit trail
             f.write("%s task=%s stage=%s image=%s argv=%s\n"
                     % (now_iso(), args.task, args.stage, image, printable))
-        launch_ev = _LaunchEvents(root, task_dir, state, args.stage, cli)
         # The wait is carried explicitly rather than derived from a faked
         # Expiration: encoding "retry in 5 minutes" as `now + 5min` would
         # be put back through _refresh_wait's 10-minute lead and collapse
@@ -6815,11 +6821,7 @@ def cmd_launch(args):
         # rest of the session (build r2 critique m4).
         wait = _refresh_wait(exp) if uses_bedrock else None
         try:
-            # Inside the try: a Ctrl-C during its git reads is still reaped
-            # and logged by the handlers below (critique refute D2).
-            launch_ev.started(provider_session_id=session_id,
-                              resumed_provider_session_id=resume_from,
-                              mode=mode, model=launch_model, image=image)
+            launch_ev.started(**start_facts)
             if cli == "codex":
                 session_id = _bind_from_slot(
                     proc, Path(creds_dir) / "session" / "session-id", root,
@@ -6853,9 +6855,26 @@ def cmd_launch(args):
             with open(log_path, "a") as f:  # host-io: .gc/launches.log, host-side audit trail
                 f.write("%s task=%s stage=%s exit=%s\n"
                         % (now_iso(), args.task, args.stage, proc.poll()))
+            if collector is not None:
+                collector.stop()
             launch_ev.ended(provider_session_id=session_id,
                             exit_code=proc.poll(),
                             duration_s=round(time.monotonic() - started, 1))
+    # The TUI has handed the terminal back: say once what logging lost.
+    # A socket no hook ever reached means this machine's container could
+    # not connect to it (F18 is one machine) — the session's own events are
+    # missing, and nothing else would say so.
+    # Not when docker itself failed (125) or could not run the agent CLI
+    # (126, 127): no session ran, and that failure has its own message.
+    if collector is not None and collector.connections == 0 \
+            and proc.returncode not in (125, 126, 127):
+        print("\ngc launch: event log: no session event reached the log "
+              "this launch — the container could not reach the event socket, "
+              "or the session ended before its first prompt.",
+              file=sys.stderr)
+    if launch_ev.failures:
+        print("\ngc launch: event log: %d event(s) not recorded this launch "
+              "— see %s" % (launch_ev.failures, log_path), file=sys.stderr)
     # Claude's own exit hint (`claude --resume <id>`) would run on the HOST,
     # where the transcript is not — it lives in the gc-claude-config volume.
     # Print the contained equivalent after the TUI has handed the terminal

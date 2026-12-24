@@ -88,6 +88,15 @@
             "timeout": 15
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -S /run/event-log/sock ] || exit 0; exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-event prompt_submitted",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "Stop": [
@@ -104,6 +113,15 @@
           {
             "type": "command",
             "command": "exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-tab-status stop"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -S /run/event-log/sock ] || exit 0; exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-event agent_turn_ended",
+            "timeout": 10
           }
         ]
       }
@@ -135,6 +153,16 @@
             "timeout": 15
           }
         ]
+      },
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -S /run/event-log/sock ] || exit 0; exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-event tool_called",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "PostCompact": [
@@ -143,6 +171,15 @@
           {
             "type": "command",
             "command": "[ -e /.dockerenv ] && exit 0; exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-ctx-guard postcompact"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -S /run/event-log/sock ] || exit 0; exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-event context_compacted",
+            "timeout": 10
           }
         ]
       }
@@ -183,6 +220,15 @@
             "command": "exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-tab-status notify"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -S /run/event-log/sock ] || exit 0; exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-event notification",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "SubagentStart": [
@@ -191,6 +237,15 @@
           {
             "type": "command",
             "command": "exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-tab-status subagent-start"
+          }
+        ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -S /run/event-log/sock ] || exit 0; exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-event subagent_started",
+            "timeout": 10
           }
         ]
       }
@@ -203,6 +258,15 @@
             "command": "exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-tab-status subagent-stop"
           }
         ]
+      },
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -S /run/event-log/sock ] || exit 0; exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-event subagent_ended",
+            "timeout": 10
+          }
+        ]
       }
     ],
     "SessionEnd": [
@@ -211,6 +275,18 @@
           {
             "type": "command",
             "command": "exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-tab-status end"
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -S /run/event-log/sock ] || exit 0; exec \"$CLAUDE_PROJECT_DIR\"/bin/gc-event tool_called",
+            "timeout": 10
           }
         ]
       }

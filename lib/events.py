@@ -26,12 +26,26 @@ session can send a false event. The log is a record, not evidence.
 Never in the way. `emit` raises `EventError` when it refuses or fails —
 the loud core. Keystrokes call `emit_quietly`, which turns any failure
 into one line on stderr and returns, so logging can never stop or block
-a keystroke (criterion 13).
+a keystroke (criterion 13). The launcher routes its failures to
+`.gc/launches.log` instead, because the agent's TUI owns the terminal
+while it runs, and says once, after the session, how many were lost.
+
+Session events. `gc launch` runs a `Collector`: a Unix socket in a
+per-launch temp directory, mounted read-only into the container (F18),
+and one reader thread. `bin/gc-event`, wired in-container on the agent
+CLI's hooks, sends one JSON object per connection; the collector checks
+the type against the table, stamps the envelope (time, launch id, task,
+stage and round as at launch, phase as of now) and the operator's reply
+count, redacts and caps the text, and appends. No sender supplies those
+fields: what a session sends is the payload, never where it stands.
 """
 import fcntl
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
+import socket
 import stat
 import sys
 import threading
@@ -59,15 +73,22 @@ ACTORS = ("prompt_hook", "agent", "program", "code_check", "keystroke")
 # missing, never guessed). `emit` refuses anything not declared here, and
 # the test matrix fails for a declared type it never emits.
 #
-# Slice 1 declares the host types only; the session types arrive with the
-# collector that emits them.
+# A session type also names the agent CLI hooks that send it (`hooks`):
+# the matrix fails for one with no `bin/gc-event <type>` entry under each of
+# them in `.claude/settings.json`. Every session type carries the
+# provider's own session id (it changes mid-launch after an in-container
+# resume) and `replies`, the count of operator prompts so far in this
+# launch, stamped by the collector. Anything only one provider supplies
+# goes in `data.provider_data` (D13).
+_SESSION_DATA = ("provider_session_id", "replies")
+
 EVENT_TYPES = {
     "session_started": {
         "actors": ("keystroke",),
         "file": "session",
         "data": ("provider", "provider_session_id",
                  "resumed_provider_session_id", "mode", "model", "image",
-                 "engine"),
+                 "image_harness_version", "engine"),
     },
     "session_ended": {
         "actors": ("keystroke",),
@@ -80,7 +101,72 @@ EVENT_TYPES = {
         "file": "host",
         "data": ("kind",),
     },
+    # Each prompt the hook sees. Not labelled human: `machine_fired` when
+    # the text carries the harness's machine wrapper (F15),
+    # `launcher_opening` for the prompt `gc launch` itself passed, and
+    # `counted` says whether it moved `replies` (/afk does not, D4).
+    "prompt_submitted": {
+        "actors": ("prompt_hook",),
+        "file": "session",
+        "hooks": ("UserPromptSubmit",),
+        "data": _SESSION_DATA + ("text", "command", "machine_fired",
+                                 "launcher_opening", "counted"),
+    },
+    # The end of one agent turn: ALL the text it showed since the prompt
+    # (read from the transcript, F16/F24) beside the hook's own copy of the
+    # last message, which the transcript does not yet hold at a Stop (F27),
+    # any message the operator queued mid-turn, the turn's tokens (each
+    # model request once), and where the context stood at its end.
+    "agent_turn_ended": {
+        "actors": ("agent",),
+        "file": "session",
+        "hooks": ("Stop",),
+        "data": _SESSION_DATA + ("text", "hook_final", "partial",
+                                 "queued", "model",
+                                 "effort", "harness_version", "tokens",
+                                 "context_tokens", "context_limit",
+                                 "compact_window"),
+    },
+    # One line per tool call: its name and result size, never content.
+    "tool_called": {
+        "actors": ("agent",),
+        "file": "session",
+        "hooks": ("PostToolUse", "PostToolUseFailure"),
+        "data": _SESSION_DATA + ("tool", "ok", "result_bytes", "agent_id"),
+    },
+    # `agent_id` null: the owner could not be told (main session or not).
+    "context_compacted": {
+        "actors": ("agent",),
+        "file": "session",
+        "hooks": ("PostCompact",),
+        "data": _SESSION_DATA + ("trigger", "pre_tokens", "post_tokens",
+                                 "agent_id"),
+    },
+    "subagent_started": {
+        "actors": ("agent",),
+        "file": "session",
+        "hooks": ("SubagentStart",),
+        "data": _SESSION_DATA + ("agent_id", "role"),
+    },
+    # Its final report and token total; inner turns are out of scope.
+    "subagent_ended": {
+        "actors": ("agent",),
+        "file": "session",
+        "hooks": ("SubagentStop",),
+        "data": _SESSION_DATA + ("agent_id", "role", "duration_s", "text",
+                                 "tokens"),
+    },
+    "notification": {
+        "actors": ("agent",),
+        "file": "session",
+        "hooks": ("Notification",),
+        "data": _SESSION_DATA + ("kind", "message"),
+    },
 }
+
+# The types a sender may send over the socket: the session types the
+# hooks emit. `session_started`/`session_ended` are the launcher's own.
+SENDER_TYPES = tuple(t for t, spec in EVENT_TYPES.items() if spec.get("hooks"))
 
 # A transition is any change to the task's state (D14, D16): one type, told
 # apart by `kind`, each kind with the keys it must carry. Its stage and
@@ -171,18 +257,29 @@ def events_dir(task_dir):
     return Path(task_dir) / EVENTS_DIR
 
 
+_ignored_ok = set()
+
+
 def _require_ignored(root, path):
     """Refuse a destination git would commit. Asked of git itself, never
     reimplemented: `check-ignore` exits 0 only for an ignored path, and a
     TRACKED file is reported not ignored (its next change would be
     committed), which is the answer wanted here. The plain-commit storage
     mode, which lifts this, arrives with the storage setting (slice 3)."""
+    key = (str(root), str(path))
+    if key in _ignored_ok:
+        # Asked once per file per process: a session sends an event per
+        # tool call, and whether a path is ignored does not change under
+        # a running launch (only an instance update edits .gitignore).
+        return
     try:
         rel = os.path.relpath(path, root)
     except ValueError:
         rel = str(path)
     r = gclib.git(root, "check-ignore", "-q", "--", rel, check=False)
-    if r.returncode != 0:
+    if r.returncode == 0:
+        _ignored_ok.add(key)
+    else:
         raise EventError(
             "%s is not git-ignored here, so an event written to it could be "
             "committed — refused. The engine's .gitignore carries "
@@ -190,17 +287,35 @@ def _require_ignored(root, path):
             "that line has not taken the update that adds it." % rel)
 
 
+# How long a writer waits for the file's lock before giving up. A
+# contained session can READ every event file and `.gc/launches.log`
+# through the read-only instance mount, and flock(2) needs only a readable
+# fd — so a blocking lock would let a session hang a keystroke or the
+# launcher (criterion 13). Bounded, then refused.
+LOCK_WAIT = 1.0
+
+
 def _append_line(path, line):
     """One locked append of one whole line. O_APPEND, never truncate;
     O_NOFOLLOW so a planted link is refused rather than written through.
-    The flock keeps two terminals' keystrokes from interleaving bytes."""
+    The flock keeps two terminals' keystrokes from interleaving bytes; it
+    is never waited on for longer than LOCK_WAIT."""
     data = line.encode("utf-8")
     # O_NONBLOCK: a FIFO planted at the name must not hang the keystroke.
     fd = os.open(str(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise EventError("%s is not a regular file — refused" % path)
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise EventError("%s stayed locked for %.0fs — not "
+                                     "written" % (path, LOCK_WAIT))
+                time.sleep(0.02)
         view = memoryview(data)
         while view:
             n = os.write(fd, view)
@@ -299,3 +414,358 @@ def load_events(task_dir, errors=None):
                 out.append(ev)
     out.sort(key=lambda ev: str(ev.get("id")))
     return out
+
+
+# ------------------------------------------------------- reused patterns ----
+
+_ENGINE_BIN = Path(__file__).resolve().parent.parent / "bin"
+_scripts = {}
+
+
+def _script(name):
+    """A hook script in `bin/` loaded as a module, so its patterns are
+    reused rather than copied: `gc-ctx-guard`'s `INJECTED` (F15) and
+    `gc-secret-guard`'s `KEY` (F14). Both are standalone files (no
+    extension; the ctx guard also installs user-level), so they cannot
+    import from lib — lib imports from them. Each ends in a `__main__`
+    guard, so loading runs no hook. None when it cannot be loaded."""
+    if name not in _scripts:
+        try:
+            path = str(_ENGINE_BIN / name)
+            loader = importlib.machinery.SourceFileLoader(
+                "_gc_" + name.replace("-", "_"), path)
+            spec = importlib.util.spec_from_loader(loader.name, loader)
+            mod = importlib.util.module_from_spec(spec)
+            loader.exec_module(mod)
+            _scripts[name] = mod
+        except Exception:
+            _scripts[name] = None
+    return _scripts[name]
+
+
+def _pattern(script, attr):
+    return getattr(_script(script), attr, None)
+
+
+# ------------------------------------------------- redaction and the cap ----
+
+# The most text one string field keeps; the rest is cut and the cut
+# recorded in `data.truncated` ({field path: original length}).
+MAX_TEXT = 200_000
+REDACTED = "[REDACTED]"
+
+
+def _scrub(value, path, key_re, cuts, counts):
+    if isinstance(value, str):
+        if key_re is not None:
+            value, n = key_re.subn(REDACTED, value)
+            counts[0] += n
+        if len(value) > MAX_TEXT:
+            cuts[path] = len(value)
+            value = value[:MAX_TEXT]
+        return value
+    if isinstance(value, dict):
+        return {k: _scrub(v, "%s.%s" % (path, k) if path else str(k),
+                          key_re, cuts, counts)
+                for k, v in value.items()}
+    if isinstance(value, list):
+        return [_scrub(v, "%s[%d]" % (path, i), key_re, cuts, counts)
+                for i, v in enumerate(value)]
+    return value
+
+
+def scrub(data):
+    """Redact Anthropic keys (the secret guard's own pattern, F14) and cap
+    every string at MAX_TEXT, before anything is written. Records what it
+    did in `data`: `redactions` (a count) and `truncated`, each only when
+    non-zero. Fails closed: without the guard's pattern nothing is
+    written."""
+    key_re = _pattern("gc-secret-guard", "KEY")
+    if key_re is None:
+        raise EventError("the secret guard's key pattern could not be "
+                         "loaded, so nothing can be redacted — not written")
+    cuts, counts = {}, [0]
+    out = _scrub(data, "", key_re, cuts, counts)
+    if counts[0]:
+        out["redactions"] = counts[0]
+    if cuts:
+        out["truncated"] = cuts
+    return out
+
+
+# ------------------------------------------------------------ the launch ----
+
+class LaunchEvents:
+    """One launch's own event file, named by an id gc makes here — never
+    the provider's session id, which Codex reports only after it starts
+    and Claude changes on an in-container resume (D12); that id is a
+    field. Stage and round are stamped as they stood at launch, because a
+    round can close while its session runs; phase is read fresh for each
+    event (the gate can open mid-session).
+
+    Failures never raise: each is a line in `log` (the launcher's
+    `.gc/launches.log`) and `failures` counts them, so the launcher can say
+    how many were lost once the TUI has handed the terminal back."""
+
+    def __init__(self, root, task_dir, state, stage, provider, *, log,
+                 opening_prompt=None):
+        self.root, self.task_dir, self.provider = root, task_dir, provider
+        self.id = new_id()
+        self.stage, self.state, self.log = stage, state, log
+        self.opening_prompt = opening_prompt
+        self.failures = 0
+        try:
+            self.round = (state.get("round")
+                          if state.get("stage") == stage
+                          and gclib.has_open_round(state) else None)
+        except Exception:
+            self.round = None
+
+    def phase(self):
+        """A fact, not a judgement (D2): `patch` in a patch session, `gate`
+        once the launch's round has a gate.md, otherwise `pre-gate`."""
+        if self.stage == "patch":
+            return "patch"
+        if self.round is None:
+            return None
+        try:
+            rd = gclib.round_dir(self.task_dir, self.stage, self.round,
+                                 self.state)
+            return "gate" if (rd / "gate.md").exists() else "pre-gate"
+        except Exception:
+            return None
+
+    def note_failure(self, what, err):
+        self.failures += 1
+        try:
+            _append_line(Path(self.log), "%s event-log launch=%s %s not "
+                         "recorded — %s\n" % (_at(), self.id, what,
+                                              str(err).replace("\n", " ")[:500]))
+        except Exception:
+            pass
+
+    def emit(self, etype, data, actor):
+        try:
+            return emit(self.root, self.task_dir, etype, data, actor=actor,
+                        stage=self.stage, round=self.round,
+                        phase=self.phase(), session=self.id)
+        except Exception as e:  # noqa: BLE001 — never in the way
+            self.note_failure(etype, e)
+            return None
+
+    def started(self, **data):
+        return self.emit("session_started",
+                         dict(provider=self.provider, **data), "keystroke")
+
+    def ended(self, **data):
+        return self.emit("session_ended",
+                         dict(provider=self.provider, **data), "keystroke")
+
+
+# --------------------------------------------------------- the collector ----
+
+SOCKET_NAME = "sock"
+# Where the launcher mounts the socket's directory, read-only. The hooks
+# in settings.json test for the socket there and exit before starting
+# Python when it is absent (a host session; a launch whose collector did
+# not start). `bin/gc-event` carries the same path as its default.
+SOCKET_DIR_IN_CONTAINER = "/run/event-log"
+MAX_MESSAGE = 4 * 1024 * 1024
+CONN_DEADLINE = 3.0
+# The collector keeps state keyed by values a sender chooses (message ids,
+# agent ids). Each key is cut to MAX_KEY characters and each table holds
+# at most MAX_KEPT keys, oldest dropped — so a session cannot grow the
+# launcher's memory until it is the process the system kills.
+MAX_KEY = 200
+MAX_KEPT = 100_000
+_SLASH = re.compile(r"^\s*/([A-Za-z0-9][\w:.-]*)(?=\s|$)")
+_TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens",
+               "cache_creation_input_tokens")
+
+
+def _command(text):
+    """The slash command a prompt starts with, by name, else None."""
+    m = _SLASH.match(text or "")
+    return m.group(1) if m else None
+
+
+def _key(value):
+    return str(value)[:MAX_KEY]
+
+
+def _keep(table, key, value=True):
+    """Insert into a dict used as a bounded, insertion-ordered table."""
+    table[key] = value
+    while len(table) > MAX_KEPT:
+        del table[next(iter(table))]
+
+
+def sum_usage(usage_by_message, seen=None):
+    """Tokens over model requests, each counted once by message id (F16:
+    several transcript lines share one id and its usage). With `seen`,
+    ids already counted in an earlier turn are skipped and new ones added
+    — so a request whose record was not yet flushed at one Stop is counted
+    at the next (Assumption 2)."""
+    total = dict.fromkeys(_TOKEN_KEYS, 0)
+    total["requests"] = 0
+    for mid, u in (usage_by_message or {}).items():
+        if seen is not None:
+            mid = _key(mid)
+            if mid in seen:
+                continue
+            _keep(seen, mid)
+        if not isinstance(u, dict):
+            continue
+        total["requests"] += 1
+        for k in _TOKEN_KEYS:
+            v = u.get(k)
+            if isinstance(v, int):
+                total[k] += v
+    return total
+
+
+class Collector:
+    """The host end of the session socket. One reader thread accepts one
+    connection at a time — so events are stamped and counted in arrival
+    order — reads one JSON object, stamps and writes it. It never prints:
+    the TUI owns the terminal, so every failure goes to the launch's log
+    (`LaunchEvents.note_failure`)."""
+
+    def __init__(self, launch, sock_dir):
+        self.launch = launch
+        self.path = Path(sock_dir) / SOCKET_NAME
+        self.replies = 0
+        self._opening_seen = False
+        self._usage_seen = {}
+        self._turns = 0
+        self._agent_started = {}
+        self._sock = None
+        self._thread = None
+        self._stop = threading.Event()
+        # Connections accepted: zero after a session means the container
+        # never reached the socket, which the launcher says (criterion 13).
+        self.connections = 0
+
+    def start(self):
+        """Bind and start the reader thread; raises EventError when the
+        socket cannot be made — the launcher then runs without it."""
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            # No chmod: the directory is the launch's private temp dir (0o700).
+            s.bind(str(self.path))
+            s.listen(16)
+            s.settimeout(0.2)
+        except OSError as e:
+            raise EventError("could not open the event socket at %s: %s"
+                             % (self.path, e))
+        self._sock = s
+        self._thread = threading.Thread(target=self._serve, daemon=True,
+                                        name="gc-event-collector")
+        self._thread.start()
+
+    def stop(self, timeout=5.0):
+        """Drain what is already queued, then close. Called after the
+        container has exited, so no hook is still sending."""
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+
+    def _serve(self):
+        while True:
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                if self._stop.is_set():
+                    return
+                continue
+            except OSError as e:
+                self.launch.note_failure("collector", e)
+                return
+            self.connections += 1
+            try:
+                raw = self._read(conn)
+                if raw is not None:
+                    self.handle(raw)
+            except Exception as e:  # noqa: BLE001 — never in the way
+                self.launch.note_failure("session event", e)
+            finally:
+                conn.close()
+
+    def _read(self, conn):
+        """One message, within CONN_DEADLINE in all — a sender that trickles
+        bytes cannot hold the one reader thread."""
+        chunks, size = [], 0
+        deadline = time.monotonic() + CONN_DEADLINE
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise EventError("message not complete within %.0fs — dropped"
+                                 % CONN_DEADLINE)
+            conn.settimeout(left)
+            b = conn.recv(65536)
+            if not b:
+                break
+            size += len(b)
+            if size > MAX_MESSAGE:
+                raise EventError("message over %d bytes — dropped"
+                                 % MAX_MESSAGE)
+            chunks.append(b)
+        return b"".join(chunks) if chunks else None
+
+    def handle(self, raw):
+        """One message from a sender -> one event, or a refusal in the
+        log. The sender supplies the type and its payload fields; the
+        envelope, `replies` and the prompt flags are the collector's."""
+        msg = json.loads(raw.decode("utf-8"))
+        if not isinstance(msg, dict):
+            raise EventError("message is not a JSON object")
+        etype = msg.get("type")
+        if etype not in SENDER_TYPES:
+            raise EventError("%r is not a type a session may send" % (etype,))
+        data = dict(msg.get("data") or {})
+        getattr(self, "_on_" + etype, lambda d: None)(data)
+        data["replies"] = self.replies
+        spec = EVENT_TYPES[etype]
+        return self.launch.emit(etype, scrub(data), spec["actors"][0])
+
+    # Per-type stamping: facts the host holds, never the sender's word.
+
+    def _on_prompt_submitted(self, data):
+        text = data.get("text") if isinstance(data.get("text"), str) else ""
+        injected = _pattern("gc-ctx-guard", "INJECTED")
+        # .match, as gc-ctx-guard asks it: the wrapper opens the prompt;
+        # a pasted transcript that merely contains one is the operator's.
+        machine = bool(injected is not None and injected.match(text))
+        opening = (not self._opening_seen
+                   and self.launch.opening_prompt is not None
+                   and text.strip() == self.launch.opening_prompt.strip())
+        if opening:
+            self._opening_seen = True
+        command = _command(text)
+        counted = not (machine or opening or command == "afk")
+        if counted:
+            self.replies += 1
+        data.update(command=command, machine_fired=machine,
+                    launcher_opening=opening, counted=counted)
+
+    def _on_agent_turn_ended(self, data):
+        before = data.pop("usage_before", None) or {}
+        usage = dict(before) if self._turns else {}
+        usage.update(data.pop("usage_by_message", None) or {})
+        self._turns += 1
+        data["tokens"] = sum_usage(usage, self._usage_seen)
+
+    def _on_subagent_started(self, data):
+        _keep(self._agent_started, _key(data.get("agent_id")),
+              time.monotonic())
+
+    def _on_subagent_ended(self, data):
+        t0 = self._agent_started.pop(_key(data.get("agent_id")), None)
+        data["duration_s"] = (round(time.monotonic() - t0, 1)
+                              if t0 is not None else None)
+        data["tokens"] = sum_usage(data.pop("usage_by_message", None))

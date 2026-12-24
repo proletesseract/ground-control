@@ -3480,6 +3480,9 @@ def run(tmp):
         bind_spec(ref2r, ro=True),
         "type=bind,source=<per-launch-creds-dir>,target=/run/gc,readonly",
         "type=volume,source=gc-claude-config,target=/home/node/.claude",
+        # GC2-001: the event collector's socket directory, read-only.
+        "type=bind,source=<per-launch-creds-dir>/events,"
+        "target=/run/event-log,readonly",
     } | git_ro
     check("mount set is EXACTLY the fixed shape (AC1)",
           set(flag_vals(argv, "--mount")) == expected,
@@ -19108,6 +19111,13 @@ def run_event_log(tmp, root, gc_tty, src_repo, github, rt_round, s2_ready,
                                    actor="keystroke", session="tracked-0001"))
     check("the writer refuses a TRACKED file under the ignored directory",
           msg is not None and "not git-ignored" in msg, str(msg))
+    # Asked again, refused again. Mutation: caching a path before git
+    # answered (the second ask would pass the cache).
+    msg = _refusal(lambda: ev.emit(wr, wtask, "session_started",
+                                   dict.fromkeys(ev.EVENT_TYPES["session_started"]["data"]),
+                                   actor="keystroke", session="tracked-0001"))
+    check("a refused path is refused again, never cached as allowed",
+          msg is not None and "not git-ignored" in msg, str(msg))
 
     # Table refusals, each by its own message. Mutation: dropping the
     # matching branch of `_validate`.
@@ -19560,11 +19570,695 @@ def run_event_log(tmp, root, gc_tty, src_repo, github, rt_round, s2_ready,
     shutil.rmtree(ltasks / "EV-LF/events")
     (ltasks / "EV-LF/events").write_text("not a directory\n")
     r = gc_tty(root, "launch", "EV-LF", "plan", *lmode, env=lenv)
-    # Mutation: emit instead of emit_quietly in _LaunchEvents._emit.
-    check("a launch whose events cannot be written still runs and exits 0",
+    # Mutation: LaunchEvents.emit letting the EventError escape. The
+    # failures go to the launch log, and one line says so once the TUI has
+    # handed the terminal back (it owns the terminal while it runs).
+    lf_log = (root / ".gc/launches.log").read_text()
+    check("a launch whose events cannot be written still runs and exits 0, "
+          "and says once how many were lost",
           r.returncode == 0
-          and r.stderr.count("gc: event log: session_") == 2
-          and "Traceback" not in r.stderr, r.stderr[-500:])
+          and r.stderr.count("event log: 2 event(s) not recorded this "
+                             "launch") == 1
+          and "Traceback" not in r.stderr
+          and "session_started not recorded" in lf_log
+          and "session_ended not recorded" in lf_log, r.stderr[-500:])
+
+    print("\n== GC2-001: the collector and the session events ==")
+    # A docker stub that plays the container: on `run` it finds the mount
+    # whose target is the socket directory, points the sender at the HOST
+    # side of it (GC_EVENT_SOCKET, the sender's test override of its fixed
+    # in-container path), and runs the real bin/gc-event for each scripted
+    # hook payload in $GC_EV_SCRIPT, in order — only when the socket is
+    # there, as the settings.json guard does. So a check here drives the
+    # launcher's real collector through the real sender.
+    estub = tmp / "ev-stub-sender"
+    estub.mkdir()
+    (estub / "docker").write_text(r'''#!/usr/bin/env python3
+import json, os, subprocess, sys
+a = sys.argv[1:]
+if "inspect" in a:
+    if any("claude-code-version" in x for x in a):
+        print("2.1.358")
+    sys.exit(0)
+if not a or a[0] != "run":
+    sys.exit(0)
+src = None
+for i, x in enumerate(a):
+    if x == "--mount" and "target=%s," % os.environ["GC_EV_SOCKDIR"] in a[i + 1] + ",":
+        src = [p[7:] for p in a[i + 1].split(",") if p.startswith("source=")][0]
+host_sock = os.path.join(src, os.environ["GC_EV_SOCKNAME"]) if src else None
+rec = {"mount": src, "socket": bool(host_sock and os.path.exists(host_sock)),
+       "readonly": any(
+    x.startswith("type=bind,source=%s,target=" % src) and x.endswith(",readonly")
+    for x in a) if src else None}
+open(os.environ["GC_EV_ARGV"], "w").write(json.dumps(rec))
+script = os.environ.get("GC_EV_SCRIPT")
+if script and rec["socket"]:
+    for etype, payload, pause in json.load(open(script)):
+        if pause:
+            open(pause, "w").write("# gate\n")
+        subprocess.run([os.environ["GC_EV_SENDER"], etype],
+                       input=json.dumps(payload), text=True,
+                       env=dict(os.environ, GC_EVENT_SOCKET=host_sock))
+sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
+''')
+    (estub / "docker").chmod(0o755)
+    argv_rec = tmp / "ev-argv.json"
+    senv = dict(lenv, PATH="%s:%s" % (estub, os.environ.get("PATH", "")),
+                GC_EV_SOCKDIR=ev.SOCKET_DIR_IN_CONTAINER,
+                GC_EV_SOCKNAME=ev.SOCKET_NAME,
+                CLAUDE_CODE_AUTO_COMPACT_WINDOW="150000",
+                GC_EV_ARGV=str(argv_rec),
+                GC_EV_SENDER=str(root / "bin" / "gc-event"))
+
+    def transcript(path, recs):
+        path.write_text("".join(json.dumps(r) + "\n" for r in recs))
+        return str(path)
+
+    def asst(mid, text=None, usage=None, model="claude-test", effort="high",
+             tool=False):
+        content = ([{"type": "text", "text": text}] if text else []) \
+            + ([{"type": "tool_use", "id": "tu", "name": "Bash",
+                 "input": {}}] if tool else [])
+        return {"type": "assistant", "effort": effort, "version": "9.9.9",
+                "message": {"id": mid, "model": model, "content": content,
+                            "usage": usage or {"input_tokens": 1,
+                                               "output_tokens": 1}}}
+
+    def user(text):
+        return {"type": "user", "promptId": "p-" + text[:4],
+                "origin": {"kind": "human"}, "message": {"content": text}}
+
+    def session_events(slug):
+        out = {}
+        for e in ev.load_events(ltasks / slug):
+            if e.get("session"):
+                out.setdefault(e["session"], []).append(e)
+        return out
+
+    gc(root, "new", "evproj", "EV-S1")
+    rd_s1 = ltasks / "EV-S1/stages/01-plan/rounds/r1"
+    main_t = tmp / "ev-main.jsonl"
+    sub_t = tmp / "ev-sub.jsonl"
+    transcript(sub_t, [
+        {"type": "user", "message": {"content": "brief"}},
+        asst("sm1", "looking", {"input_tokens": 7, "output_tokens": 2}),
+        asst("sm1", None, {"input_tokens": 7, "output_tokens": 2}, tool=True),
+        asst("sm2", "REPORT: done", {"input_tokens": 9, "output_tokens": 4}),
+    ])
+    transcript(main_t, [
+        # An earlier compaction: the compaction event reads its counts.
+        {"type": "system", "subtype": "compact_boundary",
+         "compactMetadata": {"preTokens": 900, "postTokens": 50,
+                             "trigger": "auto"}},
+        user("why is the sky blue"),
+        asst("m1", "Looking into it.", {"input_tokens": 10,
+                                        "output_tokens": 5,
+                                        "cache_read_input_tokens": 100}),
+        # Same request id on a second line (a tool_use block): counted once.
+        asst("m1", None, {"input_tokens": 10, "output_tokens": 5,
+                          "cache_read_input_tokens": 100}, tool=True),
+        # A skill loaded mid-turn: its expansion is an isMeta user record,
+        # part of the turn (F24).
+        {"type": "user", "isMeta": True, "message": {"content": [
+            {"type": "text", "text": "Base directory for this skill"}]}},
+        {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "tu", "content": "x"}]}},
+        {"type": "attachment", "attachment": {
+            "type": "queued_command", "prompt": "also check the sea",
+            "origin": {"kind": "human"}}},
+        # The same message once delivered into the running turn (F24): part
+        # of this turn, never the start of a new one, and recorded once.
+        {"type": "user", "promptSource": "queued", "origin": {"kind": "human"},
+         "message": {"content": "also check the sea"}},
+        asst("m2", "Rayleigh scattering.", {"input_tokens": 20,
+                                            "output_tokens": 7,
+                                            "cache_creation_input_tokens": 3},
+             effort="max"),
+    ])
+    sid = "11111111-2222-3333-4444-555555555555"
+    script = [
+        ["prompt_submitted", {"session_id": sid, "prompt": "/gc-plan EV-S1",
+                              "prompt_id": "p0"}, None],
+        ["prompt_submitted", {"session_id": sid, "prompt": "why is the sky "
+                              "blue sk-ant-api03-" + "k" * 30,
+                              "prompt_id": "p1"}, None],
+        ["tool_called", {"session_id": sid, "tool_name": "Bash",
+                         "tool_input": {"command": "secret-ish"},
+                         "tool_response": {"stdout": "x" * 50},
+                         "tool_use_id": "tu"}, None],
+        ["tool_called", {"session_id": sid, "tool_name": "Read",
+                         "hook_event_name": "PostToolUseFailure",
+                         "tool_input": {}, "error": "nope", "agent_id": "ag1",
+                         "tool_use_id": "tu2"}, None],
+        ["subagent_started", {"session_id": sid, "agent_id": "ag1",
+                              "agent_type": "explorer"}, None],
+        ["subagent_ended", {"session_id": sid, "agent_id": "ag1",
+                            "agent_type": "explorer",
+                            "agent_transcript_path": str(sub_t)}, None],
+        ["prompt_submitted", {"session_id": sid, "prompt":
+                              "<task-notification>done</task-notification>"},
+         None],
+        ["agent_turn_ended", {"session_id": sid,
+                              "transcript_path": str(main_t),
+                              "cwd": str(root), "context_window": {
+                                  "context_window_size": 200000}}, None],
+        # The gate opens mid-session: later events read phase fresh.
+        ["notification", {"session_id": sid, "message": "waiting",
+                          "notification_type": "idle_prompt"},
+         str(rd_s1 / "gate.md")],
+        ["prompt_submitted", {"session_id": sid, "prompt": "/afk"}, None],
+        ["context_compacted", {"session_id": sid, "transcript_path":
+                               str(main_t), "trigger": "manual"}, None],
+        ["prompt_submitted", {"session_id": sid, "prompt": "ok go"}, None],
+    ]
+    (tmp / "ev-script.json").write_text(json.dumps(script))
+    r = gc_tty(root, "launch", "EV-S1", "plan", *lmode,
+               env=dict(senv, GC_EV_SCRIPT=str(tmp / "ev-script.json")))
+    s1 = list(session_events("EV-S1").values())
+    s1 = s1[0] if len(s1) == 1 else []
+    types = [e["type"] for e in s1]
+    by = {}
+    for e in s1:
+        by.setdefault(e["type"], []).append(e)
+    # Mutation: no Collector (or no socket mount / env) in cmd_launch.
+    check("a launch's hooks reach its own event file through the collector, "
+          "between session_started and session_ended",
+          r.returncode == 0 and types[:1] == ["session_started"]
+          and types[-1:] == ["session_ended"]
+          and len(types) == len(script) + 2, r.stderr[-400:] + str(types))
+    # Mutation: printing the no-reach line on every launch.
+    check("a launch whose hooks reached the socket says nothing about it",
+          "no session event reached the log" not in r.stderr, r.stderr[-300:])
+    check("every session type arrives through the real sender",
+          set(ev.SENDER_TYPES) <= set(types),
+          "missing: %s" % sorted(set(ev.SENDER_TYPES) - set(types)))
+    ro = json.loads(argv_rec.read_text()) if argv_rec.exists() else {}
+    # Mutation: readonly=False on the socket mount.
+    check("the socket directory is mounted read-only, with the socket in it",
+          ro.get("readonly") is True and ro.get("socket") is True, str(ro))
+    if s1 and len(types) == len(script) + 2:
+        sess = [e for e in s1 if e["type"] in ev.SENDER_TYPES]
+        # Mutation: stamping session from the payload's session_id.
+        check("session events carry the launch id, the launch's stage and "
+              "round, and the provider's id in data",
+              all(e["session"] == s1[0]["session"] and e["stage"] == "plan"
+                  and e["round"] == 1
+                  and e["data"]["provider_session_id"] == sid for e in sess),
+              str(sess[0])[:300])
+        check("prompts are actor prompt_hook, everything else from the "
+              "session is actor agent",
+              all(e["actor"] == ("prompt_hook" if e["type"] ==
+                                 "prompt_submitted" else "agent")
+                  for e in sess), str([(e["type"], e["actor"]) for e in sess]))
+        p = by["prompt_submitted"]
+        # Mutation: counting every prompt / dropping one exclusion.
+        check("the reply count skips the launcher's opening prompt, a "
+              "machine-fired prompt and /afk, and counts the rest",
+              [e["data"]["replies"] for e in p] == [0, 1, 1, 1, 2]
+              and [e["data"]["counted"] for e in p]
+              == [False, True, False, False, True]
+              and p[0]["data"]["launcher_opening"] is True
+              and p[2]["data"]["machine_fired"] is True
+              and p[3]["data"]["command"] == "afk"
+              and p[0]["data"]["command"] == "gc-plan"
+              # Mutation: the sender dropping provider_data (D13).
+              and p[1]["data"]["provider_data"]["prompt_id"] == "p1",
+              str([e["data"] for e in p])[:600])
+        check("every session event carries the reply count as it stood",
+              [e["data"]["replies"] for e in sess]
+              == [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2],
+              str([e["data"]["replies"] for e in sess]))
+        # Mutation: deleting the scrub() call in Collector.handle.
+        check("a key in a prompt is redacted before it is written",
+              "sk-ant-" not in (ltasks / ("EV-S1/events/%s.jsonl"
+                                           % s1[0]["session"])).read_text()
+              and "[REDACTED]" in p[1]["data"]["text"]
+              and p[1]["data"].get("redactions") == 1, p[1]["data"]["text"])
+        t = by["agent_turn_ended"][0]["data"]
+        # Mutation: taking only the last text block; treating the queued
+        # or the isMeta user record as a prompt (the turn would start after
+        # it); recording the queued message once per record.
+        check("an agent turn carries ALL the text it showed since the prompt, "
+              "and the message queued mid-turn, once",
+              t["text"] == "Looking into it.\n\nRayleigh scattering."
+              and t["partial"] is False
+              and t["queued"] == [{"text": "also check the sea",
+                                   "origin": "human"}], str(t)[:500])
+        # Mutation: summing every transcript line's usage (m1 twice).
+        check("an agent turn's tokens count each model request once",
+              t["tokens"] == {"input_tokens": 30, "output_tokens": 12,
+                              "cache_read_input_tokens": 100,
+                              "cache_creation_input_tokens": 3,
+                              "requests": 2}, str(t["tokens"]))
+        check("an agent turn carries model, effort and harness version from "
+              "the transcript, and the context in use at its end",
+              t["model"] == "claude-test" and t["effort"] == "max"
+              and t["harness_version"] == "9.9.9"
+              and t["context_tokens"] == 23
+              # Mutation: nulling either in gc-event's turn() (the window
+              # comes through gc-ctx-guard's effective_window, F13).
+              and t["context_limit"] == 200000
+              and t["compact_window"] == 150000, str(t)[:500])
+        tc = by["tool_called"]
+        check("a tool call is one line: name, ok, result size, never content",
+              tc[0]["data"]["tool"] == "Bash" and tc[0]["data"]["ok"] is True
+              and tc[0]["data"]["result_bytes"] == len(json.dumps(
+                  {"stdout": "x" * 50}))
+              and "secret-ish" not in json.dumps(tc)
+              and tc[1]["data"]["ok"] is False
+              and tc[1]["data"]["agent_id"] == "ag1", str(tc)[:400])
+        sa = by["subagent_ended"][0]["data"]
+        check("a sub-agent's end carries role, duration, its final report and "
+              "its token total",
+              by["subagent_started"][0]["data"]["role"] == "explorer"
+              and sa["role"] == "explorer" and sa["text"] == "REPORT: done"
+              and isinstance(sa["duration_s"], (int, float))
+              and sa["tokens"]["requests"] == 2
+              and sa["tokens"]["input_tokens"] == 16, str(sa))
+        # Mutation: phase computed once at launch.
+        check("phase is read for each event: pre-gate, then gate once gate.md "
+              "exists",
+              by["agent_turn_ended"][0]["phase"] == "pre-gate"
+              and by["notification"][0]["phase"] == "gate"
+              and s1[-1]["phase"] == "gate",
+              str([(e["type"], e["phase"]) for e in s1]))
+        check("session_started records the image's build-time harness version",
+              s1[0]["data"]["image_harness_version"] == "2.1.358",
+              str(s1[0]["data"]))
+        # Mutation: pre/post tokens not read from the compact_boundary.
+        check("the compaction event carries its trigger, its token counts "
+              "and an owner field",
+              by["context_compacted"][0]["data"]["trigger"] == "manual"
+              and by["context_compacted"][0]["data"]["pre_tokens"] == 900
+              and by["context_compacted"][0]["data"]["post_tokens"] == 50
+              and by["context_compacted"][0]["data"]["agent_id"] is None
+              and by["notification"][0]["data"]["kind"] == "idle_prompt",
+              str(by["context_compacted"][0]["data"]))
+
+    # A resumed launch passes no opening prompt: the same text is then the
+    # operator's, and counts. Mutation: opening_prompt set on a resume.
+    (tmp / "ev-script2.json").write_text(json.dumps([
+        ["prompt_submitted", {"session_id": "x", "prompt": "/gc-plan EV-S1"},
+         None]]))
+    before = set(session_events("EV-S1"))
+    r = gc_tty(root, "launch", "EV-S1", "plan", "--resume", *lmode,
+               env=dict(senv, GC_EV_SCRIPT=str(tmp / "ev-script2.json")))
+    rs = [v for k, v in session_events("EV-S1").items() if k not in before]
+    rp = [e for e in (rs[0] if len(rs) == 1 else [])
+          if e["type"] == "prompt_submitted"]
+    check("on a resumed launch no prompt is the launcher's opening one",
+          r.returncode == 0 and len(rp) == 1
+          and rp[0]["data"]["launcher_opening"] is False
+          and rp[0]["data"]["replies"] == 1, r.stderr[-300:] + str(rp)[:300])
+
+    # F17: the host pre-creates round.md on a rework; phase still pre-gate.
+    gc(root, "new", "evproj", "EV-S2")
+    rd_s2 = ltasks / "EV-S2/stages/01-plan/rounds/r1"
+    (rd_s2 / "round.md").write_text("# plan — round 1\n\nWork.\n")
+    (rd_s2 / "handoff.md").write_text(
+        "## Handoff\n\nRedo the options with the operator's two new "
+        "constraints, then bring the plan back to the gate.\n")
+    rw = gc(root, "round", "close", "EV-S2", "--verdict", "rework", "--note",
+            "again")
+    (tmp / "ev-script3.json").write_text(json.dumps([
+        ["prompt_submitted", {"session_id": "y", "prompt": "hi"}, None]]))
+    r = gc_tty(root, "launch", "EV-S2", "plan", *lmode,
+               env=dict(senv, GC_EV_SCRIPT=str(tmp / "ev-script3.json")))
+    s2e = [e for v in session_events("EV-S2").values() for e in v
+           if e["type"] == "prompt_submitted"]
+    check("a reworked round whose round.md the host made first stamps "
+          "pre-gate (F17)",
+          rw.returncode == 0
+          and (ltasks / "EV-S2/stages/01-plan/rounds/r2/round.md").is_file()
+          and r.returncode == 0 and len(s2e) == 1 and s2e[0]["round"] == 2
+          and s2e[0]["phase"] == "pre-gate",
+          rw.stderr[-300:] + r.stderr[-300:] + str(s2e)[:300])
+
+    # Criterion 13: a socket that cannot be opened switches session events
+    # off with one line, before the TUI; the launch still runs, and the
+    # hooks are not told a socket exists. A TMPDIR too long for a Unix
+    # socket path provokes it.
+    longtmp = tmp / ("t" * 90)
+    longtmp.mkdir()
+    gc(root, "new", "evproj", "EV-S3")
+    r = gc_tty(root, "launch", "EV-S3", "plan", *lmode,
+               env=dict(senv, TMPDIR=str(longtmp),
+                        GC_EV_SCRIPT=str(tmp / "ev-script3.json")))
+    ro3 = json.loads(argv_rec.read_text())
+    s3 = [e["type"] for v in session_events("EV-S3").values() for e in v]
+    # Mutation: letting Collector.start's EventError escape (traceback).
+    check("a collector that cannot start turns session events off with one "
+          "line and the launch still runs",
+          r.returncode == 0 and "Traceback" not in r.stderr
+          and r.stderr.count("session events are off for this launch") == 1
+          and ro3.get("socket") is False
+          and s3 == ["session_started", "session_ended"],
+          r.stderr[-500:] + str(ro3) + str(s3))
+
+    # The collector, driven directly: the envelope and the count are the
+    # host's, never the sender's; a type a session may not send is refused.
+    import socket as _socket
+    import tempfile as _tf
+    ctask = ltasks / "EV-S1"
+    cst = yaml.safe_load((ctask / "state.yaml").read_text())
+    clog = tmp / "ev-collector.log"
+    le = ev.LaunchEvents(root, ctask, cst, "plan", "claude", log=clog)
+    cdir = Path(_tf.mkdtemp(prefix="gcev-"))
+    col = ev.Collector(le, cdir)
+    col.start()
+
+    def raw_send(obj):
+        s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        s.connect(str(cdir / ev.SOCKET_NAME))
+        s.sendall(obj if isinstance(obj, bytes) else json.dumps(obj).encode())
+        s.close()
+
+    raw_send({"type": "notification", "data": {
+        "provider_session_id": "z", "kind": "k", "message": "m",
+        "replies": 99}, "stage": "review", "session": "forged-0001"})
+    # A pasted path is not a slash command. Mutation: unanchored _SLASH.
+    check("a prompt starting with a path names no slash command",
+          ev._command("/home/craig/x is broken") is None
+          and ev._command("/afk") == "afk"
+          and ev._command("/gc-plan T-1") == "gc-plan")
+    raw_send({"type": "transition", "data": {"kind": "round_opened"}})
+    # Complete, so only the sender-type gate can refuse it.
+    raw_send({"type": "session_ended", "data": dict.fromkeys(
+        ev.EVENT_TYPES["session_ended"]["data"], 1)})
+    raw_send({"type": "made_up", "data": {}})
+    raw_send(b"not json")
+    raw_send({"type": "prompt_submitted", "data": {
+        "provider_session_id": "z", "text": "y" * (ev.MAX_TEXT + 10)}})
+    import time as _time
+    _time.sleep(0.5)
+    col.stop()
+    mine = session_events("EV-S1").get(le.id, [])
+    logtxt = clog.read_text() if clog.exists() else ""
+    # Mutation: honouring data.replies / a top-level stage or session.
+    check("the collector stamps the envelope and the reply count itself, "
+          "whatever the sender says",
+          len(mine) == 2 and mine[0]["data"]["replies"] == 0
+          and mine[0]["stage"] == "plan" and mine[0]["session"] == le.id,
+          str(mine)[:400])
+    # Mutation: SENDER_TYPES = every declared type.
+    check("a session cannot send a host type, an undeclared type or a "
+          "broken line; each refusal is a line in the launch log",
+          [e["type"] for e in mine] == ["notification", "prompt_submitted"]
+          and logtxt.count("not recorded") == 4
+          and logtxt.count("is not a type a session may send") == 3
+          and "'session_ended'" in logtxt
+          and "transition" in logtxt and "made_up" in logtxt
+          and le.failures == 4, logtxt[-600:])
+    if len(mine) == 2:
+        pd = mine[1]["data"]
+        # Mutation: dropping the MAX_TEXT cut.
+        check("an over-long text is cut and the cut recorded",
+              len(pd["text"]) == ev.MAX_TEXT
+              and pd.get("truncated") == {"text": ev.MAX_TEXT + 10},
+              str(pd.get("truncated")))
+
+    # The prompt flags, directly. Mutation: INJECTED.search (a prompt that
+    # merely quotes the wrapper is the operator's); the opening prompt
+    # matched every time (only the first is the launcher's).
+    le5 = ev.LaunchEvents(root, ctask, cst, "plan", "claude", log=clog,
+                          opening_prompt="/gc-plan EV-S1")
+    col5 = ev.Collector(le5, Path(_tf.mkdtemp(prefix="gcev-")))
+    for txt in ("/gc-plan EV-S1", "/gc-plan EV-S1",
+                "see this: <task-notification>x</task-notification>"):
+        col5.handle(json.dumps({"type": "prompt_submitted", "data": {
+            "provider_session_id": "z", "text": txt}}).encode())
+    p5 = [e["data"] for e in session_events("EV-S1").get(le5.id, [])]
+    check("only the first opening prompt is the launcher's, and a prompt "
+          "that merely quotes the machine wrapper is counted",
+          [(d["launcher_opening"], d["machine_fired"], d["counted"])
+           for d in p5] == [(True, False, False), (False, False, True),
+                            (False, False, True)], str(p5)[:400])
+
+    # Usage across Stops: a request first seen at the second Stop is counted
+    # there, none twice; and a launch's FIRST Stop never takes the turn
+    # before (a resumed conversation's earlier turn is the earlier launch's).
+    le2 = ev.LaunchEvents(root, ctask, cst, "plan", "claude", log=clog)
+    col2 = ev.Collector(le2, Path(_tf.mkdtemp(prefix="gcev-")))
+    u = lambda n: {"input_tokens": n, "output_tokens": 0}  # noqa: E731
+    col2.handle(json.dumps({"type": "agent_turn_ended", "data": dict(
+        dict.fromkeys(ev.EVENT_TYPES["agent_turn_ended"]["data"]),
+        usage_by_message={"a": u(1)}, usage_before={"old": u(100)})}).encode())
+    col2.handle(json.dumps({"type": "agent_turn_ended", "data": dict(
+        dict.fromkeys(ev.EVENT_TYPES["agent_turn_ended"]["data"]),
+        usage_by_message={"c": u(4)}, usage_before={"a": u(1), "b": u(2)})}
+    ).encode())
+    tk = [e["data"]["tokens"]["input_tokens"]
+          for e in session_events("EV-S1").get(le2.id, [])]
+    # Mutation: counting usage_before on the first Stop, or no seen-set.
+    check("each request's tokens are counted once across turns, and a "
+          "launch's first turn never takes the turn before it",
+          tk == [1, 6], str(tk))
+
+    # The sender never prints and never fails: no socket, a dead socket.
+    snd = str(root / "bin" / "gc-event")
+    # r1: the fixed in-container path, absent here.
+    r1 = sh(root, snd, "prompt_submitted", stdin='{"prompt":"x"}')
+    r2 = sh(root, snd, "prompt_submitted", stdin='{"prompt":"x"}',
+            env={"GC_EVENT_SOCKET": str(tmp / "no-such.sock")})
+    r3 = sh(root, snd, "agent_turn_ended", stdin="{not json",
+            env={"GC_EVENT_SOCKET": str(tmp / "no-such.sock")})
+    check("the sender prints nothing and exits 0 without a socket, with a "
+          "dead one, and on a broken payload",
+          all(x.returncode == 0 and not x.stdout and not x.stderr
+              for x in (r1, r2, r3)), str([(x.returncode, x.stdout,
+                                            x.stderr[-200:]) for x in (r1, r2, r3)]))
+
+    # Criterion 1 at a Stop: the harness writes the turn's last record only
+    # after its Stop hooks finish (F27), so the hook's copy is kept beside
+    # what the transcript held, and the turn is partial. Model and effort
+    # come from the payload when it carries them (documented since
+    # 2.1.345). Mutation: no hook_final; partial not set; model read only
+    # from the transcript (here its last record has none).
+    pt = tmp / "ev-partial.jsonl"
+    # The assistant record carries no model and no version; the prompt
+    # record carries the version (F24). Mutation: harness_version read
+    # only from the last assistant record.
+    transcript(pt, [dict(user("q"), version="8.8.8"),
+                    {k: v for k, v in asst("p1", "first part").items()
+                     if k != "version"} | {"message": {
+                         "id": "p1", "content": [{"type": "text",
+                                                  "text": "first part"}]}}])
+    le3 = ev.LaunchEvents(root, ctask, cst, "plan", "claude", log=clog)
+    cdir3 = Path(_tf.mkdtemp(prefix="gcev-"))
+    col3 = ev.Collector(le3, cdir3)
+    col3.start()
+    sh(root, snd, "agent_turn_ended", stdin=json.dumps({
+        "session_id": "s", "transcript_path": str(pt),
+        "last_assistant_message": "the unflushed end",
+        "model": "claude-from-payload", "effort": "xhigh"}),
+       env={"GC_EVENT_SOCKET": str(cdir3 / ev.SOCKET_NAME)})
+    col3.stop()
+    pe = [e["data"] for e in session_events("EV-S1").get(le3.id, [])]
+    check("a last message the transcript does not hold yet: partial, the "
+          "transcript's text and the hook's copy side by side; model and "
+          "effort from the payload",
+          len(pe) == 1 and pe[0]["text"] == "first part"
+          and pe[0]["hook_final"] == "the unflushed end"
+          and pe[0]["partial"] is True
+          and pe[0]["model"] == "claude-from-payload"
+          and pe[0]["effort"] == "xhigh"
+          and pe[0]["harness_version"] == "8.8.8", str(pe)[:400])
+
+    # Criterion 13: a socket no hook reached is said once after the
+    # session. Mutation: dropping the connections==0 line.
+    gc(root, "new", "evproj", "EV-S4")
+    r = gc_tty(root, "launch", "EV-S4", "plan", *lmode, env=senv)
+    check("a launch whose socket no hook reached says so once",
+          r.returncode == 0
+          and r.stderr.count("no session event reached the log") == 1,
+          r.stderr[-400:])
+
+    # A contained session can READ every event file (the instance mount)
+    # and flock(2) needs only a readable fd: a held lock must never hang a
+    # keystroke or the launcher. Mutation: a blocking LOCK_EX.
+    held = ltasks / "EV-S4/events/host.jsonl"
+    holder = subprocess.Popen(
+        [sys.executable, "-c",
+         "import fcntl, os, sys, time\n"
+         "fd = os.open(sys.argv[1], os.O_RDONLY)\n"
+         "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+         "print('locked', flush=True)\ntime.sleep(60)\n", str(held)],
+        stdout=subprocess.PIPE, text=True)
+    try:
+        holder.stdout.readline()
+        t0 = _time.monotonic()
+        msg = _refusal(lambda: ev.emit(root, ltasks / "EV-S4", "transition",
+                                       {"kind": "round_opened"},
+                                       actor="keystroke"))
+        waited = _time.monotonic() - t0
+        rc = gc(root, "override", "plan", "EV-S4", "--reason", "lock test")
+    finally:
+        holder.kill()
+        holder.wait()
+    check("a lock held through a read-only fd makes the write give up, "
+          "bounded, and the keystroke still succeeds",
+          msg is not None and "stayed locked" in msg
+          and waited < ev.LOCK_WAIT + 2
+          and rc.returncode == 0 and "stayed locked" in rc.stderr,
+          "%s %.1fs rc=%s %s" % (msg, waited, rc.returncode, rc.stderr[-300:]))
+
+    # The collector's own limits, on a fresh instance so the counts above
+    # stand.
+    le4 = ev.LaunchEvents(root, ctask, cst, "plan", "claude", log=clog)
+    cdir4 = Path(_tf.mkdtemp(prefix="gcev-"))
+    col4 = ev.Collector(le4, cdir4)
+    col4.start()
+
+    def raw_send4(obj, hold=False):
+        s4 = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        s4.connect(str(cdir4 / ev.SOCKET_NAME))
+        try:
+            s4.sendall(obj if isinstance(obj, bytes)
+                       else json.dumps(obj).encode())
+        except OSError:
+            pass
+        if hold:
+            return s4
+        s4.close()
+
+    note = {"type": "notification", "data": {
+        "provider_session_id": "z", "kind": "k", "message": "after"}}
+    # A sender that trickles a byte every half second never trips a
+    # per-recv timeout; only a total deadline frees the one reader thread.
+    # Mutation: a per-recv timeout without CONN_DEADLINE.
+    import threading as _thr
+    slow = raw_send4(b"{", hold=True)
+
+    def _trickle():
+        for _ in range(int((ev.CONN_DEADLINE + 4) / 0.5)):
+            _time.sleep(0.5)
+            try:
+                slow.sendall(b" ")
+            except OSError:
+                return
+    tr = _thr.Thread(target=_trickle, daemon=True)
+    tr.start()
+    t0 = _time.monotonic()
+    raw_send4(note)
+    got = []
+    while _time.monotonic() - t0 < ev.CONN_DEADLINE + 3 and not got:
+        _time.sleep(0.2)
+        got = list(session_events("EV-S1").get(le4.id, []))
+    slow.close()
+    tr.join(5)
+    check("a trickling sender is dropped at the deadline and the next event "
+          "still lands",
+          len(got) == 1 and got[0]["data"]["message"] == "after",
+          str(got)[:200])
+    # Mutation: no MAX_MESSAGE check (the whole message is read).
+    raw_send4(json.dumps({"type": "notification", "data": {
+        "provider_session_id": "z", "kind": "k",
+        "message": "m" * (ev.MAX_MESSAGE + 10)}}).encode())
+    # Fails closed: no key pattern, nothing written. Mutation: writing the
+    # text unredacted when the guard's pattern is missing.
+    saved = ev._scripts.get("gc-secret-guard")
+    ev._scripts["gc-secret-guard"] = None
+    try:
+        raw_send4({"type": "prompt_submitted", "data": {
+            "provider_session_id": "z",
+            "text": "sk-ant-api03-" + "q" * 30}})
+        col4.stop()  # drains what is queued, while the pattern is missing
+    finally:
+        ev._scripts["gc-secret-guard"] = saved
+    got4 = session_events("EV-S1").get(le4.id, [])
+    log4 = clog.read_text()
+    check("an over-size message is dropped, by name",
+          len(got4) == 1 and "message over %d bytes" % ev.MAX_MESSAGE
+          in log4, log4[-400:])
+    check("without the guard's key pattern nothing is written",
+          len(got4) == 1 and "could not be loaded" in log4
+          and "qqqqqqqqqq" not in (ltasks / ("EV-S1/events/%s.jsonl"
+                                              % le4.id)).read_text(),
+          log4[-400:])
+
+    # Where a turn starts is the harness's own end-of-turn records, not a
+    # guess from the user record that follows (F24): a sub-agent's
+    # hand-back (isMeta) and a message queued while the agent worked can
+    # each OPEN a turn. Mutation: starting turns at "prompt-like" user
+    # records (the earlier is_prompt) — both Stops below would re-send the
+    # closed turn's text.
+    def closed_then(opener, reply):
+        return [user("first question"),
+                asst("c1", "closed turn text", {"input_tokens": 50,
+                                                "output_tokens": 5}),
+                {"type": "system", "subtype": "stop_hook_summary"},
+                {"type": "system", "subtype": "turn_duration"},
+                opener,
+                asst("c2", reply, {"input_tokens": 7, "output_tokens": 1})]
+    handback = {"type": "user", "isMeta": True, "origin": {"kind": "peer"},
+                "message": {"content": "<agent-message from=\"x\">done"}}
+    queued_open = {"type": "user", "promptSource": "queued",
+                   "origin": {"kind": "human"},
+                   "message": {"content": "typed while you worked"}}
+    le6 = ev.LaunchEvents(root, ctask, cst, "plan", "claude", log=clog)
+    cdir6 = Path(_tf.mkdtemp(prefix="gcev-"))
+    col6 = ev.Collector(le6, cdir6)
+    col6.start()
+    for i, (opener, reply) in enumerate(((handback, "after the hand-back"),
+                                         (queued_open, "after the queued"))):
+        tp = transcript(tmp / ("ev-open%d.jsonl" % i),
+                        closed_then(opener, reply))
+        sh(root, snd, "agent_turn_ended", stdin=json.dumps({
+            "session_id": "s", "transcript_path": tp}),
+           env={"GC_EVENT_SOCKET": str(cdir6 / ev.SOCKET_NAME)})
+    col6.stop()
+    t6 = [e["data"] for e in session_events("EV-S1").get(le6.id, [])]
+    check("a turn opened by a hand-back or a queued message carries only "
+          "its own text, tokens and queued message",
+          len(t6) == 2
+          and [d["text"] for d in t6] == ["after the hand-back",
+                                          "after the queued"]
+          and t6[0]["tokens"]["input_tokens"] == 7
+          and t6[0]["queued"] == []
+          and t6[1]["queued"] == [{"text": "typed while you worked",
+                                   "origin": "human"}],
+          str(t6)[:500])
+
+    # Memory: the collector's tables are keyed by values a sender chooses;
+    # keys are cut and tables capped. Mutation: storing raw ids, no cap.
+    col7 = ev.Collector(le6, Path(_tf.mkdtemp(prefix="gcev-")))
+    old_kept = ev.MAX_KEPT
+    ev.MAX_KEPT = 5
+    try:
+        for i in range(12):
+            ev.sum_usage({"%03d" % i + "x" * 10_000: {"input_tokens": 1}},
+                         col7._usage_seen)
+            col7._on_subagent_started({"agent_id": "%03d" % i + "a" * 10_000})
+    finally:
+        ev.MAX_KEPT = old_kept
+    check("the collector's per-launch tables are bounded in keys and size",
+          len(col7._usage_seen) == 5 and len(col7._agent_started) == 5
+          and all(len(k) <= ev.MAX_KEY for k in col7._usage_seen)
+          and all(len(k) <= ev.MAX_KEY for k in col7._agent_started),
+          "%d %d" % (len(col7._usage_seen), len(col7._agent_started)))
+
+    # Criterion 8, wiring half: every session type is sent from each hook
+    # its table entry names, guarded on the socket the launcher mounts so a
+    # host session exits at once; the sender's default is the same path.
+    sj = json.loads((root / ".claude/settings.json").read_text())
+    sock_in = "%s/%s" % (ev.SOCKET_DIR_IN_CONTAINER, ev.SOCKET_NAME)
+    guard = "[ -S %s ] || exit 0;" % sock_in
+    unwired = []
+    for t in ev.SENDER_TYPES:
+        for hk in ev.EVENT_TYPES[t]["hooks"]:
+            cmds = [h.get("command", "") for grp in sj["hooks"].get(hk, [])
+                    for h in grp.get("hooks", [])]
+            if not any(c.startswith(guard)
+                       and c.endswith("bin/gc-event %s" % t) for c in cmds):
+                unwired.append((t, hk))
+    # Mutation: deleting any one gc-event entry from settings.json.
+    check("every session type has a gc-event entry on each of its hooks",
+          not unwired, str(unwired))
+    # Mutation: moving the mount target without the sender's default.
+    check("the sender's default socket is where the launcher mounts it",
+          'DEFAULT_SOCKET = "%s"' % sock_in
+          in (root / "bin/gc-event").read_text())
 
     # Criterion 8: every declared type and kind is emitted somewhere in
     # this matrix. A type added to the table with no emitting site (or
