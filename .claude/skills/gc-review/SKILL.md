@@ -90,8 +90,11 @@ reading the build's narrative of itself.
    planned before the line existed), ask whether the operator will try
    it, and record the answer in `## Try-out`; a decline is recorded as
    not applicable, with their reason.
-   Then ask whether anything needs discussing first (things noticed in
-   the diff, worries, scope questions), and STOP until the operator
+   Then invite what they bring to it — things noticed in the diff,
+   worries, scope questions — and separate any question you need answered
+   before the review runs from what the critics and the re-derivation
+   will bring back. End on the start card
+   (constitution, `## Rounds` step 6), and STOP until the operator
    answers. Your re-derivation stays yours — this pause collects their
    input, it does not adopt their conclusions.
 
@@ -365,7 +368,8 @@ lint or has no `handoff.md`, the same check `gc round close --verdict
 approve` runs — then create `gate.md` beside them in the same round
 directory — that freezes `round.md` (`handoff.md` stays writable) and
 opens the live gate log (their feedback verbatim; changes agreed there go into `handoff.md`, in
-place). Open with the queue, and raise the verdict LAST —
+place). Open with where the critique landed, as its own message, then
+the queue once the operator replies; raise the verdict LAST —
 after open findings, backlog candidates and retro proposals — because the
 close freezes the gate doc and the rework brief must already carry
 whatever the operator declined to defer (constitution, "Gate

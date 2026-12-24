@@ -26,9 +26,10 @@ sub-agents for research mid-conversation; keep the dialogue running.
    procedure. Where there is none, that is one line in the round doc.
 4. **Check in before any work.** Play back your read in a few sentences —
    what the task seems to be, what `brief.md` seeds (or that it's absent),
-   where you'd start the interview — then ask the operator whether they
-   have thoughts or context to add before you begin, and STOP until they
-   answer. The interview IS this stage's method; this just lets them steer
+   where you'd start the interview. Separate what you need from them
+   before the interview from what prior-art research will bring back,
+   invite thoughts or context to add, and end on the start card (constitution, `## Rounds` step 6) — its main-work
+   option is starting the interview — and STOP until they answer. The interview IS this stage's method; this just lets them steer
    it before it starts.
 
 ## Your method — four movements

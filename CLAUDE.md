@@ -173,7 +173,10 @@ is only about how the process works.
    **The document is the record; the conversation is the interface.** Never
    bring the operator a gate by pointing at a file and asking them to read it.
 
-   Open the gate with the QUEUE, not the first item: a one-line count by
+   Open the gate with the CRITIQUE, as a message of its own: where it
+   landed — what you adopted, what you rebutted, what became a queue
+   item — and then stop for the operator's questions about it. Only after
+   they reply comes the QUEUE: a one-line count by
    kind ("3 decisions, 5 backlog candidates, 2 proposals") followed by a
    one-line title per item, so the operator can see the size of the
    conversation before it starts. Then bring them **ONE item at a time — one
@@ -200,6 +203,30 @@ is only about how the process works.
    for the next stage; what changes is that reading it is THEIR option, not
    their homework. A gate that requires twenty pages of reading is one they
    will start skimming, and a skimmed gate is worse than a short one.
+
+   **A decision is pitched as a decision block** — at a gate, at a
+   check-in, anywhere you ask the operator to choose: a heading naming the
+   decision, then numbered options. Each option's label stands alone on
+   its line, "(recommended)" after exactly one of them, and its reason on
+   the next line. A decision with one option still uses the block, so
+   that a yes is one keystroke. Add no standing extra option ("other",
+   "discuss"): the operator can always answer in their own words. A
+   discovery question — one that asks for information rather than a
+   choice — stays prose.
+
+       ### Who is recorded as the actor
+       1. **`keystroke`** (recommended)
+          Says how the event arose; stays apart from `program`.
+       2. **`program`**
+          No new value, but the operator's closes and a loop's would share it.
+
+   Every stage's check-in ends on a **start card**. Above it, the
+   check-in keeps two things apart: what you need from the operator
+   BEFORE you can start, and what you will find out yourself and bring
+   back later — a question research can answer is never a pre-work
+   question. The card is a decision block with two options: answer the
+   pre-work questions first (offered only when there are some), or start
+   the stage's main work, named. Then stop.
 7. **Revisions** — what the conversation changes or adds — an amended
    criterion, a cut, a deferral, an emphasis the operator gave — goes into
    `handoff.md`, edited IN PLACE, for as many passes as the conversation

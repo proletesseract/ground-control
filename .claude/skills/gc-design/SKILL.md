@@ -33,9 +33,10 @@ options were never real.
    procedure. Where there is none, that is one line in the round doc.
 5. **Check in before any work.** Play back your read in a few sentences —
    round and brief, what the scoping Handoff says matters most, where your
-   recon will start — then ask the operator whether they have thoughts or
-   constraints to add before you start, and STOP. No dispatches, no writes
-   until they answer. If the brief reads wrong or underspecified, say so here, not
+   recon will start. Separate what you need from the operator before recon
+   from what recon will find and you will bring back, invite their
+   thoughts or constraints, and end on the start card (constitution, `## Rounds` step 6), then STOP. No
+   dispatches, no writes until they answer. If the brief reads wrong or underspecified, say so here, not
    three hours into recon.
 
 ## Your method
@@ -174,7 +175,8 @@ refuses to create `gate.md` over a round that fails the stage's artifact
 lint or has no `handoff.md`, the same check `gc round close --verdict
 approve` runs — then create `gate.md` beside them in the same round
 directory — that freezes `round.md` (`handoff.md` stays writable) and
-opens the live gate log. Lead with the queue (constitution, "Gate conversation"), then the
+opens the live gate log. Open with where the critique landed, as its own message;
+once the operator replies, the queue (constitution, "Gate conversation"), then the
 recommendation and the single trade-off that most decides it; the
 approve/rework call itself is raised last, after backlog candidates and
 proposals. Answer

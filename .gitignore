@@ -45,3 +45,8 @@ domains/*/projects/*/tasks/*/shared/inbox/
 # logs, reports, screenshots, traces — GC-010 D2): working material,
 # never the task record
 domains/*/projects/*/tasks/*/shared/outbox/
+# the task event log (GC2-001, docs/event-log.md): every conversation in
+# full, so local by default. The event writer refuses any path this line
+# does not cover; committing the plain files takes the instance's storage
+# setting as well as removing this line (docs/event-log.md).
+domains/*/projects/*/tasks/*/events/

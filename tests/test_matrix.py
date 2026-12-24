@@ -19052,6 +19052,537 @@ model_reasoning_effort = "high"
         check("%s ends with the gc create keystroke" % _sn,
               "gc create" in _st)
 
+    run_event_log(tmp, root, gc_tty, src_repo, github, rt_round, s2_ready,
+                  s2_dirty)
+
+
+def run_event_log(tmp, root, gc_tty, src_repo, github, rt_round, s2_ready,
+                  s2_dirty):
+    """GC2-001 slice 1: the declared event table, the writer, the reader,
+    and the host events from the `gc` keystrokes (criteria 2 host half, 7,
+    8 host types, 13). Each check names the production change it rules
+    out ("Mutation:")."""
+    print("\n== GC2-001: event log — table, writer, reader ==")
+    import importlib
+    import uuid as _uuid
+    import yaml
+    sys.path.insert(0, str(root / "lib"))
+    import events as ev  # noqa: E402
+    ev = importlib.reload(ev)
+
+    # --- a scratch git repo for writer-level checks ---
+    wr = tmp / "ev-writer"
+    (wr / "domains/d/projects/p/tasks/W-1").mkdir(parents=True)
+    sh(wr, "git", "init", "-q", "-b", "main")
+    wtask = wr / "domains/d/projects/p/tasks/W-1"
+
+    def _refusal(fn):
+        try:
+            fn()
+        except ev.EventError as e:
+            return str(e)
+        return None
+
+    # Mutation: deleting `_require_ignored` (or treating a non-zero
+    # check-ignore as ignored) writes the file -> red.
+    msg = _refusal(lambda: ev.emit(wr, wtask, "transition",
+                                   {"kind": "round_opened"},
+                                   actor="keystroke", stage="plan", round=1))
+    check("the writer refuses a path git would not ignore, by name",
+          msg is not None and "not git-ignored" in msg
+          and not (wtask / "events/host.jsonl").exists(), str(msg))
+    (wr / ".gitignore").write_text(
+        "domains/*/projects/*/tasks/*/events/\n")
+    e1 = ev.emit(wr, wtask, "transition", {"kind": "round_opened"},
+                 actor="keystroke", stage="plan", round=1)
+    check("with the engine's ignore line the same event is written",
+          (wtask / "events/host.jsonl").is_file()
+          and json.loads((wtask / "events/host.jsonl").read_text())["id"]
+          == e1["id"])
+    # A tracked file is not ignored even under the rule: its next change
+    # would be committed. Mutation: `check-ignore --no-index` -> red.
+    (wtask / "events/tracked-0001.jsonl").write_text("")
+    sh(wr, "git", "add", "-f", "domains/d/projects/p/tasks/W-1/events/tracked-0001.jsonl")
+    msg = _refusal(lambda: ev.emit(wr, wtask, "session_started",
+                                   dict.fromkeys(ev.EVENT_TYPES["session_started"]["data"]),
+                                   actor="keystroke", session="tracked-0001"))
+    check("the writer refuses a TRACKED file under the ignored directory",
+          msg is not None and "not git-ignored" in msg, str(msg))
+
+    # Table refusals, each by its own message. Mutation: dropping the
+    # matching branch of `_validate`.
+    for label, call, needle in (
+        ("an undeclared type", lambda: ev.emit(
+            wr, wtask, "made_up", {}, actor="keystroke"), "undeclared event type"),
+        ("an undeclared transition kind", lambda: ev.emit(
+            wr, wtask, "transition", {"kind": "stage_changed"},
+            actor="keystroke"), "undeclared transition kind"),
+        ("an actor the type does not allow", lambda: ev.emit(
+            wr, wtask, "session_started",
+            dict.fromkeys(ev.EVENT_TYPES["session_started"]["data"]),
+            actor="agent", session="abcdefgh-1"), "may not be emitted by actor"),
+        ("missing required data", lambda: ev.emit(
+            wr, wtask, "transition", {"kind": "round_closed", "verdict": "approve"},
+            actor="keystroke"), "missing required data: route, bar"),
+        ("a session event without a safe launch id", lambda: ev.emit(
+            wr, wtask, "session_ended",
+            dict.fromkeys(ev.EVENT_TYPES["session_ended"]["data"]),
+            actor="keystroke", session="../../x"), "safe as a file name"),
+        ("a host event carrying a session", lambda: ev.emit(
+            wr, wtask, "transition", {"kind": "round_opened"},
+            actor="keystroke", session="abcdefgh-1"), "carries no session"),
+        ("data that is not an object", lambda: ev.emit(
+            wr, wtask, "transition", ["kind"], actor="keystroke"),
+            "data must be an object"),
+        ("data that is not JSON", lambda: ev.emit(
+            wr, wtask, "transition", {"kind": "round_opened", "x": {1, 2}},
+            actor="keystroke"), "not JSON-serialisable")):
+        msg = _refusal(call)
+        check("emit refuses %s" % label, msg is not None and needle in msg,
+              str(msg))
+
+    # Additive only: a second write appends and leaves the first line's
+    # bytes as they were. Mutation: O_APPEND -> O_TRUNC in `_append_line`.
+    before = (wtask / "events/host.jsonl").read_bytes()
+    ev.emit(wr, wtask, "transition", {"kind": "task_closed", "outcome": None},
+            actor="keystroke")
+    after = (wtask / "events/host.jsonl").read_bytes()
+    check("a second event appends; the first line is untouched",
+          after.startswith(before) and after.count(b"\n") == 2)
+    seen_flags = []
+    _real_open = ev.os.open
+
+    def _spy(path, flags, *a):
+        seen_flags.append(flags)
+        return _real_open(path, flags, *a)
+    ev.os.open = _spy
+    try:
+        ev.emit(wr, wtask, "transition", {"kind": "round_opened"},
+                actor="keystroke")
+    finally:
+        ev.os.open = _real_open
+    _src = (root / "lib/events.py").read_text()
+    # Mutation: any write path that truncates, or a second opener that
+    # writes ("w"/"r+" mode) -> red.
+    check("the writer opens only for append (O_APPEND, O_NOFOLLOW, never "
+          "O_TRUNC), and the module has no other writing open",
+          len(seen_flags) == 1 and seen_flags[0] & os.O_APPEND
+          and seen_flags[0] & os.O_NOFOLLOW and not seen_flags[0] & os.O_TRUNC
+          and "O_TRUNC" not in _src
+          and not re.search(r"""open\([^)]*["'](w|a|r\+|x)""", _src),
+          str(seen_flags))
+    # A planted link is refused, never written through. Mutation: drop
+    # O_NOFOLLOW.
+    outside = tmp / "ev-outside.txt"
+    outside.write_text("keep\n")
+    (wtask / "events/linked.jsonl").symlink_to(outside)
+    msg = _refusal(lambda: ev.emit(
+        wr, wtask, "session_ended",
+        dict.fromkeys(ev.EVENT_TYPES["session_ended"]["data"]),
+        actor="keystroke", session="linked"))
+    check("a symlinked event file is refused and its target untouched",
+          msg is not None and outside.read_text() == "keep\n", str(msg))
+    # The reader skips a link and says so. Mutation: dropping the
+    # is_symlink skip in load_events (the target's line is then read).
+    outside.write_text(json.dumps({"id": "0", "type": "x"}) + "\n")
+    lerrs = []
+    lgot = ev.load_events(wtask, errors=lerrs)
+    check("load_events skips a symlinked event file and reports it",
+          all(g["id"] != "0" for g in lgot)
+          and ("linked.jsonl", 0, "not a regular file") in lerrs, str(lerrs))
+    (wtask / "events/linked.jsonl").unlink()
+    # A symlinked events DIRECTORY is refused too. Mutation: dropping the
+    # `d.is_symlink()` refusal in emit.
+    ltask = wr / "domains/d/projects/p/tasks/W-2"
+    ltask.mkdir()
+    (tmp / "ev-elsewhere").mkdir()
+    (ltask / "events").symlink_to(tmp / "ev-elsewhere")
+    msg = _refusal(lambda: ev.emit(wr, ltask, "transition",
+                                   {"kind": "round_opened"}, actor="keystroke"))
+    check("a symlinked events directory is refused, nothing written there",
+          msg is not None and "symlink" in msg
+          and not list((tmp / "ev-elsewhere").iterdir()), str(msg))
+
+    # Every type's actors come from the one actor vocabulary. Mutation: a
+    # type naming an actor ACTORS does not hold.
+    check("every declared type's actors are in ACTORS",
+          all(set(t["actors"]) <= set(ev.ACTORS)
+              for t in ev.EVENT_TYPES.values()))
+
+    # A FIFO planted at an event file's name is refused, never waited on.
+    # Mutation: dropping O_NONBLOCK (the open blocks for a reader).
+    import threading as _th
+    os.mkfifo(wtask / "events/fifo-0001.jsonl")
+    fifo_out = []
+    _t = _th.Thread(target=lambda: fifo_out.append(_refusal(lambda: ev.emit(
+        wr, wtask, "session_ended",
+        dict.fromkeys(ev.EVENT_TYPES["session_ended"]["data"]),
+        actor="keystroke", session="fifo-0001")) or "written"), daemon=True)
+    _t.start()
+    _t.join(10)
+    check("a FIFO at an event file's name is refused without blocking",
+          not _t.is_alive() and fifo_out and fifo_out[0] != "written",
+          str(fifo_out) if fifo_out else "still blocked after 10s")
+    if not _t.is_alive():
+        (wtask / "events/fifo-0001.jsonl").unlink()
+
+    # ids: UUIDv7, strictly increasing within a process.
+    ids = [ev.new_id() for _ in range(2000)]
+    check("event ids are UUIDv7, unique and strictly increasing as strings",
+          ids == sorted(ids) and len(set(ids)) == len(ids)
+          and all(_uuid.UUID(i).version == 7 for i in ids[:5]))
+
+    # The reader: every file, in id order; a bad line is skipped and
+    # reported. Mutation: dropping the sort, or reading host.jsonl only.
+    sess = "01a2a000-0000-7000-8000-000000000001"
+    ev.emit(wr, wtask, "session_started",
+            dict.fromkeys(ev.EVENT_TYPES["session_started"]["data"]),
+            actor="keystroke", session=sess)
+    with open(wtask / "events/host.jsonl", "a") as fh:
+        fh.write("{not json\n[1, 2]\n")
+    errs = []
+    got = ev.load_events(wtask, errors=errs)
+    check("load_events reads every file of the task in id order and "
+          "reports a malformed line",
+          len(got) == 4 and [g["id"] for g in got] == sorted(g["id"] for g in got)
+          and {g["type"] for g in got} == {"transition", "session_started"}
+          # Mutation: dropping the "not an event object" skip (a list then
+          # reaches the sort and raises).
+          and len(errs) == 2 and errs[1][2] == "not an event object",
+          "%d %r" % (len(got), errs))
+
+    # emit_quietly: one stderr line, no exception. Mutation: re-raising.
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        r_q = ev.emit_quietly(wr, wtask, "made_up", {}, actor="keystroke")
+    check("emit_quietly turns a refusal into one stderr line",
+          r_q is None and buf.getvalue().count("\n") == 1
+          and "not recorded" in buf.getvalue(), buf.getvalue())
+
+    print("\n== GC2-001: host events from the keystrokes ==")
+    tasks = root / "domains/testdom/projects/testproj/tasks"
+
+    def host_events(slug):
+        return [e for e in ev.load_events(tasks / slug)
+                if e["type"] == "transition"]
+
+    def kinds(slug):
+        return [(e["data"]["kind"], e["stage"], e["round"])
+                for e in host_events(slug)]
+
+    # Mutation for every row below: deleting that keystroke's
+    # `_transition(...)` call (or its kind) in bin/gc.
+    slug = "TT-EV-1"
+    r = gc(root, "new", "testproj", slug)
+    # Mutation: dropping either call in cmd_new (D16 added task_created).
+    check("gc new writes task_created then round_opened for plan r1, as "
+          "a keystroke",
+          r.returncode == 0 and kinds(slug) == [("task_created", "plan", 1),
+                                                ("round_opened", "plan", 1)]
+          and host_events(slug)[0]["data"] == {
+              "kind": "task_created", "lane": "routed", "bar": "solid",
+              "from_backlog": None}
+          and host_events(slug)[0]["actor"] == "keystroke"
+          and host_events(slug)[0]["session"] is None
+          and host_events(slug)[0]["phase"] is None, str(host_events(slug)[:2]))
+    # A grant takes effect at the next launch, so it is logged (D16).
+    # Mutation: dropping the call in cmd_add_reference.
+    _ref = tmp / "ev-ref-repo"
+    _ref.mkdir()
+    sh(_ref, "git", "init", "-q")
+    r = gc(root, "add-reference", slug, str(_ref))
+    check("gc add-reference writes reference_added with the path",
+          r.returncode == 0 and kinds(slug)[-1] == ("reference_added", "plan", 1)
+          and host_events(slug)[-1]["data"]["path"] == str(_ref.resolve()),
+          r.stderr[-300:] + str(host_events(slug)[-1:]))
+    rt_round(slug, "01-plan")
+    r = gc(root, "round", "close", slug, "--verdict", "approve",
+           "--route", "build", "--bar", "ship")
+    last2 = host_events(slug)[-2:]
+    check("an approve writes round_closed (verdict, route, bar) then "
+          "round_opened in the next stage",
+          r.returncode == 0 and kinds(slug)[-2:] == [
+              ("round_closed", "plan", 1), ("round_opened", "build", 1)]
+          and last2[0]["data"] == {"kind": "round_closed", "verdict": "approve",
+                                   "route": "build", "bar": "ship"},
+          r.stderr[-300:] + str(kinds(slug)))
+    s2_ready(slug, "03-build", 1)
+    s2_dirty(slug, 1)
+    r = gc(root, "round", "close", slug, "--verdict", "next")
+    check("--verdict next writes round_closed (next) and round_opened r2",
+          r.returncode == 0 and kinds(slug)[-2:] == [
+              ("round_closed", "build", 1), ("round_opened", "build", 2)]
+          and host_events(slug)[-2]["data"]["verdict"] == "next",
+          r.stderr[-300:] + str(kinds(slug)))
+    s2_ready(slug, "03-build", 2)
+    r = gc(root, "round", "close", slug, "--verdict", "rework")
+    check("--verdict rework writes round_closed (rework) and round_opened r3",
+          r.returncode == 0 and kinds(slug)[-2:] == [
+              ("round_closed", "build", 2), ("round_opened", "build", 3)]
+          and host_events(slug)[-2]["data"]["verdict"] == "rework"
+          # Mutation: bar=None on the rework/next branch.
+          and host_events(slug)[-2]["data"]["bar"] == "ship",
+          r.stderr[-300:] + str(kinds(slug)))
+    r = gc(root, "reopen", "plan", slug, "--reason", "re-plan it")
+    # Mutation: stamping reopened with the destination (it would then
+    # duplicate the round_opened beside it).
+    check("gc reopen writes reopened (from build r3, to plan) and "
+          "round_opened",
+          r.returncode == 0 and kinds(slug)[-2:] == [
+              ("reopened", "build", 3), ("round_opened", "plan", 2)]
+          and host_events(slug)[-2]["data"] == {
+              "kind": "reopened", "to_stage": "plan", "reason": "re-plan it"},
+          r.stderr[-300:] + str(host_events(slug)[-2:]))
+    r = gc(root, "override", "plan", slug, "--reason", "skip it")
+    check("an override that advances writes overridden, then round_opened",
+          r.returncode == 0 and kinds(slug)[-2:] == [
+              ("overridden", "plan", 2), ("round_opened", "spike", 1)]
+          and host_events(slug)[-2]["data"] == {
+              "kind": "overridden", "gate": "plan", "reason": "skip it"},
+          r.stderr[-300:] + str(kinds(slug)))
+    r = gc(root, "override", "review", slug, "--reason", "close it")
+    check("an override past the last gate writes overridden, then "
+          "task_closed",
+          r.returncode == 0 and kinds(slug)[-2:] == [
+              ("overridden", "spike", 1), ("task_closed", "spike", 1)]
+          and host_events(slug)[-1]["data"]["closed_by"] == "override",
+          r.stderr[-300:] + str(kinds(slug)))
+
+    # The last gate's approve closes the task. Mutation: the approve
+    # branch's task_closed arm.
+    slug2 = "TT-EV-2"
+    gc(root, "new", "testproj", slug2)
+    rt_round(slug2, "01-plan")
+    gc(root, "round", "close", slug2, "--verdict", "approve", "--route", "build")
+    s2_ready(slug2, "03-build", 1)
+    s2_dirty(slug2, 1)
+    gc(root, "round", "close", slug2, "--verdict", "approve")
+    # An override of a gate already behind the task changes no stage:
+    # exactly one event. Mutation: dropping `elif state["stage"] !=
+    # was_stage` (a round_opened for a round that did not open).
+    n_before = len(host_events(slug2))
+    r = gc(root, "override", "plan", slug2, "--reason", "re-stamp")
+    check("an override that does not advance writes overridden only",
+          r.returncode == 0 and len(host_events(slug2)) == n_before + 1
+          and kinds(slug2)[-1] == ("overridden", "review", 1),
+          r.stderr[-300:] + str(kinds(slug2)[-3:]))
+    rd = s2_ready(slug2, "04-review", 1)
+    (rd / "handoff.md").write_text(
+        "## Handoff\n\nThe review passed; nothing is carried forward from "
+        "this fixture round.\n\n## Try-out\n\nNot applicable, because "
+        "the fixture has nothing to run.\n\n## Retro\n\nNone.\n")
+    r = gc(root, "round", "close", slug2, "--verdict", "approve")
+    check("approving the last gate writes round_closed then task_closed",
+          r.returncode == 0 and kinds(slug2)[-2:] == [
+              ("round_closed", "review", 1), ("task_closed", "review", 1)]
+          and host_events(slug2)[-1]["data"]["closed_by"] == "approve",
+          r.stdout[-300:] + r.stderr[-300:] + str(kinds(slug2)))
+
+    # A patch task: no round, so gc new writes nothing; gc done closes it.
+    slug3 = "TT-EV-P"
+    gc(root, "new", "testproj", slug3, "--patch")
+    r = gc(root, "done", slug3)
+    # Mutation: task_created only when the task has a round.
+    check("a patch task's log starts at task_created; gc done writes "
+          "task_closed (outcome patched)",
+          r.returncode == 0 and kinds(slug3) == [
+              ("task_created", "patch", None), ("task_closed", "patch", None)]
+          and host_events(slug3)[0]["data"]["lane"] == "patch"
+          and host_events(slug3)[1]["data"] == {
+              "kind": "task_closed", "outcome": "patched", "closed_by": "done"},
+          r.stderr[-300:] + str(kinds(slug3)))
+
+    # task_created records the backlog item a task came from, and the
+    # bar it started at. Mutation: from_backlog=None in cmd_new.
+    (tasks.parent / "backlog").mkdir(exist_ok=True)
+    (tasks.parent / "backlog" / "ev-sized-item.md").write_text(
+        "---\nbar: hardened\n---\nAn item the log should name.\n")
+    r = gc(root, "new", "testproj", "TT-EV-B", "--from-backlog", "ev-sized-item")
+    hb = host_events("TT-EV-B")
+    check("task_created names the backlog item and the starting bar",
+          r.returncode == 0 and hb and hb[0]["data"]["from_backlog"]
+          == "ev-sized-item" and hb[0]["data"]["bar"] == "hardened",
+          r.stderr[-300:] + str(hb[:1]))
+
+    # Local by default: nothing under events/ is ever staged or committed.
+    # Mutation: dropping the engine's .gitignore line (the writer then
+    # refuses, and the events above are missing -> the rows above red too).
+    check("the engine's .gitignore carries the events line",
+          "domains/*/projects/*/tasks/*/events/"
+          in (ENGINE / ".gitignore").read_text().splitlines())
+    st_out = sh(root, "git", "status", "--porcelain", "--ignored",
+                "--", "domains").stdout
+    tracked = sh(root, "git", "ls-files", "--", "domains").stdout
+    check("event files exist, are ignored, and none is tracked",
+          "/events/" not in tracked and "!! domains/testdom/projects/testproj/"
+          "tasks/%s/events/" % slug in st_out, st_out[-400:])
+
+    # No container path can write the events directory, at any stage.
+    import gclib as _gl_ev  # noqa: E402
+    evd = (tasks / slug2 / "events").resolve()
+    rw_over = []
+    for stg in ("plan", "spike", "build", "review", "patch"):
+        st_ev = dict(yaml.safe_load((tasks / slug2 / "state.yaml").read_text()),
+                     stage=stg, round=None if stg == "patch" else 1)
+        for path, mode in _gl_ev.container_mounts(root, tasks / slug2, st_ev,
+                                                  warn=lambda *_: None):
+            pr = Path(path).resolve()
+            if mode != "ro" and (pr == evd or pr in evd.parents
+                                 or evd in pr.parents):
+                rw_over.append((stg, str(pr), mode))
+    # Mutation: a rw mount of the task directory (or of events/ itself).
+    check("container_mounts gives the events directory no writable entry "
+          "at any stage", not rw_over, str(rw_over))
+
+    # Criterion 13: a logging failure never changes the keystroke. An
+    # `events` FILE where the directory goes makes every write fail.
+    slug4 = "TT-EV-F"
+    gc(root, "new", "testproj", slug4)
+    shutil.rmtree(tasks / slug4 / "events")
+    (tasks / slug4 / "events").write_text("not a directory\n")
+    rt_round(slug4, "01-plan")
+    r = gc(root, "round", "close", slug4, "--verdict", "approve",
+           "--route", "build")
+    st4 = yaml.safe_load((tasks / slug4 / "state.yaml").read_text())
+    # Mutation: emit instead of emit_quietly in _transition (a traceback,
+    # rc 1) -> red.
+    check("a failed event write prints one line and the close still "
+          "succeeds",
+          r.returncode == 0 and st4["stage"] == "build"
+          and r.stderr.count("gc: event log: transition not recorded") == 2
+          and "Traceback" not in r.stderr, r.stderr[-500:])
+
+    print("\n== GC2-001: launch writes session_started / session_ended ==")
+    evdom = root / "domains/evdom"
+    evproj = evdom / "projects/evproj"
+    evproj.mkdir(parents=True)
+    (evdom / "domain.md").write_text("# evdom\n")
+    (evdom / ".env").write_text(
+        "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-" + "e" * 60 + "\n")
+    (evproj / "project.md").write_text(
+        "---\nwork_repo: %s\npush_home: %s\n---\n# evproj\n" % (src_repo, github))
+    stub = tmp / "ev-stub-bin"
+    stub.mkdir()
+    (stub / "docker").write_text(
+        "#!/bin/sh\ncase \"$*\" in *claude-code-version*) echo 2.1.358;; "
+        "esac\n[ \"$1\" = run ] && exit \"${GC_EV_STUB_RC:-0}\"\nexit 0\n")
+    (stub / "docker").chmod(0o755)
+    lenv = {"PATH": "%s:%s" % (stub, os.environ.get("PATH", "")),
+            "GC_DISABLE_TEMP_ZONES": "1"}
+    # Pinned: earlier sections leave the sandbox's launchMode on bedrock.
+    lmode = ("--mode", "subscription")
+    ltasks = evproj / "tasks"
+    gc(root, "new", "evproj", "EV-L1")
+    # An instance that took a release carries the Gc-Release trailer.
+    sh(root, "git", "commit", "-q", "--allow-empty", "--no-gpg-sign", "-m",
+       "gc update: release v9.8.7\n\nGc-Release: v9.8.7\n")
+
+    def sessions(slug):
+        out = {}
+        for e in ev.load_events(ltasks / slug):
+            if e["type"] in ("session_started", "session_ended"):
+                out.setdefault(e["session"], []).append(e)
+        return out
+
+    r = gc_tty(root, "launch", "EV-L1", "plan", *lmode, env=lenv)
+    ss = sessions("EV-L1")
+    first = list(ss.values())[0] if len(ss) == 1 else []
+    # Mutation: deleting `launch_ev.started`/`.ended`, or naming the file
+    # by the provider id (the session field then equals provider id).
+    check("a launch writes session_started then session_ended in one file "
+          "named by a gc launch id, not the provider's id",
+          r.returncode == 0 and len(first) == 2
+          and [e["type"] for e in first] == ["session_started", "session_ended"]
+          and (ltasks / ("EV-L1/events/%s.jsonl" % first[0]["session"])).is_file()
+          and first[0]["session"] != first[0]["data"]["provider_session_id"]
+          and _uuid.UUID(first[0]["session"]).version == 7,
+          r.stderr[-400:] + str(ss)[:400])
+    if first:
+        d0 = first[0]["data"]
+        check("session_started carries provider, provider id, mode, image "
+              "and engine; stage/round/phase as at launch",
+              d0["provider"] == "claude" and d0["provider_session_id"]
+              and d0["resumed_provider_session_id"] is None and d0["mode"] == "subscription"
+              and d0["image"] and set(d0["engine"]) == {"release", "commit"}
+              # Mutation: _installed_release returning None.
+              and d0["engine"]["release"] == "v9.8.7"
+              and len(d0["engine"]["commit"] or "") == 40
+              and first[0]["stage"] == "plan" and first[0]["round"] == 1
+              and first[0]["phase"] == "pre-gate"
+              and first[0]["actor"] == "keystroke", str(first[0]))
+        check("session_ended carries the exit code and a duration",
+              first[1]["data"]["exit_code"] == 0
+              and isinstance(first[1]["data"]["duration_s"], (int, float)),
+              str(first[1]))
+        # A resume is a new launch: a new file, the old provider id as
+        # resumed_from. Mutation: passing resumed_from=None.
+        r = gc_tty(root, "launch", "EV-L1", "plan", "--resume", *lmode, env=lenv)
+        ss = sessions("EV-L1")
+        new = [v for k, v in ss.items() if k != first[0]["session"]]
+        check("a resumed launch gets its own file and records what it "
+              "resumed from",
+              r.returncode == 0 and len(new) == 1
+              and new[0][0]["data"]["resumed_provider_session_id"]
+              == d0["provider_session_id"], r.stderr[-300:] + str(new)[:300])
+    # Phase is a fact read at launch: gate once gate.md exists. Mutation:
+    # a constant phase.
+    (ltasks / "EV-L1/stages/01-plan/rounds/r1/gate.md").write_text("# gate\n")
+    before_ids = set(sessions("EV-L1"))
+    r = gc_tty(root, "launch", "EV-L1", "plan", "--new", *lmode, env=lenv)
+    gnew = [v for k, v in sessions("EV-L1").items() if k not in before_ids]
+    check("a launch into a round whose gate is open stamps phase gate",
+          r.returncode == 0 and len(gnew) == 1
+          and gnew[0][0]["phase"] == "gate", r.stderr[-300:] + str(gnew)[:300])
+    gc(root, "new", "evproj", "EV-LP", "--patch")
+    r = gc_tty(root, "launch", "EV-LP", "patch", *lmode,
+               env=dict(lenv, GC_EV_STUB_RC="3"))
+    pss = list(sessions("EV-LP").values())
+    # Mutation: exit_code=0 (or proc.returncode read before the wait).
+    check("a patch launch stamps phase patch and no round, and records the "
+          "container's exit code",
+          r.returncode == 3 and len(pss) == 1 and pss[0][0]["phase"] == "patch"
+          and pss[0][0]["round"] is None and pss[0][0]["stage"] == "patch"
+          and pss[0][1]["data"]["exit_code"] == 3,
+          "rc=%s %s %s" % (r.returncode, r.stderr[-300:], str(pss)[:300]))
+    # A patch launch on a CLOSED task: state still holds the last round
+    # number, which is not this session's. Mutation: dropping the
+    # `state.get("stage") == stage` guard in _LaunchEvents.
+    gc(root, "new", "evproj", "EV-LC")
+    gc(root, "override", "review", "EV-LC", "--reason", "close it")
+    r = gc_tty(root, "launch", "EV-LC", "patch", *lmode, env=lenv)
+    css = list(sessions("EV-LC").values())
+    check("a patch launch on a closed task stamps no round",
+          r.returncode == 0 and len(css) == 1 and css[0][0]["round"] is None
+          and css[0][0]["stage"] == "patch",
+          r.stderr[-300:] + str(css)[:300])
+    # Criterion 13 at launch: an unwritable events path never stops it.
+    gc(root, "new", "evproj", "EV-LF")
+    shutil.rmtree(ltasks / "EV-LF/events")
+    (ltasks / "EV-LF/events").write_text("not a directory\n")
+    r = gc_tty(root, "launch", "EV-LF", "plan", *lmode, env=lenv)
+    # Mutation: emit instead of emit_quietly in _LaunchEvents._emit.
+    check("a launch whose events cannot be written still runs and exits 0",
+          r.returncode == 0
+          and r.stderr.count("gc: event log: session_") == 2
+          and "Traceback" not in r.stderr, r.stderr[-500:])
+
+    # Criterion 8: every declared type and kind is emitted somewhere in
+    # this matrix. A type added to the table with no emitting site (or
+    # no test driving it) reds here.
+    seen_types, seen_kinds = set(), set()
+    for evdir in root.glob("domains/*/projects/*/tasks/*/events"):
+        if evdir.is_dir():
+            for e in ev.load_events(evdir.parent):
+                seen_types.add(e["type"])
+                if e["type"] == "transition":
+                    seen_kinds.add(e["data"].get("kind"))
+    check("every declared event type is emitted by the matrix",
+          set(ev.EVENT_TYPES) <= seen_types,
+          "never emitted: %s" % sorted(set(ev.EVENT_TYPES) - seen_types))
+    check("every declared transition kind is emitted by the matrix",
+          set(ev.TRANSITION_KINDS) <= seen_kinds,
+          "never emitted: %s" % sorted(set(ev.TRANSITION_KINDS) - seen_kinds))
+
 
 if __name__ == "__main__":
     main()

@@ -30,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
 import gclib  # noqa: E402
+import events  # noqa: E402
 from gclib import LANES, BUILD_GATE, die, now_iso  # noqa: E402
 
 
@@ -1159,6 +1160,10 @@ def cmd_new(args):
     gclib.gc_commit(root, "[%s] task created (%sstage: %s)%s"
                     % (slug, named + ", " if named else "", first, brief_note),
                     paths=commit_paths)
+    _transition(root, task_dir, "task_created", first, rnd or None,
+                lane=lane, bar=bar, from_backlog=args.from_backlog)
+    if rnd:
+        _transition(root, task_dir, "round_opened", first, rnd)
     print("Task %s created at %s%s%s\nStage: %s%s."
           % (slug, task_dir.relative_to(root),
              " (%s)" % named if named else "",
@@ -1554,8 +1559,21 @@ def cmd_done(args):
         gclib.save_state(task_dir, state)
         gclib.gc_commit(root, "[%s] done (outcome: patched)" % state["task"],
                         paths=[task_dir])
+        _transition(root, task_dir, "task_closed", "patch", None,
+                    outcome="patched", closed_by="done")
     print("Task %s closed (outcome: patched). It stays patchable: "
           "gc launch %s patch" % (state["task"], state["task"]))
+
+
+def _transition(root, task_dir, kind, stage, rnd, **data):
+    """One `transition` event in the task's host.jsonl (D14: any change to
+    the task's state). Written after the keystroke's commit, and through
+    `emit_quietly`, so a logging failure is one stderr line and never
+    changes the keystroke's outcome (criterion 13). `stage`/`rnd` are the
+    round the task was in when the keystroke ran — except `round_opened`,
+    which names the round it opened; `kind`'s own facts go in `data`."""
+    events.emit_quietly(root, task_dir, "transition", dict(kind=kind, **data),
+                        actor="keystroke", stage=stage, round=rnd)
 
 
 def cmd_round(args):
@@ -2020,6 +2038,14 @@ def _round_close_locked(root, task_dir, args):
                         % (state["task"], stage, rnd, routed,
                            "; checkpointed: " + ", ".join(checkpointed) if checkpointed else ""),
                         paths=[task_dir])
+        _transition(root, task_dir, "round_closed", stage, rnd,
+                    verdict="approve", route=route, bar=state.get("bar"))
+        if state["stage"] == "closed":
+            _transition(root, task_dir, "task_closed", stage, rnd,
+                        outcome=state.get("outcome"), closed_by="approve")
+        else:
+            _transition(root, task_dir, "round_opened", state["stage"],
+                        state["round"])
         print("Gate %s approved at r%d%s.%s" % (
             stage, rnd, routed.replace(";", ","),
             " Task closed." if state["stage"] == "closed" else ""))
@@ -2079,6 +2105,9 @@ def _round_close_locked(root, task_dir, args):
                            nxt_rnd,
                            "; checkpointed: " + ", ".join(checkpointed) if checkpointed else ""),
                         paths=[task_dir])
+        _transition(root, task_dir, "round_closed", stage, rnd,
+                    verdict=args.verdict, route=None, bar=state.get("bar"))
+        _transition(root, task_dir, "round_opened", stage, nxt_rnd)
         print("r%d frozen%s, r%d opened with brief%s.\n%s"
               % (rnd, " (slice done; the build gate stays open)"
                  if slice_close else "", nxt_rnd,
@@ -2133,6 +2162,7 @@ def cmd_reopen(args):
             "Reopen %s: gc reopen %s %s --reason \"…\""
             % (state["task"], stages[0], stages[0], stages[0], state["task"]))
     old = state["stage"]
+    old_round = state.get("round") if old != "closed" else None
     # Two quoted carry-overs for the reopened round's brief, read BEFORE
     # anything is written (a refusable read must not strand a ledger
     # entry): the reopened stage's PROMOTED contract — a gc-written file
@@ -2218,6 +2248,9 @@ def cmd_reopen(args):
     gclib.gc_commit(root, "[%s] reopened %s from %s (r%d)"
                     % (state["task"], args.stage, old, state["round"]),
                     paths=[task_dir])
+    _transition(root, task_dir, "reopened", old, old_round,
+                to_stage=args.stage, reason=args.reason)
+    _transition(root, task_dir, "round_opened", args.stage, state["round"])
     print("Reopened %s at r%d. Later gates unstamped (docs preserved).\n%s"
           % (args.stage, state["round"], _RELAUNCH_NOTE))
     _print_next("gc launch %s %s" % (args.task, args.stage))
@@ -2250,6 +2283,7 @@ def cmd_override(args):
         die("task %s is closed — an override cannot advance a closed task. "
             "To re-earn a gate, reopen first: gc reopen <stage> %s "
             "--reason ..." % (state["task"], state["task"]))
+    was_stage, was_round = state["stage"], state.get("round")
     state["gates"][args.gate] = {"approved": now_iso(), "override": True}
     state["overrides"].append({"gate": args.gate, "reason": args.reason, "ts": now_iso()})
     if stages.index(state["stage"]) <= stages.index(args.gate):
@@ -2277,6 +2311,14 @@ def cmd_override(args):
     gclib.gc_commit(root, "[%s] OVERRIDE: %s gate bypassed — %s"
                     % (state["task"], args.gate, args.reason),
                     paths=[task_dir])
+    _transition(root, task_dir, "overridden", was_stage, was_round,
+                gate=args.gate, reason=args.reason)
+    if state["stage"] == "closed":
+        _transition(root, task_dir, "task_closed", was_stage, was_round,
+                    outcome=state.get("outcome"), closed_by="override")
+    elif state["stage"] != was_stage:
+        _transition(root, task_dir, "round_opened", state["stage"],
+                    state["round"])
     print("⚠ Gate %s OVERRIDDEN (%s). Logged. The review retro MUST examine this."
           % (args.gate, args.reason))
     if state["stage"] != "closed":
@@ -2720,6 +2762,9 @@ def cmd_add_reference(args):
     gclib.save_state(task_dir, state)
     gclib.gc_commit(root, "[%s] reference added (task-scoped, read-only): %s"
                     % (state["task"], p), paths=[task_dir])
+    _transition(root, task_dir, "reference_added", state.get("stage"),
+                state.get("round") if gclib.has_open_round(state) else None,
+                path=str(p))
     print("Added %s as a read-only reference for %s (this task only).\n"
           "If it should be permanent, have the retro propose it into "
           "references.yaml. A contained session sees the mount only after "
@@ -6138,6 +6183,82 @@ def _bind_from_slot(proc, slot, root, task, stage, model, mode, log_path):
     return sid
 
 
+def _installed_release(root):
+    """The release this instance runs, from the newest commit carrying the
+    `Gc-Release:` trailer that `gc update --finish` writes, or None (the
+    template itself, or an instance that never updated). Read for the
+    event log only; never refuses. `--basic-regexp` pins the grep against
+    `grep.patternType`; the trailer is read from the raw object."""
+    r = gclib.git(root, "rev-list", "-1", "--basic-regexp",
+                  "--grep=^%s: " % _RELEASE_TRAILER, "HEAD", check=False)
+    sha = r.stdout.strip()
+    if r.returncode != 0 or not sha:
+        return None
+    try:
+        return _release_trailer(_commit_object(root, sha)[1])
+    except Exception:
+        return None
+
+
+class _LaunchEvents:
+    """`session_started` / `session_ended` for one launch, in that launch's
+    own event file. The file is named by an id gc makes here — never the
+    provider's session id, which Codex reports only after it starts and
+    Claude changes on an in-container resume (D12); that id is a field.
+    Stage and round are stamped as they stood at launch: a round can close
+    while its session runs. Both writes go through `emit_quietly`, so
+    logging never stops or blocks the launch (criterion 13)."""
+
+    def __init__(self, root, task_dir, state, stage, provider):
+        # Nothing here may raise: this runs after docker has started.
+        self.root, self.task_dir, self.provider = root, task_dir, provider
+        self.id = events.new_id()
+        self.stage, self.state = stage, state
+        try:
+            self.round = (state.get("round")
+                          if state.get("stage") == stage
+                          and gclib.has_open_round(state) else None)
+        except Exception:
+            self.round = None
+
+    def _phase(self):
+        """A fact, not a judgement (D2): `patch` in a patch session, `gate`
+        once the launch's round has a gate.md, otherwise `pre-gate`."""
+        if self.stage == "patch":
+            return "patch"
+        if self.round is None:
+            return None
+        try:
+            rd = gclib.round_dir(self.task_dir, self.stage, self.round,
+                                 self.state)
+            return "gate" if (rd / "gate.md").exists() else "pre-gate"
+        except Exception:
+            return None
+
+    def _emit(self, etype, data):
+        events.emit_quietly(self.root, self.task_dir, etype,
+                            dict(provider=self.provider, **data),
+                            actor="keystroke", stage=self.stage,
+                            round=self.round, phase=self._phase(),
+                            session=self.id)
+
+    def started(self, **data):
+        try:
+            head = gclib.git(self.root, "rev-parse", "-q", "--verify",
+                             "HEAD", check=False).stdout.strip() or None
+            engine = {"release": _installed_release(self.root),
+                      "commit": head}
+        except Exception:
+            engine = {"release": None, "commit": None}
+        # The harness's own version is only visible inside the container;
+        # the in-container sender reports it (slice 2). Missing, not guessed.
+        self._emit("session_started", dict(data, engine=engine,
+                                           harness_version=None))
+
+    def ended(self, **data):
+        self._emit("session_ended", data)
+
+
 def cmd_launch(args):
     """Contained stage session: derive mounts/env from task config, print
     the docker argv, run it, and keep the mounted creds file fresh across
@@ -6679,12 +6800,14 @@ def cmd_launch(args):
         # not resolve against it).
         proc = subprocess.Popen(argv, env=child_env,
                                 executable=shutil.which("docker"))
+        started = time.monotonic()
         # Log once the container process starts — a launch that dies at
         # docker's door must not pollute the record of what RAN (D7); the
         # exit status is appended when the session ends.
         with open(log_path, "a") as f:  # host-io: .gc/launches.log, host-side audit trail
             f.write("%s task=%s stage=%s image=%s argv=%s\n"
                     % (now_iso(), args.task, args.stage, image, printable))
+        launch_ev = _LaunchEvents(root, task_dir, state, args.stage, cli)
         # The wait is carried explicitly rather than derived from a faked
         # Expiration: encoding "retry in 5 minutes" as `now + 5min` would
         # be put back through _refresh_wait's 10-minute lead and collapse
@@ -6692,6 +6815,11 @@ def cmd_launch(args):
         # rest of the session (build r2 critique m4).
         wait = _refresh_wait(exp) if uses_bedrock else None
         try:
+            # Inside the try: a Ctrl-C during its git reads is still reaped
+            # and logged by the handlers below (critique refute D2).
+            launch_ev.started(provider_session_id=session_id,
+                              resumed_provider_session_id=resume_from,
+                              mode=mode, model=launch_model, image=image)
             if cli == "codex":
                 session_id = _bind_from_slot(
                     proc, Path(creds_dir) / "session" / "session-id", root,
@@ -6725,6 +6853,9 @@ def cmd_launch(args):
             with open(log_path, "a") as f:  # host-io: .gc/launches.log, host-side audit trail
                 f.write("%s task=%s stage=%s exit=%s\n"
                         % (now_iso(), args.task, args.stage, proc.poll()))
+            launch_ev.ended(provider_session_id=session_id,
+                            exit_code=proc.poll(),
+                            duration_s=round(time.monotonic() - started, 1))
     # Claude's own exit hint (`claude --resume <id>`) would run on the HOST,
     # where the transcript is not — it lives in the gc-claude-config volume.
     # Print the contained equivalent after the TUI has handed the terminal
@@ -6831,8 +6962,15 @@ def _pending_update(root):
     if r.returncode != 0 or not sha:
         return None
     _, msg = _commit_object(root, sha)
+    release = _release_trailer(msg)
+    return (sha, release) if release else None
+
+
+def _release_trailer(msg):
+    """The `Gc-Release:` value in a commit message, or None — the one
+    reader of the trailer `gc update --finish` writes."""
     m = re.search(r"(?m)^%s: (\S+)$" % _RELEASE_TRAILER, msg)
-    return (sha, m.group(1)) if m else None
+    return m.group(1) if m else None
 
 
 def _missing_merge_head(root):

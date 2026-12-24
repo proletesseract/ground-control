@@ -34,9 +34,11 @@ finding refutes it (see "When a finding breaks the plan").
    BEFORE the work — see `## Witness sessions` below and the constitution's
    procedure. Where there is none, that is one line in the round doc.
 5. **Check in before any work.** Play back the assumptions you will test,
-   how you mean to test each, and what result would change the plan — then
-   ask the operator whether there is anything to add, and STOP until
-   they answer.
+   how you mean to test each, and what result would change the plan.
+   Separate what you need from the operator before you start from what
+   the prototypes will tell you, invite anything they want to add, and
+   end on the start card (constitution,
+   `## Rounds` step 6), and STOP until they answer.
 
 ## Your method
 
