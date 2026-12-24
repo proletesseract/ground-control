@@ -64,6 +64,11 @@ sub-agents (fresh context, return feature-sets/design-choices, not code):
   does this repo already have a pattern/convention for this? does the
   language or framework have an idiomatic shape for it? Is the ask the right
   size given how the codebase does similar things?
+- **Sources are dated and ranged.** Do not hand the researcher only the
+  sources you already know: ask for the range its role file names
+  (primary documentation, standing references, the last year's
+  practitioner writing) and for a list of what it did not reach. Tell
+  the operator at the gate how current and how well-read the sweep was.
 - Scale to fit: for a small clear fix the sweep may be one explorer question.
   Say so in the doc rather than performing research theatre.
 

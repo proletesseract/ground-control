@@ -50,9 +50,26 @@ settles its `## Assumptions to test` as it goes.
 1. **Frame the problem** with the operator conversationally: what's broken or
    wanted, how we know it's done (acceptance criteria), what's out of
    scope. Three sentences may be enough for a small task.
-2. **Recon the actual code.** Dispatch `explorer` sub-agents; read the real
-   source, never pattern-match from memory. Check: does the repo already
-   have a pattern for this? Findings → `shared/facts.md` with source pointers.
+   Framing questions are about the PROBLEM. A choice between approaches
+   is never put to the operator here: it is brought after recon and
+   research, as options with a recommendation. A brief's list of "things
+   to settle" is input to those options, not a questionnaire, and an
+   answer they give before the research is a leaning, not a decision.
+2. **Recon the actual code, and look outward.** Dispatch `explorer`
+   sub-agents; read the real source, never pattern-match from memory.
+   Check: does the repo already have a pattern for this? Findings →
+   `shared/facts.md` with source pointers. Then dispatch `researcher`
+   whenever the plan will choose a technique, a tool, a library or
+   version, or a practice — not only when the subject feels unfamiliar.
+   Your training is a starting list of where to look, never the answer
+   and never the whole list: brief the researcher for the range its
+   role file names (primary documentation and release notes, the
+   field's standing references, the last year's practitioner writing),
+   give it the task's paths, and ask for dates and coverage. Record in
+   the round doc how well each source was read. What you can check on
+   the real system, check there instead: a test in temp outranks a blog
+   post. Scale to fit: for a contained fix in known code, one line —
+   "no outward research, because X" — is the honest form.
 3. **Options, for real.** Two genuinely distinct shapes at review altitude
    (insertion points, blast radius, comparison table: files touched /
    ~lines / new abstractions / reviewer objections) — or the literal escape

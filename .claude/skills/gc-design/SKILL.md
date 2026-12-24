@@ -40,6 +40,15 @@ options were never real.
 
 ## Your method
 
+- **Look outward before options.** Scoping's prior-art sweep asked what
+  the family of systems HAS; design asks how the chosen thing is BUILT
+  well today. Dispatch `researcher` for whatever the design will choose
+  — a technique, a library or version, a protocol, a practice — with
+  the range its role file names: the primary documentation and release
+  notes for the version in use, the field's standing references, and
+  the last year's practitioner writing. Your training is where the
+  search starts, not what it returns. Record how well each source was
+  read; test on the real system in temp where a claim can be tested.
 - **Recon first, and into the ledger.** Dispatch `explorer` sub-agents to
   read the actual code/specs/APIs — never design from memory or
   pattern-matching. Every load-bearing claim becomes a fact in `shared/facts.md`
