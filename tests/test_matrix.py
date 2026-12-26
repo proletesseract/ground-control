@@ -19275,6 +19275,43 @@ def run_event_log(tmp, root, gc_tty, src_repo, github, rt_round, s2_ready,
           and len(errs) == 2 and errs[1][2] == "not an event object",
           "%d %r" % (len(got), errs))
 
+    # Build r4: within a file the reader keeps the append order. Two
+    # keystrokes are two processes, and an id is strictly increasing only
+    # within one, so a wall clock that steps back between them gives the
+    # second keystroke's events the smaller ids (r3's "missing" reopen
+    # events under load). Simulated: `_last_id` reset as a new process
+    # would have it, the clock 0.5 s back. A session event written between
+    # the first keystroke's two events must land between them. Mutation:
+    # sorting the whole list by id (the reopen's pair comes first);
+    # concatenating the files by name (the session event first) or by their
+    # first id (the session event last).
+    import time as _clock
+    w2 = wr / "domains/d/projects/p/tasks/W-ORDER"
+    w2.mkdir()
+
+    def _tr(kind, **kw):
+        ev.emit(wr, w2, "transition", dict(kind=kind, **kw),
+                actor="keystroke", stage="build", round=3)
+    _tr("round_closed", verdict="rework", route=None, bar="solid")
+    ev.emit(wr, w2, "session_started",
+            dict.fromkeys(ev.EVENT_TYPES["session_started"]["data"]),
+            actor="keystroke", session=sess)
+    _tr("round_opened")
+    _real_ns, _saved_last = _clock.time_ns, ev._last_id
+    ev._last_id = 0
+    _clock.time_ns = lambda: _real_ns() - 500_000_000
+    try:
+        _tr("reopened", to_stage="plan", reason="r")
+        _tr("round_opened")
+    finally:
+        _clock.time_ns = _real_ns
+        ev._last_id = max(ev._last_id, _saved_last)
+    got = [g["data"].get("kind", g["type"]) for g in ev.load_events(w2)]
+    check("load_events keeps each file's append order across a backward "
+          "clock step, and interleaves files by id",
+          got == ["round_closed", "session_started", "round_opened",
+                  "reopened", "round_opened"], str(got))
+
     # emit_quietly: one stderr line, no exception. Mutation: re-raising.
     buf = io.StringIO()
     with contextlib.redirect_stderr(buf):
@@ -20580,6 +20617,60 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
           and "AKIAshort" in d.get("text", "")
           and "AKIAIOSFODNN7EXAMPLE" not in json.dumps(got), str(d)[:500])
 
+    # AWS secret access keys, by context only (D26): after the key's name,
+    # or on the same line as a key id, either side; the context is kept.
+    # Mutation: dropping any one aws-secret entry (fewer counted); running
+    # aws-key first (the id is gone before the same-line pattern looks, 4
+    # counted); replacing the whole match (the name is lost); dropping the
+    # 40-character run's lookbehind (N4 cut out of a longer run) or its
+    # lookahead (N3); the name pattern without spaces between its words
+    # (S7), without `[…]` (S7), without `access` optional (S8), without
+    # `=>` (S9) or without the escaped quote (S10).
+    _s = ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLE" + "K%02d" % i
+          for i in range(1, 11)]
+    _n = ["Zq" + "abcdefghij" * 3 + "ABCDEFGH",                  # 40, alone
+          "3f786850e387550fdab836ed7e6dc881de23001b",          # next line
+          "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEYX",         # 41
+          "Y" + "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"]    # 41
+    aws_text = "\n".join([
+        "aws_secret_access_key = " + _s[0],
+        "export AWS_SECRET_ACCESS_KEY=" + _s[1],
+        '"SecretAccessKey": "%s",' % _s[2],
+        "aws configure set aws_secret_access_key " + _s[3],
+        "AKIAIOSFODNN7EXAMPLE," + _s[4],
+        _s[5] + " ASIAIOSFODNN7EXAMPLE",
+        "AWS Secret Access Key [None]: " + _s[6],
+        'secret_key = "%s"' % _s[7],
+        ":secret_access_key => '%s'" % _s[8],
+        '{\\"SecretAccessKey\\": \\"%s\\"}' % _s[9],
+        "no context " + _n[0],
+        "AKIAIOSFODNN7EXAMPLF", _n[1],
+        "aws_secret_access_key=" + _n[2],
+        "AKIAIOSFODNN7EXAMPLG blob " + _n[3]])
+    got, _, _ = run_sender([("prompt_submitted", {"prompt": aws_text}, None)])
+    d = got[0]["data"] if got else {}
+    _out = d.get("text", "")
+    check("an AWS secret access key is redacted after its name or beside a "
+          "key id, and a bare 40-character run is not",
+          d.get("redactions") == {"aws-secret": 10, "aws-key": 4}
+          and not any(s in json.dumps(got) for s in _s)
+          and all(n in _out for n in _n)
+          and "aws_secret_access_key = [REDACTED:aws-secret]\n" in _out
+          and '"SecretAccessKey": "[REDACTED:aws-secret]",' in _out
+          and "[REDACTED:aws-key],[REDACTED:aws-secret]" in _out
+          and "AWS Secret Access Key [None]: [REDACTED:aws-secret]" in _out,
+          str(d)[:900])
+    # The same-line patterns stay linear on a long line (the strings reach
+    # redaction uncut, up to the 4 MiB message cap). Mutation: an unbounded
+    # gap (`[^\n]*?`) — quadratic, minutes on this line.
+    _long = " ".join("AKIAIOSFODNN7EXAMPL%d" % (i % 10) for i in range(48000))
+    import time as _rt
+    _t0 = _rt.monotonic()
+    ev.scrub({"t": _long})
+    _dt = _rt.monotonic() - _t0
+    check("redaction of a 1 MB line of key ids finishes in seconds",
+          _dt < 10, "%.1fs" % _dt)
+
     # Wiring for the turn ends: the two hooks that lag run in the
     # background, Interrupt cannot (its `async` is ignored) and SessionEnd
     # gets its own timeout so its 1.5 s budget does not cut it (F31).
@@ -20619,6 +20710,54 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
           rr.returncode == 0 and len(rows) == n_counted
           and "agent turns:      %d" % n_turns in rr.stdout
           and "gate open:" in rr.stdout and "tokens (turns):" in rr.stdout,
+          rr.stdout[-600:] + rr.stderr[-300:])
+    # Turn order (build r4): a turn's background report can be received
+    # after the next prompt; the report takes a turn at its `ended_at`, and
+    # a partial turn (no `ended_at`) at its `at`. Written by hand, in
+    # receipt order: P1, P2, then T1 (ended before P2), T1b (an `ended_at`
+    # with no zone, so its `at`), T2 partial, P3, T3 (no readable time, so
+    # it keeps its place after P3).
+    gc(root, "new", "evproj", "EV-RPT")
+    _rd = ltasks / "EV-RPT/events"
+    _rd.mkdir(exist_ok=True)
+
+    def _rev(i, at, etype, data):
+        return json.dumps({"v": 1, "id": "0190%04d-0000-7000-8000-000000000000"
+                           % i, "at": at, "type": etype, "actor": "x",
+                           "task": "EV-RPT", "stage": "plan", "round": 1,
+                           "phase": "work", "session": "L1", "refs": [],
+                           "data": data})
+    (_rd / "L1.jsonl").write_text("\n".join([
+        _rev(1, "2026-12-24T10:00:00.000Z", "prompt_submitted",
+             {"text": "a", "counted": True}),
+        _rev(2, "2026-12-24T10:01:00.000Z", "prompt_submitted",
+             {"text": "bb", "counted": True}),
+        _rev(3, "2026-12-24T10:01:02.000Z", "agent_turn_ended",
+             {"text": "x" * 7, "partial": False,
+              "ended_at": "2026-12-24T10:00:30.000Z"}),
+        _rev(4, "2026-12-24T10:01:30.000Z", "agent_turn_ended",
+             {"text": "z", "partial": False,
+              "ended_at": "2026-12-24T10:01:20.000"}),
+        _rev(5, "2026-12-24T10:02:00.000Z", "agent_turn_ended",
+             {"text": "y" * 5, "partial": True, "ended_at": None}),
+        _rev(6, "2026-12-24T10:02:10.000Z", "prompt_submitted",
+             {"text": "ccc", "counted": True}),
+        _rev(7, "unreadable", "agent_turn_ended",
+             {"text": "w" * 4, "partial": True, "ended_at": None})]) + "\n")
+    rr = subprocess.run([sys.executable, str(root / "bin/gc-event-report"),
+                         "EV-RPT"], cwd=str(root), capture_output=True,
+                        text=True)
+    rows = [ln.split() for ln in rr.stdout.splitlines() if ln[:2] == "20"]
+    # Columns: date, time, stage, round, phase, gap, shown, reply.
+    # Mutation: processing in receipt order (P2 shows 0); the gap from a
+    # turn's `at` (P2's 0:30 goes negative); no `at` fallback for a partial
+    # turn (T2 sorts beside T1b); comparing a zoneless time (the sort
+    # raises); no carried time for T3 (it sorts first, P1 shows 4).
+    check("the report counts a turn on the row of the prompt it answered "
+          "(ended_at, else at), and the gap runs from it",
+          rr.returncode == 0 and [r[5:] for r in rows] == [
+              ["-", "0", "1"], ["0:30", "7", "2"], ["0:10", "6", "3"]]
+          and "agent turns:      4" in rr.stdout,
           rr.stdout[-600:] + rr.stderr[-300:])
     # Mutation: dropping disable-model-invocation (the model could mark the
     # operator away itself).

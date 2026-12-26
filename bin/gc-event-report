@@ -12,13 +12,18 @@ skill; it only reads, so it runs on the host or inside a session. It
 exists so the same numbers can be re-read after later V2 tasks, before
 any report or UI does it.
 
+Events are taken in time order: a turn at its `ended_at` (the harness's
+end time), everything else at its `at`, so a turn whose report arrived
+after the next prompt still counts before it. Both are wall-clock times,
+so events less than a clock step apart can swap.
+
 Sizes are characters. "Shown" is every agent turn's text since the
 operator's previous prompt (a hand-back can open turns of its own), with
 the hook's copy of the last message added where the turn is partial and
 its text lacks it.
 """
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "lib"))
@@ -26,11 +31,36 @@ import events  # noqa: E402
 import gclib  # noqa: E402
 
 
-def _t(ev):
+def _parse(value):
     try:
-        return datetime.fromisoformat(str(ev.get("at")).replace("Z", "+00:00"))
+        t = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     except ValueError:
         return None
+    return t if t.tzinfo is not None else None
+
+
+def _t(ev):
+    """When the event happened. A turn's is its `ended_at`, the harness's
+    own end time: the Stop report runs in the background, so its `at` (the
+    collector's receipt) can fall after the next prompt's. Everything
+    else, and a turn with no end time (a partial one), is its `at`."""
+    if ev.get("type") == "agent_turn_ended":
+        t = _parse((ev.get("data") or {}).get("ended_at"))
+        if t is not None:
+            return t
+    return _parse(ev.get("at"))
+
+
+def in_order(evs):
+    """The events by `_t`, so a turn counts on the row of the prompt it
+    answered. Stable; an event with no readable time keeps the place of
+    the one before it."""
+    keyed, last = [], datetime(1, 1, 1, tzinfo=timezone.utc)
+    for ev in evs:
+        last = _t(ev) or last
+        keyed.append((last, ev))
+    keyed.sort(key=lambda kv: kv[0])
+    return [ev for _, ev in keyed]
 
 
 def _gap(a, b):
@@ -95,7 +125,7 @@ def main():
               file=sys.stderr)
         return 2
     errors = []
-    evs = events.load_events(task_dir, errors)
+    evs = in_order(events.load_events(task_dir, errors))
     print("%-19s  %-7s %-3s %-8s %8s %8s %6s" % (
         "time (UTC)", "stage", "rnd", "phase", "gap", "shown", "reply"))
     last_turn, chars, turns = {}, {}, 0

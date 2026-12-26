@@ -53,7 +53,7 @@ One JSON object per line:
 | Field | Meaning |
 |---|---|
 | `v` | Schema version (1) |
-| `id` | Time-ordered, unique per line (a UUIDv7); sorting by id sorts by time |
+| `id` | Unique per line (a UUIDv7, its first 48 bits the wall-clock millisecond); strictly increasing within one process |
 | `at` | Host receive time, UTC, to the millisecond |
 | `type` | One of the declared types below |
 | `actor` | `keystroke` (a `gc` command run from a terminal), `prompt_hook`, `agent`, `program` (engine code acting by itself, kept apart so its actions never read as the operator's), `code_check` |
@@ -164,6 +164,8 @@ for them, so they wait the same way.
   end mark's timestamp; null when none was seen). The Stop report runs in
   the background, so it can reach the collector after the next prompt: `at`
   and the reply count are receipt order, and `ended_at` is turn order.
+  `bin/gc-event-report` orders by it (falling back to `at` where it is
+  null).
 - **`queued`**: messages the operator typed while the agent was working,
   each with its origin. One message arrives twice in the transcript (while
   waiting, then when delivered), so they are deduplicated by text: the same
@@ -203,15 +205,27 @@ for them, so they wait the same way.
 Before anything is written, the collector redacts known secret shapes:
 Anthropic keys (the secret guard's own pattern), GitHub tokens (`ghp_`,
 `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`) and AWS access key ids
-(`AKIA…`, `ASIA…`). Each becomes `[REDACTED:<kind>]` (`anthropic-key`,
-`github-token`, `aws-key`), and `data.redactions` counts them per kind, e.g.
-`{"github-token": 1}`. The kind names what was removed, never any part of
-it. If the Anthropic pattern cannot be loaded, nothing is written. This is
-not a general secret scanner: an AWS secret access key (40 characters with
-no fixed prefix) is not caught, only its access key id.
+(`AKIA…`, `ASIA…`). An AWS secret access key has no prefix (40 characters
+of `A–Z a–z 0–9 / +`), so it is caught only by its context: right after its
+name — `secret access key` or `secret key`, any case, with `_`, `-`, a space
+or nothing between the words (`aws_secret_access_key = …`,
+`AWS_SECRET_ACCESS_KEY=…`, `"SecretAccessKey": "…"`, `AWS_SECRET_KEY=…`,
+Terraform's `secret_key = "…"`, the `aws configure` prompt `AWS Secret
+Access Key [None]: …`, `=> '…'`, an escaped `\"…\"`) — or on the same line
+as an access key id, within 300 characters before or after it (the
+console's CSV, a pasted pair; one secret per id). Only the key is replaced;
+its name stays. Each becomes `[REDACTED:<kind>]`
+(`anthropic-key`, `github-token`, `aws-secret`, `aws-key`), and
+`data.redactions` counts them per kind, e.g. `{"github-token": 1}`. The kind
+names what was removed, never any part of it. If the Anthropic pattern
+cannot be loaded, nothing is written. This is not a general secret scanner:
+a secret access key on its own, with neither its name nor its key id on the
+line, is not caught.
 
 Any string longer than 200,000 characters is cut, and `data.truncated`
-records the field and its original length. A message over 4 MiB is dropped
+records the field and its original length. Redaction runs on the whole
+string first, so a key is never half-kept at the cut; its patterns are
+linear in the string's length. A message over 4 MiB is dropped
 whole, because the size check runs before the cut. The drop is logged as a
 failure.
 
@@ -303,7 +317,11 @@ which is why the setting lives where a contained session cannot write it.
 ## Reading it
 
 `lib/events.py` `load_events(task_dir)` returns every event of a task, from
-every file, in time order. Lines that do not parse are skipped and can be
+every file, in time order. Within a file that is the order the lines were
+appended, never re-sorted: a file has one writer at a time, while ids from
+two processes (two keystrokes in `host.jsonl`) sort by the wall clock, which
+can step back. Files are interleaved by id, so across files the order is as
+good as the clock. Lines that do not parse are skipped and can be
 reported. The tests use it, and the UI, the final-review report and the
 post-processing tool are its later callers.
 

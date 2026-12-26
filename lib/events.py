@@ -41,6 +41,7 @@ fields: what a session sends is the payload, never where it stands.
 """
 import fcntl
 import gzip
+import heapq
 import importlib.machinery
 import importlib.util
 import json
@@ -410,19 +411,25 @@ def emit_quietly(root, task_dir, etype, data, **kw):
 
 def load_events(task_dir, errors=None):
     """Every event of a task, from every file in its events directory, in
-    time order (by id, which is unique and time-prefixed). A line that does not parse
+    time order. Within a file that is the order its lines were appended
+    (one locked writer at a time), never re-sorted: an id is time-prefixed
+    by the wall clock and strictly increasing only within one process, so
+    two keystrokes either side of a backward clock step would sort the
+    wrong way round. Files are interleaved by id. A line that does not parse
     as a JSON object is skipped, and when `errors` is a list it gets one
     `(file name, line number, reason)` entry per skipped line — the log
     is read defensively, never trusted to be well-formed."""
     d = events_dir(task_dir)
     if not d.is_dir():
         return []
-    out = []
+    files = []
     for path in sorted(d.glob("*.jsonl")):
         if path.is_symlink() or not path.is_file():
             if errors is not None:
                 errors.append((path.name, 0, "not a regular file"))
             continue
+        out = []
+        files.append(out)
         with open(path, encoding="utf-8", errors="replace") as fh:  # host-io: the task's own event file, read-only
             for n, raw in enumerate(fh, 1):
                 if not raw.strip():
@@ -438,8 +445,7 @@ def load_events(task_dir, errors=None):
                         errors.append((path.name, n, "not an event object"))
                     continue
                 out.append(ev)
-    out.sort(key=lambda ev: str(ev.get("id")))
-    return out
+    return list(heapq.merge(*files, key=lambda ev: str(ev.get("id"))))
 
 
 # --------------------------------------------------------------- backup ----
@@ -577,21 +583,47 @@ MAX_TEXT = 200_000
 # Secrets these sessions hold, beside the secret guard's Anthropic-key
 # pattern (F14, D22): fixed shapes with near-zero false matches, never a
 # guess from randomness. Each is replaced by `[REDACTED:<kind>]` — the kind
-# names what was removed, never any part of it.
+# names what was removed, never any part of it. Where a pattern has a
+# `secret` group, only that group is replaced and the context it was found
+# by is kept.
+_AWS_ID = r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"
+# An AWS secret access key has no prefix: 40 characters of this alphabet,
+# not inside a longer run of it. It is caught only by its context (D26).
+_AWS_SECRET = r"(?<![A-Za-z0-9/+])(?P<secret>[A-Za-z0-9/+]{40})(?![A-Za-z0-9/+=])"
+_SAME_LINE = r"[^\n]{0,300}?"
 EXTRA_SECRETS = (
     # Classic, OAuth, user-to-server, server-to-server and refresh tokens,
     # and fine-grained personal access tokens.
     ("github-token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,}"
                                 r"|github_pat_[A-Za-z0-9_]{22,})")),
+    # Secret access keys, by their name or a key id on the same line
+    # (docs/event-log.md lists the forms). They run before `aws-key`, which
+    # would remove the id they look for. The same-line gap is bounded: an
+    # open-ended one is quadratic on a long line of ids (r4 critique).
+    ("aws-secret", re.compile(
+        r"(?i:secret[_\- ]?(?:access[_\- ]?)?key)\\?[\"']?"
+        r"(?:[ \t]*\[[^\]\n]{0,20}\])?"
+        r"[ \t]*(?:=>|[:= \t])[ \t]*\\?[\"']?" + _AWS_SECRET)),
+    ("aws-secret", re.compile(_AWS_ID + _SAME_LINE + _AWS_SECRET)),
+    ("aws-secret", re.compile(_AWS_SECRET + _SAME_LINE + _AWS_ID)),
     # Access key ids, long-lived (AKIA) and temporary (ASIA).
-    ("aws-key", re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
+    ("aws-key", re.compile(_AWS_ID)),
 )
+
+
+def _redact(label):
+    def sub(m):
+        if "secret" not in m.re.groupindex:
+            return label
+        a, b = m.span("secret")
+        return m.string[m.start():a] + label + m.string[b:m.end()]
+    return sub
 
 
 def _scrub(value, path, patterns, cuts, counts):
     if isinstance(value, str):
         for kind, rx in patterns:
-            value, n = rx.subn("[REDACTED:%s]" % kind, value)
+            value, n = rx.subn(_redact("[REDACTED:%s]" % kind), value)
             if n:
                 counts[kind] = counts.get(kind, 0) + n
         if len(value) > MAX_TEXT:
@@ -610,7 +642,8 @@ def _scrub(value, path, patterns, cuts, counts):
 
 def scrub(data):
     """Redact Anthropic keys (the secret guard's own pattern, F14), GitHub
-    tokens and AWS access key ids (D22), and cap every string at MAX_TEXT,
+    tokens and AWS access key ids (D22), AWS secret access keys by their
+    context (D26), and cap every string at MAX_TEXT,
     before anything is written. Records what it did in `data`:
     `redactions` (a count per kind, e.g. {"github-token": 1}) and
     `truncated`, each only when non-empty. Fails closed: without the
