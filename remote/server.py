@@ -141,6 +141,12 @@ def build_handler(backend):
                     # `tailscale serve` does when nothing is listening.
                     return self._send_text(502, "Bad Gateway\n")
                 return self._send_json(code, out)
+            if method == "POST" and path == "/api/close":
+                task = body.get("task")
+                if not isinstance(task, str):
+                    return self._send_json(
+                        400, {"ok": False, "reason": "bad_request"})
+                return self._send_json(*backend.close(task))
             if path == "/api/demo":
                 if method == "POST":
                     if body.get("reset"):

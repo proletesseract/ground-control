@@ -7,6 +7,7 @@
 @media(prefers-color-scheme:dark){:root{--bg:#0f1512;--card:#1a231e;--ink:#e9f0eb;--mut:#a1b0a7;--line:#34413a;--go:#62d3a0;--bad:#ff9079}}
 body{font:17px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--ink);margin:0;padding:18px;max-width:430px}
 h1{font-size:24px;margin:0 0 12px}p{margin:8px 0}
+a{color:var(--go);font-weight:650}
 .row{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin:10px 0}
 .ok{color:var(--go);font-weight:650}.no{color:var(--bad);font-weight:650}
 button{font:inherit;font-weight:650;border-radius:14px;min-height:56px;width:100%;border:0;background:var(--go);color:var(--card)}
@@ -14,8 +15,8 @@ button{font:inherit;font-weight:650;border-radius:14px;min-height:56px;width:100
 audio{width:100%;margin-top:8px}
 </style></head><body>
 <h1>Connection check</h1>
-<p>This page proves the phone reaches the desktop, and that Chrome lets the
-page use the microphone. Nothing is sent anywhere: the recording stays on
+<p>This page proves the phone reaches the desktop, and that the browser lets
+the page use the microphone. Nothing is sent anywhere: the recording stays on
 this phone.</p>
 <div class="row">Reached the desktop: <span class="ok">yes</span> (you are reading this)</div>
 <div class="row">Secure page (HTTPS): <span id="sec"></span></div>
@@ -25,7 +26,7 @@ this phone.</p>
 <p><a href="/">Back to the demo</a></p>
 <script>
 const $=i=>document.getElementById(i);
-$('sec').innerHTML=window.isSecureContext?'<span class="ok">yes</span>':'<span class="no">no, so Chrome will block the microphone</span>';
+$('sec').innerHTML=window.isSecureContext?'<span class="ok">yes</span>':'<span class="no">no, so the browser will block the microphone</span>';
 $('go').onclick=async()=>{
   const mic=$('mic');let s;
   try{s=await navigator.mediaDevices.getUserMedia({audio:true})}

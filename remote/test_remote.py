@@ -44,6 +44,10 @@ class DemoBackend(unittest.TestCase):
         self.assertEqual(len(slugs), 3)
         kinds = {t["kind"] for t in q["tasks"]}
         self.assertEqual(kinds, {"decision", "gate", "checkin"})
+        # Waiting tasks oldest first: the longest wait is the top row.
+        # Red if queue() sorted them newest first.
+        self.assertEqual(slugs, ["PLAT-009-check-in", "GC2-042-gate-demo",
+                                 "CT-007-binance-clock"])
 
     def test_options_carry_the_server_built_lockin_line(self):
         v = self.d.task("CT-007-binance-clock")
@@ -85,7 +89,12 @@ class DemoBackend(unittest.TestCase):
         v = self.d.task(slug)
         self.assertIsNone(v["pending"])
         self.assertEqual(v["state"], "working")
-        self.assertNotIn(slug, [t["task"] for t in self.d.queue()["tasks"]])
+        # D13: answered, it stays in the queue (after the waiting ones)
+        # until Craig closes it.
+        q = self.d.queue()["tasks"]
+        self.assertEqual(q[-1]["task"], slug)
+        self.assertEqual((q[-1]["state"], q[-1]["can_close"]),
+                         ("working", True))
 
     def test_a_wait_is_used_once(self):
         # Red if send() stopped checking the wait id (a slot reused).
@@ -115,15 +124,165 @@ class DemoBackend(unittest.TestCase):
 
     def test_gate_walks_its_questions_one_at_a_time(self):
         slug = "GC2-042-gate-demo"
-        for _ in range(3):
+        for i in range(3):
             v = self.d.task(slug)
             self.assertEqual(self.d.send(slug, v["wait"], option="1")[0], 200)
             self.clock.t += demo.REPLY_AFTER
             self.assertEqual(
-                [t["task"] for t in self.d.queue()["tasks"]].count(slug), 1)
+                [t["task"] for t in self.d.queue()["tasks"]].count(slug),
+                1 if i < 2 else 0)
         last = self.d.task(slug)["turns"][-1]
         self.assertIn("nothing here can close the round", last["text"])
         self.assertIsNone(last["options"])
+
+    def test_progress_counts_answers_through_the_gate(self):
+        # D17. Red if _progress ignored the lock-in in flight (the status
+        # would say "0 of 3" while question 1's answer is being worked on),
+        # or reported progress for a one-question task.
+        slug = "GC2-042-gate-demo"
+        self.assertEqual(self.d.task(slug)["progress"],
+                         {"answered": 0, "total": 3})
+        self.d.send(slug, self.d.task(slug)["wait"], option="1")
+        self.assertEqual(self.d.task(slug)["progress"],
+                         {"answered": 1, "total": 3})
+        self.clock.t += demo.REPLY_AFTER
+        self.assertEqual(self.d.task(slug)["progress"],
+                         {"answered": 1, "total": 3})
+        self.d.send(slug, self.d.task(slug)["wait"], text="why?")
+        self.assertEqual(self.d.task(slug)["progress"]["answered"], 1)
+        self.assertIsNone(self.d.task("CT-007-binance-clock")["progress"])
+
+    def test_a_desk_wait_leaves_the_queue_for_the_desk_line(self):
+        # D12. Red if the gate's finish left the task `waiting` (it would
+        # stay in "Waiting for you"), or if close() stopped refusing a
+        # desk wait.
+        slug = "GC2-042-gate-demo"
+        for _ in range(3):
+            self.d.send(slug, self.d.task(slug)["wait"], option="1")
+            self.clock.t += demo.REPLY_AFTER
+        v = self.d.task(slug)
+        self.assertEqual((v["state"], v["wait"], v["can_close"]),
+                         ("desk", None, False))
+        q = self.d.queue()
+        self.assertEqual([t["task"] for t in q["desk"]], [slug])
+        self.assertNotIn(slug, [t["task"] for t in q["tasks"]])
+        self.assertEqual(self.d.close(slug), (409, {
+            "ok": False, "reason": "still_waiting"}))
+        self.assertEqual(self.d.send(slug, "w-any", text="hi")[1]["reason"],
+                         "stale_wait")
+
+    def test_a_task_waiting_on_craig_cannot_be_closed(self):
+        # D13's hard rule. Red if _can_close stopped excluding `waiting`.
+        slug = "CT-007-binance-clock"
+        self.assertFalse(self.d.task(slug)["can_close"])
+        self.assertEqual(self.d.close(slug), (409, {
+            "ok": False, "reason": "still_waiting"}))
+        q = self.d.queue()
+        self.assertIn(slug, [t["task"] for t in q["tasks"]])
+        self.assertEqual(q["done"], [])
+
+    def answer_checkin(self):
+        slug = "PLAT-009-check-in"
+        self.d.send(slug, self.first_wait(slug), text="go")
+        self.clock.t += demo.REPLY_AFTER
+        return slug
+
+    def test_close_moves_an_answered_task_to_done(self):
+        slug = self.answer_checkin()
+        self.assertEqual(self.d.close(slug), (200, {"ok": True}))
+        q = self.d.queue()
+        self.assertNotIn(slug, [t["task"] for t in q["tasks"]])
+        self.assertEqual([t["task"] for t in q["done"]], [slug])
+        self.assertIsNotNone(q["done"][0]["closed_at"])
+        self.assertFalse(q["done"][0]["can_close"])
+        self.assertEqual(self.d.close(slug)[1]["reason"], "already_closed")
+
+    def test_done_holds_the_last_seven_days(self):
+        # Red if queue() dropped the DONE_DAYS window (Done grows forever)
+        # or applied it to the wrong clock.
+        slug = self.answer_checkin()
+        self.d.close(slug)
+        self.clock.t += demo.DONE_DAYS * 86400 - 1
+        self.assertEqual([t["task"] for t in self.d.queue()["done"]], [slug])
+        self.clock.t += 2
+        self.assertEqual(self.d.queue()["done"], [])
+        self.assertNotIn(slug, [t["task"] for t in self.d.queue()["tasks"]])
+
+    def test_a_closed_task_that_waits_again_returns_as_new(self):
+        # D13. Red if _agent_turn stopped clearing closed_at on a wait (the
+        # task would stay hidden in Done while waiting on Craig).
+        slug = self.answer_checkin()
+        self.d.task(slug)
+        self.d.close(slug)
+        self.d._agent_turn(self.d.tasks[slug], "One more question?", None,
+                           self.clock.t)
+        q = self.d.queue()
+        entry = [t for t in q["tasks"] if t["task"] == slug]
+        self.assertEqual(len(entry), 1)
+        self.assertEqual((entry[0]["state"], entry[0]["unseen"],
+                          entry[0]["closed_at"]), ("waiting", True, None))
+        self.assertEqual(q["done"], [])
+
+    def test_nothing_in_flight_can_be_closed(self):
+        # D18 (refines D13). Craig's answer is with the session: no Close
+        # until the reply is back. Red if _close_refusal stopped checking
+        # `pending` (Close flashed up while the next question was coming).
+        slug = "GC2-042-gate-demo"
+        for i in range(3):
+            self.d.send(slug, self.d.task(slug)["wait"], option="1")
+            self.assertFalse(self.d.task(slug)["can_close"])
+            self.assertEqual(self.d.close(slug)[1]["reason"], "in_flight")
+            self.clock.t += demo.PICKUP_AFTER
+            self.assertFalse(self.d.task(slug)["can_close"])
+            self.clock.t += demo.REPLY_AFTER
+        self.assertEqual(self.d.task(slug)["state"], "desk")
+
+    def test_a_closed_task_that_reaches_the_desk_lands_on_the_desk_line(self):
+        # Critique r2 finding 1, after D18 took away its original route
+        # (Close while in flight). A closed task whose session later stops
+        # for a desk keystroke must not hide in Done. Red if _agent_turn
+        # cleared closed_at only for `waiting`.
+        slug = self.answer_checkin()
+        self.assertEqual(self.d.close(slug), (200, {"ok": True}))
+        self.d._agent_turn(self.d.tasks[slug], "Ready for the verdict.", None,
+                           self.clock.t, state="desk")
+        q = self.d.queue()
+        self.assertEqual([t["task"] for t in q["desk"]], [slug])
+        self.assertEqual(q["done"], [])
+
+    def test_close_sees_a_reply_that_fell_due_unpolled(self):
+        # Critique r2 finding 2: the D13 race. A reply that waits on Craig
+        # has fallen due but nothing has polled; Close must judge the task
+        # as it is NOW. Red if close() skipped _advance: the stale pending
+        # would answer "in_flight" for a task that is in fact waiting on him.
+        slug = "CT-007-binance-clock"
+        self.d.send(slug, self.first_wait(slug), text="why B?")
+        self.clock.t += demo.REPLY_AFTER
+        self.assertEqual(self.d.close(slug), (409, {
+            "ok": False, "reason": "still_waiting"}))
+
+    def test_an_unread_reply_marks_an_answered_task_new(self):
+        # Red if _agent_turn marked only waiting replies unseen: Craig would
+        # not see that an answered task has a reply he has not read.
+        slug = "PLAT-009-check-in"
+        self.d.send(slug, self.first_wait(slug), text="go")
+        self.d.task(slug)
+        self.clock.t += demo.REPLY_AFTER
+        entry = [t for t in self.d.queue()["tasks"] if t["task"] == slug][0]
+        self.assertEqual((entry["state"], entry["unseen"]), ("working", True))
+
+    def test_an_ended_session_can_be_closed(self):
+        slug = "CT-007-binance-clock"
+        self.d.set_failure("session_ended")
+        self.d.send(slug, self.first_wait(slug), text="x")
+        self.assertTrue(self.d.task(slug)["can_close"])
+        self.assertEqual(self.d.close(slug)[0], 200)
+
+    def test_every_option_has_a_byline(self):
+        for t in demo._scripts().values():
+            for step in t["steps"]:
+                for o in step.get("options") or []:
+                    self.assertTrue(o["byline"].strip(), o["title"])
 
     def test_failures(self):
         slug = "CT-007-binance-clock"
@@ -241,6 +400,23 @@ class Http(unittest.TestCase):
         code, body = self.req("/api/send", {"task": slug, "wait": w,
                                             "text": "x"})
         self.assertEqual((code, body), (502, b"Bad Gateway\n"))
+
+    def test_close_over_http(self):
+        # Red if /api/close skipped the POST wall or the backend's refusal.
+        self.req("/api/demo", {"reset": True})
+        slug = "CT-007-binance-clock"
+        code, body = self.req("/api/close", {"task": slug},
+                              headers={"X-GC-Remote": ""})
+        self.assertEqual(code, 403)
+        code, body = self.req("/api/close", {"task": slug})
+        self.assertEqual((code, json.loads(body)["reason"]),
+                         (409, "still_waiting"))
+        code, body = self.req("/api/close", {"task": 7})
+        self.assertEqual((code, json.loads(body)["reason"]),
+                         (400, "bad_request"))
+        code, body = self.req("/api/close", {"task": "nope"})
+        self.assertEqual((code, json.loads(body)["reason"]),
+                         (404, "no_such_task"))
 
     def test_empty_text_is_refused(self):
         code, body = self.req("/api/send", {"task": "PLAT-009-check-in",

@@ -13586,6 +13586,9 @@ model_reasoning_effort = "high"
         ("remote/README.md", "--https"):
             "tailscale serve flag the run section quotes verbatim: the "
             "tailnet HTTPS port that proxies to the remote's loopback port",
+        ("remote/README.md", "--out"):
+            "remote/check.py's own required flag (the run-folder parent), "
+            "as ui/check.py's is in ui/README.md",
         ("docker/README.md", "--session-id"):
             "claude/docker argv element the container guide quotes",
         ("docker/README.md", "--dangerously-skip-permissions"):

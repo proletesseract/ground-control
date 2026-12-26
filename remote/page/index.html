@@ -1,22 +1,26 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
 <title>Ground Control remote (demo)</title>
 <link rel="stylesheet" href="/style.css">
 </head><body><main id="app">
 <p id="banner" role="note">Demo: replies are fake. Nothing reaches a session.</p>
 <p id="offline" role="status" hidden>Desktop unreachable, retrying…</p>
 <section id="queue-view" class="view">
- <header><h1>Waiting for you</h1>
-  <div class="tools"><button class="pill" id="voice" aria-pressed="true">Voice on</button><button class="pill" id="demo-pill">Demo</button></div></header>
+ <header><h1 id="queue-title">Waiting for you</h1>
+  <div class="tools"><button class="pill" id="settings">Settings</button><button class="pill" id="demo-pill">Demo</button></div>
+  <nav class="tabs" aria-label="Lists"><button class="tab" id="tab-queue" aria-pressed="true">Queue</button><button class="tab" id="tab-done" aria-pressed="false">Done</button></nav></header>
  <div class="scroll" id="queue"></div>
 </section>
 <section id="chat-view" class="view" hidden>
- <header><button class="icon" id="back" aria-label="Back to the queue">‹</button>
+ <header><button class="icon" id="back" aria-label="Back to the list">‹</button>
   <div class="who"><h1 id="chat-title"></h1><p id="chat-meta"></p></div></header>
  <div class="scroll" id="turns"></div>
- <footer><label for="box" class="sr">Your message</label>
-  <textarea id="box" rows="2" placeholder="Type, or use the keyboard's microphone"></textarea>
+ <footer id="compose"><label for="box" class="sr">Your message</label>
+  <!-- Not a login field: autofill and password-manager overlays stay off it
+       (an overlay taking focus drops the phone keyboard, D17). -->
+  <textarea id="box" rows="2" placeholder="Type, or use the keyboard's microphone" autocomplete="off"
+   data-bwignore="true" data-lpignore="true" data-1p-ignore="true" data-form-type="other"></textarea>
   <button class="b go" id="send" disabled>Send</button></footer>
 </section>
 <div id="shade"></div>

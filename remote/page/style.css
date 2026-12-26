@@ -11,17 +11,23 @@ h1,h2,p,ul{margin:0}a{color:var(--go);font-weight:600}
 #offline{background:var(--bads);color:var(--bad);font-size:15px;font-weight:650;padding:7px 18px;text-align:center}
 .view{flex:1;min-height:0;display:flex;flex-direction:column}
 header{padding:12px 18px 8px;display:flex;flex-wrap:wrap;align-items:center;gap:10px}
-header h1{font-size:22px;line-height:1.2;flex:1}
-.tools{display:flex;gap:8px}
+header h1{font-size:21px;line-height:1.2;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tools{display:flex;gap:6px}.tools .pill{padding:6px 12px}
 .pill{border:1.5px solid var(--line);border-radius:99px;padding:9px 15px;min-height:44px;font-size:15px;font-weight:600;background:var(--card);white-space:nowrap}
 .pill[aria-pressed=false]{color:var(--mut)}
 .icon{min-width:48px;min-height:48px;border-radius:14px;font-size:30px;line-height:1;background:var(--card);border:1.5px solid var(--line)}
-.who{flex:1;min-width:0}.who h1{font-size:20px}.who p{color:var(--mut);font-size:15px}
+.who{flex:1;min-width:0}.who h1{font-size:20px}.who p{color:var(--mut);font-size:15px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .scroll{flex:1;min-height:0;overflow-y:auto;padding:4px 18px 14px;display:flex;flex-direction:column;gap:10px}
 .row{text-align:left;background:var(--card);border:1px solid var(--line);border-radius:20px;padding:14px 16px;min-height:60px;display:grid;gap:3px}
 .row b{font-size:18px;display:flex;align-items:center;gap:8px}.row .meta{color:var(--mut);font-size:15px}
 .dot{width:11px;height:11px;border-radius:50%;background:var(--go);flex:none}
-.empty{text-align:center;color:var(--mut);padding:40px 0 14px;display:grid;gap:16px}
+.empty{text-align:center;color:var(--mut);padding:28px 0 10px;display:grid;gap:16px}
+.tabs{flex-basis:100%;display:flex;gap:6px}
+.tab{flex:1;min-height:44px;border-radius:12px;font-size:15px;font-weight:650;color:var(--mut);border:1.5px solid var(--line)}
+.tab[aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:var(--card)}
+.sub{font-size:15px;font-weight:650;color:var(--mut);margin:10px 2px 0}
+.row.quiet{background:var(--soft)}
+.deskline{text-align:left;color:var(--mut);font-size:15px;font-weight:600;min-height:48px;padding:8px 4px;border-top:1px solid var(--line);margin-top:6px}
 .turn{max-width:88%;border-radius:18px;padding:11px 14px;display:grid;gap:6px}
 .turn p{white-space:pre-wrap;overflow-wrap:anywhere}
 .turn.agent{align-self:flex-start;background:var(--card);border:1px solid var(--line);border-bottom-left-radius:6px}
@@ -32,10 +38,29 @@ header h1{font-size:22px;line-height:1.2;flex:1}
 .turn .mono{color:var(--mut)}
 .spk{min-height:44px;border-radius:12px;padding:0 12px;font-size:15px;font-weight:650;border:1.5px solid var(--line)}
 .spk[aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:var(--card)}
-.opts{display:grid;gap:10px}
-.opt{background:var(--card);border:1.5px solid var(--line);border-radius:16px;padding:14px 16px;display:grid;gap:6px}.opt.r{border:2px solid var(--go)}
-.opt .lab{font-size:15px;font-weight:650;color:var(--mut);display:flex;gap:8px;align-items:center}
+.opts{display:grid;gap:6px}
+/* D17: one option = two short lines and a small "Details" link, the pick
+   button beside them. Nothing in a row wraps but the title itself. */
+.opt{background:var(--card);border:1.5px solid var(--line);border-radius:14px;padding:4px 8px 4px 2px;display:grid;grid-template-columns:1fr auto;align-items:center;column-gap:6px}.opt.r{border:2px solid var(--go)}
+.optx{text-align:left;display:grid;gap:1px;padding:5px 8px;border-radius:10px;min-width:0}
+.optx .top{display:flex;align-items:baseline;gap:8px;min-width:0}
+.optx b{font-size:17px;line-height:1.3}
+.badge{flex:none;min-width:24px;height:24px;border-radius:12px;background:var(--soft);color:var(--mut);font-size:15px;font-weight:700;line-height:24px;text-align:center;align-self:center}
+.opt.r .badge{background:var(--gos);color:var(--go)}
+.by{color:var(--mut);font-size:15px;line-height:1.35}
+.foot{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.foot .tag{font-size:15px;font-weight:650;white-space:nowrap}
+.more{color:var(--go);font-size:15px;font-weight:650;line-height:1.3}
+/* .opt .pick, not .pick: the generic .b rule below would win on order. */
+.opt .pick{min-height:44px;padding:0 12px;font-size:15px;white-space:nowrap;border-radius:12px}
+.detail{grid-column:1/-1;padding:0 10px 6px 42px}
+.rowx{position:relative}
+/* The pill sits on the title line, the row's shortest, so the meta line
+   keeps its full width (D18). */
+.rowx .row{width:100%}.rowx .row b{padding-right:132px;min-height:40px}
+.done-pill{position:absolute;right:10px;top:8px;min-height:44px;padding:0 12px}
+.closer{width:100%}
 .tag{background:var(--gos);color:var(--go);border-radius:99px;padding:1px 9px}
+.tag.quiet{background:var(--soft);color:var(--mut)}
 .opt p,.note p,.old{color:var(--mut);font-size:15px}
 .old{padding-left:4px;list-style:none}
 .status{align-self:flex-end;color:var(--mut);font-size:15px}.status.mid{align-self:center;text-align:center}
@@ -48,6 +73,6 @@ textarea{font:inherit;color:inherit;background:var(--card);border:1.5px solid va
 .sheet.on{display:grid}.sheet h2{font-size:22px;line-height:1.2}.sheet>p{color:var(--mut)}
 .sheet .mono{background:var(--soft);border-radius:12px;padding:12px}
 #shade{position:absolute;inset:0;background:#0007;display:none;z-index:2}#shade.on{display:block}
-#toast{position:absolute;left:18px;right:18px;bottom:110px;background:var(--ink);color:var(--card);border-radius:14px;padding:12px 14px;font-size:15px;z-index:4}
+#toast{position:absolute;left:18px;right:18px;top:calc(56px + env(safe-area-inset-top));background:var(--ink);color:var(--card);border-radius:14px;padding:12px 14px;font-size:15px;z-index:4}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;scroll-behavior:auto!important}}
