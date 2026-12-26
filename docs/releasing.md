@@ -18,9 +18,12 @@ rules keep that true.
    GitHub release from it. Anything else (`v1.5.0-rc1`,
    `1.5.0`, `release-1.5`) is never chosen by `gc update`, which makes a
    pre-release tag safe for testing.
-2. **`main` moves only at a release.** Ongoing work lands on `develop`,
-   cut from `v1.0.0`, and reaches `main` when it is tagged. A stamp copies
-   `main` as it stands. A stamp taken from a commit past the newest tag
+2. **`main` moves only at a release.** Ongoing work lands on a branch,
+   and reaches `main` in the same step that tags it: merge, then tag at
+   once, so `main` never sits ahead of its newest tag for users. Ongoing
+   2.0 work lands on `v2`, cut from `main` at its newest tag (rule 4 says
+   which of it may reach `main` before 2.0 ships). A stamp copies `main`
+   as it stands. A stamp taken from a commit past the newest tag
    finds no base until a later tag's history contains that commit: until
    then its operator has to name one with `--base`.
 3. **A release never changes `instance.md`.** It ships blank and is the
@@ -28,11 +31,19 @@ rules keep that true.
    would see a conflict in a file the engine has no business touching.
    The same holds, in spirit, for the README files under `domains/` and
    `proposals/`.
-4. **1.x tags are never cut from a branch that 2.0 work has merged into.**
-   A 2.0 redesign lives on `develop` until it ships. The template's own
-   Ground Control project is to declare `base_branch: develop` in its
-   `project.md` once `develop` exists, so tasks start from it, while `main` stays the
-   released 1.x line. When 2.0 ships, it is merged to `main` and
+4. **2.0 work reaches a 1.x tag only when it only adds things.** A 2.0
+   piece that only adds — new files, a new optional behaviour, a new
+   read-only mount — may merge to `main` and is tagged as the next
+   `v1.x.0` in the same step (rule 2). A piece that changes what `gc`
+   enforces at a gate (stages, stamps, lint) or how a container is walled
+   (mount permissions) waits on `v2` for `v2.0.0`. Wording conventions
+   for how an agent talks to the operator are not such a change. While
+   everything on `v2` only adds, `v2` itself can merge into `main`; once
+   it holds a piece that waits, it no longer can, and an additive piece
+   reaches `main` only from a branch that carries nothing of `v2` that
+   `main` lacks. The template's own Ground Control project is to declare
+   `base_branch: v2` in its `project.md` once `v2` exists, so tasks start
+   from it, while `main` stays the released 1.x line. When 2.0 ships, it is merged to `main` and
    tagged `v2.0.0`. Instances do not take it until their operator runs
    `gc update --major`. A 1.x fix after that is tagged on a `release/1.x`
    branch cut from the last 1.x tag. `gc update` reads tags, not

@@ -31,9 +31,11 @@ The one discipline that never compresses: **options before code.**
    request to write up a plan of the work for review, so write no plan
    document and list no session steps. In a few sentences (it should fit
    on half a screen): what the task is, what the brief/braindump gives
-   you, and what you'll interview the operator about first. Then end
-   with ONE direct question they can answer straight away — the first
-   interview question itself, or "anything to add before we start?" —
+   you, and what you'll interview the operator about first. Separate what
+   you need from them before the interview from what recon will find
+   later; here the interview IS the main work, so there are often
+   no pre-work questions at all. End on the start card (constitution,
+   `## Rounds` step 6) — its main-work option is starting the interview —
    and STOP until they answer. Never close on a status line ("I've
    changed nothing else"): the last line is the call to action.
 

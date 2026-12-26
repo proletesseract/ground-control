@@ -2185,6 +2185,49 @@ def branch_prefix(root):
     return val
 
 
+# How a task's event log is kept (GC2-001, docs/event-log.md).
+EVENT_LOG_STORAGE = ("local", "encrypted", "plain")
+
+
+def event_log_storage(root):
+    """`.gc/settings.json`'s event-log storage, as (mode, recipient).
+
+    "eventLogStorage" is "local" (the plain files stay on this machine),
+    "encrypted" (each finished launch's file is also compressed, encrypted
+    to "eventLogRecipient" with `age`, and committed) or "plain" (the event
+    files themselves are committed — which also needs the engine's
+    .gitignore line for `events/` removed). Unset, it is "encrypted" when a
+    recipient is named and "local" otherwise. The file lives under the
+    instance's `.gc/`, which a contained session cannot write, so a session
+    cannot add a recipient. RAISES ValueError on an unreadable file or a
+    bad value, like branch_prefix; the logging path catches it, says so in
+    one line and keeps the log local (criterion 13)."""
+    cfg = Path(root) / ".gc" / "settings.json"
+    if not cfg.is_file():
+        return "local", None
+    try:
+        import json
+        data = json.loads(cfg.read_text()) or {}  # host-io: .gc/settings.json is governance
+    except Exception as e:
+        raise ValueError("%s is not readable JSON (%s)" % (cfg, e))
+    recipient = data.get("eventLogRecipient")
+    if recipient is not None and (
+            not isinstance(recipient, str) or not recipient.strip()
+            or recipient.startswith("-") or "\n" in recipient):
+        raise ValueError("%s: \"eventLogRecipient\" must be one age public "
+                         "key (age1…), got %r" % (cfg, recipient))
+    mode = data.get("eventLogStorage")
+    if mode is None:
+        mode = "encrypted" if recipient else "local"
+    if mode not in EVENT_LOG_STORAGE:
+        raise ValueError("%s: \"eventLogStorage\" must be one of %s, got %r"
+                         % (cfg, ", ".join(EVENT_LOG_STORAGE), mode))
+    if mode == "encrypted" and not recipient:
+        raise ValueError("%s: \"eventLogStorage\" is \"encrypted\" but no "
+                         "\"eventLogRecipient\" is named" % cfg)
+    return mode, (recipient.strip() if recipient else None)
+
+
 # Where `gc update` looks for releases unless `.gc/settings.json` names
 # another source (a fork, a mirror). https, not ssh: a stamped instance's
 # operator may have no key for the public repo, and reading public tags
@@ -4523,7 +4566,7 @@ def gc_commit(root, message, paths, strict=True):
     `["."]`). The commit pathspec is not the caller's raw list but the
     STAGED set: after the add loop, what `git diff --cached` reports
     under `paths` IS "what is there to commit" (F45; the F20
-    stale-element hazard is strict=False's alone — for the nine strict
+    stale-element hazard is strict=False's alone — for the strict
     callers a stale path already dies at the ADD loop, before any
     derivation exists). That is a claim about which files the commit
     NAMES, not about their content: a pathspec'd commit takes WORKTREE
@@ -4539,7 +4582,8 @@ def gc_commit(root, message, paths, strict=True):
     `:(literal)` pathspecs — a nested instance commits correctly instead
     of failing every keystroke.
 
-    strict=False (recovery's mode only) makes the WHOLE call
+    strict=False (recovery's mode, and the launch's event-log commit after
+    a session, GC2-001 — both must never die) makes the WHOLE call
     refusal-returning: empty paths, the merge backstop, and every git
     failure return False — nothing raises or dies (drycheck2 #1)."""
     # MATERIALIZED FIRST: `paths` is consumed three times below (guard,
