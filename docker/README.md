@@ -151,7 +151,21 @@ stands; one that was never built is refused at preflight. Any other
 image — another tag, no Dockerfile here, a `FROM` outside this family —
 gets a warning naming the lag and is left for you to rebuild by hand.
 
-The trigger is the Claude Code version ALONE. A change to anything else an
+The trigger is the Claude Code version, with one exception: the base must
+also carry `age`, which the event log's encrypted backup runs inside it
+(`docs/event-log.md`, "The encrypted backup"). A base built before `age` was
+added has no `gc.age` label, and the first `gc launch` after the update
+rebuilds the base once for it, at the Claude Code version it already has;
+derived images are left alone, since only the base encrypts. If that
+rebuild fails, the launch goes on, says the backup waits until age is
+available, and the next launch tries again. To do it by hand instead, from
+the instance root:
+
+```
+docker build -t ground-control:latest docker/
+```
+
+Otherwise the version is the only trigger. A change to anything else an
 image bakes in — `managed-settings.json`, `gc-shim`, a Dockerfile or its
 `ARG` pins — reaches no session until the next release: rebuild by hand,
 the base first and then every derived image built on it (the build lines

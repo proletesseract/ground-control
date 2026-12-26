@@ -225,7 +225,8 @@ line, is not caught.
 Any string longer than 200,000 characters is cut, and `data.truncated`
 records the field and its original length. Redaction runs on the whole
 string first, so a key is never half-kept at the cut; its patterns are
-linear in the string's length. A message over 4 MiB is dropped
+linear in the string's length (the matrix times every pattern the collector
+runs on sender text against long runs of what it repeats). A message over 4 MiB is dropped
 whole, because the size check runs before the cut. The drop is logged as a
 failure.
 
@@ -246,7 +247,12 @@ failure.
   container cannot reach the socket, the launch goes on and says so in one
   line afterwards. A failure anywhere in logging never stops or blocks a
   session or a keystroke. Failures are counted in `.gc/launches.log`, which
-  carries error messages only, never event text.
+  carries error messages only, never event text: a message the collector
+  refuses is logged by the refusal's kind and the message's size.
+- **A session can suppress host events.** Every `host.jsonl` write takes a
+  bounded lock on the file, and a session can hold that lock through its
+  read-only mount, so a keystroke's `transition` is then dropped after the
+  wait (the keystroke itself goes on, and its git commit still records it).
 - **The transcript is the harness's internal format** and is read
   defensively. Known gaps: an interrupt during a tool call may leave no end
   mark, so that turn is reported `partial` and the next turn's report
@@ -259,7 +265,23 @@ failure.
 
 `.gc/settings.json` (not in git) names the mode. Every launch prints one
 line saying which mode is active, because a fresh clone has no settings
-file and would otherwise stop backing up silently.
+file and would otherwise stop backing up silently. That line scrolls away
+when the session starts, so the session's status line carries the same
+answer as a marker:
+
+| Marker | Meaning |
+|---|---|
+| `log: encrypted` | This launch will be backed up when it ends |
+| `log: backup waits for age` | Encrypted mode, but the image cannot encrypt yet (below); nothing is lost |
+| `log: local only` | Local mode, or a storage setting that cannot be used |
+| `log: plain, committed` | Plain mode |
+| `log: plain, not committed` | Plain mode, but `.gitignore` still excludes `events/` |
+| `log: off` | No event socket: this session's events are not being logged |
+
+The launcher classifies the state once and both the line and the marker
+read it, so the marker never says "encrypted" for a launch that will not be
+backed up. A backup that then fails at session end says so in its own line.
+A session on the host (not started by `gc launch`) shows no marker.
 
 | Mode | Setting | What is committed |
 |---|---|---|
@@ -279,23 +301,36 @@ finished launch file of the task that has no backup yet (one an earlier
 failure left behind). It encrypts each whole file to the recipient with
 [`age`](https://github.com/FiloSottile/age) and writes it to
 `event-backups/<launch-id>.jsonl.gz.age`. A backup is written once and never
-rewritten. Then it commits the task's `event-backups/`, and nothing else,
+rewritten.
+
+`age` runs inside the base image, `ground-control:latest`, so the host needs
+nothing installed: the launcher runs `docker run --rm -i --network none
+--pull never --entrypoint age ground-control:latest --encrypt --recipient …`,
+with the compressed file on its stdin and the ciphertext on its stdout, and
+no mount. A host `age` is never used. A base image built before `age` was
+added has no `gc.age` label; the launch rebuilds it (`docker/README.md`). If
+that rebuild fails (offline, say), the launch says the backup waits until
+age is available, and nothing is lost: the next launch that can encrypt
+backs up every finished launch that has none. Then it commits the task's `event-backups/`, and nothing else,
 because the task's last close may already have run; a backup whose commit
 failed is committed by the next launch or close.
 
-It fails closed. If `age` is missing, the key is unusable or the encryption
-fails, nothing is written at the backup name, nothing is committed, and the
-launcher says so in one line. Another launch's file counts as finished
+It fails closed. If the key is unusable, the encryption fails or its output
+is not age ciphertext, nothing is written at the backup name, no plain text
+is committed, and the launcher says so in one line. Another launch's file counts as finished
 only once it ends with `session_ended`, so the file of a launcher that died
 stays local only. `host.jsonl` is not backed up:
 each transition already leaves a commit.
 
-Key setup, once:
+Key setup, once, with the image's `age-keygen` (it prints "Public key:
+age1…"):
 
 ```
-sudo apt install age                 # or a current release: github.com/FiloSottile/age/releases
-age-keygen -o ~/gc-event-log.key     # prints "Public key: age1…"
+(umask 077; docker run --rm --network none --pull never --entrypoint age-keygen ground-control:latest > ~/gc-event-log.key)
 ```
+
+A host `age-keygen -o ~/gc-event-log.key` (`sudo apt install age`) does the
+same.
 
 Put the contents of `~/gc-event-log.key` in your password manager, then
 name the public key in the instance's `.gc/settings.json`:
@@ -304,7 +339,14 @@ name the public key in the instance's `.gc/settings.json`:
 { "eventLogRecipient": "age1…" }
 ```
 
-Decrypt one backup:
+Decrypt one backup, with the image (the key is mounted read-only, as your
+own user so the container can read it; nothing else goes in):
+
+```
+docker run --rm -i --network none --pull never --user "$(id -u)" --mount type=bind,source="$HOME/gc-event-log.key",target=/key,readonly --entrypoint age ground-control:latest --decrypt -i /key < event-backups/<launch-id>.jsonl.gz.age | gunzip > <launch-id>.jsonl
+```
+
+or with a host `age`:
 
 ```
 age --decrypt -i ~/gc-event-log.key event-backups/<launch-id>.jsonl.gz.age | gunzip > <launch-id>.jsonl

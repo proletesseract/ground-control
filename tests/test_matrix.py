@@ -5796,12 +5796,13 @@ model_reasoning_effort = "high"
     _ri_calls = []
 
     def _stub_refresh(label_version, latest="9.9.9", registry_fail=False,
-                      build_rc=0, docker_on_path=True):
+                      build_rc=0, docker_on_path=True, age_label=True):
         """Wire the stubs for one _refresh_image scenario; returns the
         recorded subprocess argvs (shared _ri_calls, cleared).
         `label_version` is one label for every image, or {tag: label} —
         a tag absent from the dict is an image docker cannot find.
-        `build_rc` is one exit code for every build, or {tag: rc}."""
+        `build_rc` is one exit code for every build, or {tag: rc}.
+        `age_label`: whether the listing shows the base with gc.age."""
         del _ri_calls[:]
 
         def fake_urlopen(url, timeout=None):
@@ -5819,6 +5820,10 @@ model_reasoning_effort = "high"
                 return type("R", (), {"returncode": 0 if found else 1,
                                       "stdout": labels.get(argv[-1], "")
                                       + "\n", "stderr": ""})()
+            if argv[:2] == ["docker", "images"] and "label=gc.age" in argv:
+                return type("R", (), {"returncode": 0, "stderr": "",
+                                      "stdout": "0123456789ab\n"
+                                      if age_label else ""})()
             rc = (build_rc.get(argv[3], 0) if isinstance(build_rc, dict)
                   else build_rc)
             return type("R", (), {"returncode": rc, "stdout": "",
@@ -5873,6 +5878,29 @@ model_reasoning_effort = "high"
         check("current image: registry consulted, no rebuild",
               any(c[0] == "urlopen" for c in _ri_calls) and not _builds(),
               str(_ri_calls))
+
+        # A base built before age (D30 (3)): rebuilt at launch although its
+        # Claude Code is current, asked through the listing, never `image
+        # inspect` (G2), and nothing else is rebuilt for it. Mutation:
+        # dropping the no-age arm (no build); asking it of every image in
+        # the chain (derived images rebuilt too).
+        _stub_refresh(_fresh, age_label=False)
+        out = _refresh_quiet(ri_root, "ground-control-ui:latest")
+        _listed = [c for c in _ri_calls if c[:2] == ["docker", "images"]]
+        check("a base without the age label is rebuilt once, alone, at the "
+              "current version, and says why",
+              _built_tags() == ["ground-control:latest"]
+              and "CLAUDE_CODE_VERSION=9.9.9" in _builds()[0]
+              and "predates the event log's age (no gc.age label)" in out
+              and _listed and all(
+                  c == ["docker", "images", "-q", "--filter", "label=gc.age",
+                        "ground-control:latest"] for c in _listed),
+              str(_ri_calls) + out)
+        # Mutation: treating the base as stale whatever its label says.
+        _stub_refresh(_fresh, age_label=True)
+        out = _refresh_quiet(ri_root, "ground-control-ui:latest")
+        check("a current base with the age label is not rebuilt",
+              not _builds(), str(_ri_calls) + out)
 
         _stub_refresh("9.9.8")
         gc_cli._refresh_image(root, "ground-control:latest")
@@ -13627,6 +13655,22 @@ model_reasoning_effort = "high"
             "own commits from a `gc refresh --merge`",
         ("docs/event-log.md", "--decrypt"):
             "age CLI flag in the command that decrypts an event-log backup",
+        ("docs/event-log.md", "--encrypt"):
+            "age CLI flag in the encrypt command the launcher runs (D30)",
+        ("docs/event-log.md", "--recipient"):
+            "age CLI flag in the encrypt command the launcher runs (D30)",
+        ("docs/event-log.md", "--rm"):
+            "docker run flag in the image's age commands (D30, D31)",
+        ("docs/event-log.md", "--network"):
+            "docker run flag in the image's age commands (D30, D31)",
+        ("docs/event-log.md", "--pull"):
+            "docker run flag in the image's age commands (D30, D31)",
+        ("docs/event-log.md", "--entrypoint"):
+            "docker run flag in the image's age commands (D30, D31)",
+        ("docs/event-log.md", "--user"):
+            "docker run flag in the image's decrypt command (D30, G6)",
+        ("docs/event-log.md", "--mount"):
+            "docker run flag in the image's decrypt command (D30, G6)",
     }
     _reg_flags = set()
     for _n in _a4.walk(_a4.parse((root / "bin" / "gc").read_text())):
@@ -19186,15 +19230,29 @@ def run_event_log(tmp, root, gc_tty, src_repo, github, rt_round, s2_ready,
     finally:
         ev.os.open = _real_open
     _src = (root / "lib/events.py").read_text()
-    # Mutation: any write path that truncates, or a second opener that
-    # writes ("w"/"r+" mode) -> red.
+    # The module's writing `os.open`s are exactly two: the event writer
+    # (`_append_line`) and the backup's temp file in `.gc/` (`backup_launch`,
+    # O_EXCL), which is never an event file.
+    import ast as _ast0
+    _wopens = sorted(
+        _fn.name for _fn in _ast0.walk(_ast0.parse(_src))
+        if isinstance(_fn, _ast0.FunctionDef)
+        for _c in _ast0.walk(_fn)
+        if isinstance(_c, _ast0.Call) and _ast0.unparse(_c.func) == "os.open"
+        and re.search(r"O_WRONLY|O_RDWR", _ast0.unparse(_c)))
+    # `os.fdopen` is not matched by the mode test: it only wraps a
+    # descriptor whose flags the `os.open` census above already checks.
+    # Mutation: any write path that truncates, a second opener that writes
+    # ("w"/"r+" mode, or another writing os.open) -> red.
     check("the writer opens only for append (O_APPEND, O_NOFOLLOW, never "
-          "O_TRUNC), and the module has no other writing open",
+          "O_TRUNC), and the module's only other writing open is the "
+          "backup's temp file",
           len(seen_flags) == 1 and seen_flags[0] & os.O_APPEND
           and seen_flags[0] & os.O_NOFOLLOW and not seen_flags[0] & os.O_TRUNC
           and "O_TRUNC" not in _src
-          and not re.search(r"""open\([^)]*["'](w|a|r\+|x)""", _src),
-          str(seen_flags))
+          and not re.search(r"""(?<!fd)open\([^)]*["'](w|a|r\+|x)""", _src)
+          and _wopens == ["_append_line", "backup_launch"],
+          "%s %s" % (seen_flags, _wopens))
     # A planted link is refused, never written through. Mutation: drop
     # O_NOFOLLOW.
     outside = tmp / "ev-outside.txt"
@@ -19645,8 +19703,46 @@ def run_event_log(tmp, root, gc_tty, src_repo, github, rt_round, s2_ready,
     estub = tmp / "ev-stub-sender"
     estub.mkdir()
     (estub / "docker").write_text(r'''#!/usr/bin/env python3
-import json, os, subprocess, sys
+import hashlib, json, os, subprocess, sys, time
 a = sys.argv[1:]
+
+
+def age_log(rec):
+    if os.environ.get("GC_AGE_LOG"):
+        with open(os.environ["GC_AGE_LOG"], "a") as f:
+            f.write(json.dumps(rec) + "\n")
+
+
+# The base image's age label, as the listing answers it (GC_STUB_AGE_LABEL
+# "0": a base built before age).
+if a[:1] == ["images"]:
+    if any(x == "label=gc.age" for x in a):
+        if os.environ.get("GC_STUB_AGE_LABEL", "1") == "1":
+            print("0123456789ab")
+    sys.exit(0)
+if a[:1] == ["rm"]:
+    age_log({"argv": a})
+    sys.exit(0)
+# `docker run ... --entrypoint age <image> --encrypt ...`: plays age in the
+# image. Logs its argv and stdin; GC_AGE_MODE "ok" writes a ciphertext
+# stand-in (age's real header + a digest of the input) to stdout; "fail"
+# writes nothing and exits 1; "partial" writes it THEN exits 3; "plain"
+# exits 0 echoing its input (not ciphertext); "hang" sleeps.
+if a[:1] == ["run"] and "--entrypoint" in a \
+        and a[a.index("--entrypoint") + 1] == "age":
+    data = sys.stdin.buffer.read()
+    age_log({"argv": a, "stdin": data.hex()})
+    mode = os.environ.get("GC_AGE_MODE", "ok")
+    if mode == "hang":
+        time.sleep(30)
+    if mode == "fail":
+        sys.stderr.write("age: stub failure\n")
+        sys.exit(1)
+    out = data if mode == "plain" else (
+        b"age-encryption.org/v1\n-> stub\n"
+        + hashlib.sha256(data).hexdigest().encode() + b"\n")
+    sys.stdout.buffer.write(out)
+    sys.exit(3 if mode == "partial" else 0)
 if "inspect" in a:
     if any("claude-code-version" in x for x in a):
         print("2.1.358")
@@ -19658,7 +19754,10 @@ for i, x in enumerate(a):
     if x == "--mount" and "target=%s," % os.environ["GC_EV_SOCKDIR"] in a[i + 1] + ",":
         src = [p[7:] for p in a[i + 1].split(",") if p.startswith("source=")][0]
 host_sock = os.path.join(src, os.environ["GC_EV_SOCKNAME"]) if src else None
+state = os.path.join(src, "state") if src else None
 rec = {"mount": src, "socket": bool(host_sock and os.path.exists(host_sock)),
+       "state": open(state).read().strip()
+       if state and os.path.exists(state) else None,
        "readonly": any(
     x.startswith("type=bind,source=%s,target=" % src) and x.endswith(",readonly")
     for x in a) if src else None}
@@ -20024,9 +20123,7 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
           "broken line; each refusal is a line in the launch log",
           [e["type"] for e in mine] == ["notification", "prompt_submitted"]
           and logtxt.count("not recorded") == 4
-          and logtxt.count("is not a type a session may send") == 3
-          and "'session_ended'" in logtxt
-          and "transition" in logtxt and "made_up" in logtxt
+          and logtxt.count("its type is not one a session may send") == 3
           and le.failures == 4, logtxt[-600:])
     if len(mine) == 2:
         pd = mine[1]["data"]
@@ -20035,6 +20132,44 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
               len(pd["text"]) == ev.MAX_TEXT
               and pd.get("truncated") == {"text": ev.MAX_TEXT + 10},
               str(pd.get("truncated")))
+
+    # `redactions` and `truncated` say what the HOST did, so a sender's own
+    # never reach the log (review r1, A4); and a refusal's line in the
+    # launch log names its kind and size, never what was sent (A5, the
+    # docs' "error messages only, never event text"). Mutation: dropping
+    # either pop in `Collector.handle`; logging a refusal's `str(err)` (the
+    # old `%r` of the type) or any error's text in place of `_refusal`.
+    le8 = ev.LaunchEvents(root, ctask, cst, "plan", "claude", log=clog)
+    cdir8 = Path(_tf.mkdtemp(prefix="gcev-"))
+    col8 = ev.Collector(le8, cdir8)
+    col8.start()
+    _mark = "MARK-" + "q7" * 20
+
+    def raw_send8(obj):
+        s8 = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        s8.connect(str(cdir8 / ev.SOCKET_NAME))
+        s8.sendall(json.dumps(obj).encode())
+        s8.close()
+
+    raw_send8({"type": "notification", "data": {
+        "provider_session_id": "z", "kind": "k", "message": "plain",
+        "redactions": {"aws-key": 9}, "truncated": {"message": 1}}})
+    raw_send8({"type": _mark, "data": {}})
+    raw_send8({"type": "notification", "data": _mark})
+    _time.sleep(0.5)
+    col8.stop()
+    got8 = session_events("EV-S1").get(le8.id, [])
+    log8 = "".join(l for l in clog.read_text().splitlines(True)
+                   if le8.id in l)
+    check("a sender's own redactions and truncated never reach the log",
+          len(got8) == 1 and "redactions" not in got8[0]["data"]
+          and "truncated" not in got8[0]["data"], str(got8)[:400])
+    check("a refused message's launch-log line names its kind and size, "
+          "never its content",
+          _mark not in log8 and log8.count("not recorded") == 2
+          and re.search(r"its type is not one a session may send "
+                        r"\(\d+ bytes\)", log8)
+          and re.search(r"ValueError \(\d+ bytes\)", log8), log8[-600:])
 
     # The prompt flags, directly. Mutation: INJECTED.search (a prompt that
     # merely quotes the wrapper is the operator's); the opening prompt
@@ -20671,6 +20806,152 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
     check("redaction of a 1 MB line of key ids finishes in seconds",
           _dt < 10, "%.1fs" % _dt)
 
+    # Every regex the collector runs on text a session sent stays linear
+    # (review r1, A1; criterion 13): `re` holds the GIL, so one pattern that
+    # backtracks on a long run stalls the launcher. The test iterates
+    # `sender_text_patterns()`, keyed "<name>#<n>" (n-th entry of that
+    # name), and fails on an entry with no probe — a pattern added there
+    # later is covered by construction. A probe is (prefix, unit, k, key,
+    # tail): prefix + unit*k + key must MATCH as the collector asks it, so
+    # the unit really is a run the pattern repeats (for the name pattern,
+    # the separator itself); prefix + unit*N + tail, N chars of units, is
+    # then timed by the monotonic clock in a child killed at PROBE_KILL s.
+    # Bound and kill leave 10x headroom both ways: every probe of today's
+    # tree runs under BOUND/10, and the r4 separator takes ~46 s at N.
+    # A probe times the run AFTER its prefix, so each seam (after the name,
+    # after the bracket group, after the operator) has a prefix of its own.
+    # Mutation: restoring `[ \t]*(?:=>|[:= \t])[ \t]*` in aws-secret#1
+    # (killed at 5 s); `[ \t]*` added after the bracket group's `\]` (the
+    # "[None]" probes); a pattern added to sender_text_patterns() with no
+    # probe; a probe whose run is not the pattern's (no match).
+    _S40 = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    _ID = "AKIAIOSFODNN7EXAMPLE"
+    PROBES = {
+        "anthropic-key#1": [("sk-ant-api03-", "A", 20, "", "!"),
+                            ("sk-ant-", "a", 4, "03-" + "A" * 20, "!"),
+                            ("", "sk-ant-", 1, "api03-" + "A" * 20, "!")],
+        "github-token#1": [("ghp_", "a", 36, "", "!"),
+                           ("github_pat_", "a", 22, "", "!"),
+                           ("", "ghp_", 1, "a" * 36, "!")],
+        "aws-secret#1": [("secret key", " ", 1, _S40, "!"),
+                         ("secret key", "\t", 1, _S40, "!"),
+                         ("secret key:", " ", 1, _S40, "!"),
+                         ("secret key =>", " ", 1, _S40, "!"),
+                         ("secret key", " ", 1, "[None]: " + _S40, "!"),
+                         ("secret key [None]", " ", 1, ": " + _S40, "!"),
+                         ("secret key [None]:", " ", 1, _S40, "!"),
+                         ("", "secret key ", 1, _S40, "!")],
+        "aws-secret#2": [(_ID, " ", 1, _S40, "!"),
+                         (_ID + " ", "a", 40, "", "!"),
+                         ("", _ID + " ", 1, _S40, "!")],
+        "aws-secret#3": [("", "a", 40, " " + _ID, "!"),
+                         (_S40, " ", 1, _ID, "!"),
+                         ("", _S40 + " ", 1, _ID, "!")],
+        "aws-key#1": [("AKIA", "A", 16, "", "!"),
+                      ("", "AKIA", 1, "A" * 16, "!")],
+        "injected#1": [("Another Claude session sent a message:", " ", 1,
+                        "<agent-message", "x")],
+        "slash-command#1": [("", " ", 1, "/afk", "x"),
+                            ("/a", "b", 1, "", "!")],
+    }
+    RUN_CHARS, BOUND, PROBE_KILL = 50_000, 0.5, 5.0
+    _reg, _seen = {}, {}
+    for _name, _rx, _how in ev.sender_text_patterns():
+        _seen[_name] = _seen.get(_name, 0) + 1
+        _reg["%s#%d" % (_name, _seen[_name])] = (_rx, _how)
+    check("every regex the collector runs on sender text has a probe, and "
+          "every probe names one",
+          set(_reg) == set(PROBES) and all(PROBES.values())
+          and all(rx is not None for rx, _ in _reg.values()),
+          "no probe: %s; stale: %s; unloaded: %s" % (
+              sorted(set(_reg) - set(PROBES)), sorted(set(PROBES) - set(_reg)),
+              sorted(k for k, (rx, _) in _reg.items() if rx is None)))
+    # The registry is the whole set: every compiled pattern lib/events.py
+    # holds is in it (one exemption, below), every `_pattern(...)` it loads
+    # is in it, and no function compiles or runs a regex of its own.
+    # Mutation: a `re.search(...)` in a handler, a new module-level
+    # pattern, or a `_pattern` load kept out of sender_text_patterns().
+    import ast as _ast
+    _src = (root / "lib/events.py").read_text()
+    _ids = {id(rx) for rx, _ in _reg.values()}
+    # _SESSION_ID_RE runs on launch ids gc makes and on file names in
+    # events/, never on text a session sent.
+    _exempt = {id(ev._SESSION_ID_RE)}
+    _held = []
+    for _n, _v in vars(ev).items():
+        for _x in (_v if isinstance(_v, tuple) else (_v,)):
+            for _y in (_x if isinstance(_x, tuple) else (_x,)):
+                if isinstance(_y, re.Pattern) and id(_y) not in _ids | _exempt:
+                    _held.append(_n)
+    _loose = []
+    for _fn in _ast.walk(_ast.parse(_src)):
+        if not isinstance(_fn, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+            continue
+        for _c in _ast.walk(_fn):
+            if (isinstance(_c, _ast.Call) and isinstance(_c.func, _ast.Attribute)
+                    and isinstance(_c.func.value, _ast.Name)
+                    and _c.func.value.id == "re"):
+                _loose.append("%s:%d" % (_fn.name, _c.lineno))
+            if (isinstance(_c, _ast.Call) and isinstance(_c.func, _ast.Name)
+                    and _c.func.id == "_pattern"
+                    and all(isinstance(a, _ast.Constant) for a in _c.args)
+                    and id(ev._pattern(*[a.value for a in _c.args]))
+                    not in _ids):
+                _loose.append("_pattern%r" % ([a.value for a in _c.args],))
+    check("sender_text_patterns() is every regex lib/events.py runs, bar the "
+          "launch-id check", not _held and not _loose,
+          "held: %s; loose: %s" % (_held, _loose))
+    _nomatch = []
+    for _key, _probes in PROBES.items():
+        if _key not in _reg or _reg[_key][0] is None:
+            continue
+        _rx, _how = _reg[_key]
+        for _i, (_pre, _unit, _k, _keytail, _tail) in enumerate(_probes):
+            _txt = _pre + _unit * _k + _keytail
+            if not (_rx.match(_txt) if _how == "match" else _rx.search(_txt)):
+                _nomatch.append("%s[%d]" % (_key, _i))
+    check("each probe's run is one the pattern repeats (its short form "
+          "matches)", not _nomatch, str(_nomatch))
+    _child = (
+        "import json, sys, time\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import events\n"
+        "key, pre, unit, tail, n = json.loads(sys.argv[2])\n"
+        "seen = {}\n"
+        "for name, rx, how in events.sender_text_patterns():\n"
+        "    seen[name] = seen.get(name, 0) + 1\n"
+        "    if '%s#%d' % (name, seen[name]) == key:\n"
+        "        break\n"
+        "txt = pre + unit * max(1, n // len(unit)) + tail\n"
+        "t0 = time.monotonic()\n"
+        "rx.match(txt) if how == 'match' else rx.subn('', txt)\n"
+        "print(time.monotonic() - t0)\n")
+    _slow, _times = [], {}
+    for _key, _probes in PROBES.items():
+        if _key not in _reg:
+            continue
+        for _i, (_pre, _unit, _k, _keytail, _tail) in enumerate(_probes):
+            _tag = "%s[%d] %r" % (_key, _i, _unit)
+            try:
+                _r = subprocess.run(
+                    [sys.executable, "-I", "-c", _child, str(root / "lib"),
+                     json.dumps([_key, _pre, _unit, _tail, RUN_CHARS])],
+                    capture_output=True, text=True, timeout=PROBE_KILL)
+                _secs = float(_r.stdout.strip())
+            except subprocess.TimeoutExpired:
+                _slow.append("%s killed at %.0fs" % (_tag, PROBE_KILL))
+                continue
+            except ValueError:
+                _slow.append("%s failed: %s" % (_tag, _r.stderr[-300:]))
+                continue
+            _times[_tag] = _secs
+            if _secs >= BOUND:
+                _slow.append("%s %.3fs" % (_tag, _secs))
+    check("every pattern on sender text is linear: %d-char runs of what it "
+          "repeats each finish under %.1fs" % (RUN_CHARS, BOUND),
+          not _slow and _times,
+          "; ".join(_slow) or "max %.4fs" % max(_times.values() or [0]))
+
     # Wiring for the turn ends: the two hooks that lag run in the
     # background, Interrupt cannot (its `async` is ignored) and SessionEnd
     # gets its own timeout so its 1.5 s budget does not cut it (F31).
@@ -20839,41 +21120,37 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
         st_cfg.parent.mkdir(exist_ok=True)
         st_cfg.write_text(json.dumps(dict(st_base, **kw)))
 
-    # A stub `age`: logs its argv and the bytes it got on stdin (one JSON
-    # line per call), writes a recognisable ciphertext stand-in derived
-    # from those bytes to --output, and exits as GC_AGE_MODE says
-    # ("ok" 0; "fail" non-zero writing nothing; "partial" writes the output
-    # THEN exits non-zero).
-    st_age = tmp / "ev-stub-age"
+    # `age` runs in the base image (D30, D31): the stub docker plays it
+    # (`run ... --entrypoint age`, GC_AGE_MODE) and answers the base's age
+    # label (GC_STUB_AGE_LABEL). A HOST `age` is first on PATH in every
+    # arm and records any call: D31 says it is never used.
+    st_age = tmp / "ev-host-age"
     st_age.mkdir()
-    (st_age / "age").write_text(r'''#!/usr/bin/env python3
-import hashlib, json, os, sys
-a = sys.argv[1:]
-data = sys.stdin.buffer.read()
-with open(os.environ["GC_AGE_LOG"], "a") as f:
-    f.write(json.dumps({"argv": a, "stdin": data.hex()}) + "\n")
-mode = os.environ.get("GC_AGE_MODE", "ok")
-if mode == "fail":
-    sys.stderr.write("age: stub failure\n")
-    sys.exit(1)
-out = a[a.index("--output") + 1]
-with open(out, "wb") as f:
-    f.write(b"AGE-STUB\n" + hashlib.sha256(data).hexdigest().encode() + b"\n")
-sys.exit(3 if mode == "partial" else 0)
-''')
+    st_host_age_log = tmp / "ev-host-age-calls.log"
+    (st_age / "age").write_text(
+        "#!/bin/sh\necho \"$@\" >> %s\nexit 0\n" % st_host_age_log)
     (st_age / "age").chmod(0o755)
     st_n = [0]
 
     def st_env(age=True, mode="ok", script=None):
-        """senv, with the stub age prepended (or not), a fresh age log."""
+        """senv with a fresh age log; `age` False: the base image has no
+        age label (built before it)."""
         st_n[0] += 1
         log = tmp / ("ev-age-log-%d.jsonl" % st_n[0])
-        e = dict(senv, GC_AGE_LOG=str(log), GC_AGE_MODE=mode)
-        if age:
-            e["PATH"] = "%s:%s" % (st_age, senv["PATH"])
+        e = dict(senv, GC_AGE_LOG=str(log), GC_AGE_MODE=mode,
+                 GC_STUB_AGE_LABEL="1" if age else "0",
+                 PATH="%s:%s" % (st_age, senv["PATH"]))
         if script:
             e["GC_EV_SCRIPT"] = script
         return e, log
+
+    def st_state():
+        """The state the launch wrote for the status line's marker, as the
+        stub container saw it in the socket directory."""
+        try:
+            return json.loads(argv_rec.read_text()).get("state")
+        except (OSError, ValueError):
+            return None
 
     def st_calls(log):
         return [json.loads(ln) for ln in log.read_text().splitlines()] \
@@ -20905,17 +21182,19 @@ sys.exit(3 if mode == "partial" else 0)
 
     def st_fail_lines(r):
         return [ln for ln in r.stderr.splitlines()
-                if "FAILED" in ln and "Nothing was committed" in ln]
+                if "FAILED" in ln and "No plain text is committed" in ln]
 
     def st_changed(rev="HEAD"):
         return sh(root, "git", "diff-tree", "--no-commit-id", "--name-only",
                   "-r", rev).stdout.split()
 
+    st_states = []
     try:
         # --- local: no settings key at all ---
         st_settings()
         gc(root, "new", "evproj", "EV-ST-L0")
         r, ids, h0 = st_launch("EV-ST-L0", st_env(age=False)[0])
+        st_states.append(("L0", st_state()))
         ml = st_mode_lines(r)
         # Mutation: not printing the mode line, or printing it twice (e.g.
         # once before and once after the container).
@@ -20935,6 +21214,7 @@ sys.exit(3 if mode == "partial" else 0)
         gc(root, "new", "evproj", "EV-ST-L1")
         env, log = st_env()
         r, ids, h0 = st_launch("EV-ST-L1", env)
+        st_states.append(("L1", st_state()))
         ml = st_mode_lines(r)
         # Mutation: the mode line deriving "encrypted" from the recipient
         # alone, ignoring an explicit "local".
@@ -20950,10 +21230,25 @@ sys.exit(3 if mode == "partial" else 0)
               and not (ltasks / "EV-ST-L1/event-backups").exists()
               and st_head() == h0, "%s %s" % (ids, st_calls(log)))
 
+        # --- an unusable setting: local only, and the line says why ---
+        st_settings(eventLogStorage="cloud")
+        gc(root, "new", "evproj", "EV-ST-U")
+        r, ids, h0 = st_launch("EV-ST-U", st_env()[0])
+        st_states.append(("U", st_state()))
+        ml = st_mode_lines(r)
+        # Mutation: classifying an unusable setting as anything but local.
+        check("storage: an unusable storage setting is local only, says why "
+              "in its one mode line, and commits nothing",
+              r.returncode == 0 and len(ml) == 1
+              and ml[0].startswith("gc launch: event log: local only — the "
+                                   "storage setting is unusable")
+              and st_head() == h0, r.stderr[-500:])
+
         # --- plain: the mode line only ---
         st_settings(eventLogStorage="plain")
         gc(root, "new", "evproj", "EV-ST-P")
         r, ids, h0 = st_launch("EV-ST-P", st_env()[0])
+        st_states.append(("P", st_state()))
         ml = st_mode_lines(r)
         # Mutation: plain falling through to the local-only wording.
         check("storage: plain mode prints one mode line naming plain",
@@ -20968,25 +21263,29 @@ sys.exit(3 if mode == "partial" else 0)
               len(ml) == 1 and "still excludes events/" in ml[0]
               and st_head() == h0, ml)
 
-        # --- encrypted, fail closed (5a: no age on PATH) ---
+        # --- encrypted, but the base image has no age yet (5a: "waits") ---
         st_settings(eventLogStorage="encrypted", eventLogRecipient=st_key)
         gc(root, "new", "evproj", "EV-ST-F0")
         env, log = st_env(age=False)
         r, ids, h0 = st_launch("EV-ST-F0", env)
+        st_states.append(("F0", st_state()))
         ml = st_mode_lines(r)
-        # Mutation: dropping the shutil.which("age") arm of the mode line
-        # (it would promise a backup that cannot happen).
-        check("storage: encrypted mode with no age on PATH says in its one "
-              "mode line the launch will NOT be backed up",
+        # Mutation: classifying "encrypted" from the setting alone (the line
+        # would promise a backup that cannot happen).
+        check("storage: encrypted mode with a base image that lacks age says "
+              "in its one mode line that the backup waits",
               len(ml) == 1 and "encrypted backup to" in ml[0]
-              and "NOT be backed up" in ml[0], r.stderr[-500:])
-        # Mutation: letting the missing-age EventError escape (rc != 0 /
-        # traceback), or not printing the failure line, or committing.
-        check("storage: encrypted with no age fails closed — no backup, no "
-              "commit, exit 0, one FAILED/Nothing-was-committed line",
-              r.returncode == 0 and len(ids) == 1
-              and not st_bk("EV-ST-F0", ids[0]).exists()
-              and st_head() == h0 and len(st_fail_lines(r)) == 1
+              and "the backup waits until age is available" in ml[0],
+              r.stderr[-500:])
+        # Mutation: running the backup anyway when the image cannot encrypt
+        # (age is run, a FAILED line), letting an error escape, committing.
+        check("storage: with no age in the image, the launch runs no age, "
+              "writes no backup, commits nothing, exits 0 and says the "
+              "backup waits",
+              r.returncode == 0 and len(ids) == 1 and not st_calls(log)
+              and not os.path.lexists(st_bk("EV-ST-F0", ids[0]))
+              and st_head() == h0 and not st_fail_lines(r)
+              and "event log: backup waits until age is available" in r.stderr
               and "Traceback" not in r.stderr,
               "rc=%s %s %s" % (r.returncode, ids, r.stderr[-500:]))
         # Nothing to commit is not a failed commit. Mutation: dropping the
@@ -21003,18 +21302,18 @@ sys.exit(3 if mode == "partial" else 0)
         ml = st_mode_lines(r)
         # Mutation: ignoring age's exit code (treating any run as success).
         check("storage: age exiting non-zero fails closed — no backup, no "
-              "commit, exit 0, one FAILED/Nothing-was-committed line",
+              "commit, exit 0, one FAILED line",
               r.returncode == 0 and len(f1_ids) == 1 and len(st_calls(log)) == 1
               and not st_bk("EV-ST-F1", f1_ids[0]).exists()
               and not os.path.lexists(st_bk("EV-ST-F1", f1_ids[0]))
               and st_head() == h0 and len(st_fail_lines(r)) == 1,
               "rc=%s %s %s" % (r.returncode, f1_ids, r.stderr[-500:]))
         # Mutation: the mode line keyed on the outcome rather than the
-        # setting (an age that is present but fails is still "encrypted").
-        check("storage: encrypted mode with age on PATH prints one mode line "
-              "naming the encrypted backup, with no NOT-backed-up warning",
+        # classification (an age that is there but fails is "encrypted").
+        check("storage: encrypted mode with age in the image prints one mode "
+              "line naming the encrypted backup, with no waits warning",
               len(ml) == 1 and "encrypted backup to" in ml[0]
-              and "NOT" not in ml[0], r.stderr[-500:])
+              and "waits" not in ml[0], r.stderr[-500:])
 
         # --- 5c: age writes output, THEN exits non-zero ---
         gc(root, "new", "evproj", "EV-ST-F2")
@@ -21025,10 +21324,24 @@ sys.exit(3 if mode == "partial" else 0)
         # ciphertext would then sit at the backup name.
         check("storage: age that writes output then exits non-zero leaves "
               "nothing at the backup name — no commit, exit 0, one "
-              "FAILED/Nothing-was-committed line",
+              "FAILED line",
               r.returncode == 0 and len(ids) == 1 and len(st_calls(log)) == 1
               and not os.path.lexists(st_bk("EV-ST-F2", ids[0]))
               and st_head() == h0 and len(st_fail_lines(r)) == 1,
+              "rc=%s %s %s" % (r.returncode, ids, r.stderr[-500:]))
+
+        # --- 5d: the run exits 0 but its output is not age ciphertext ---
+        gc(root, "new", "evproj", "EV-ST-F3")
+        env, log = st_env(mode="plain")
+        r, ids, h0 = st_launch("EV-ST-F3", env)
+        # Mutation: dropping the AGE_HEADER test (whatever the run printed,
+        # here the gzip plaintext, would be linked in and committed).
+        check("storage: a run that exits 0 without age's header leaves "
+              "nothing at the backup name — no commit, one FAILED line",
+              r.returncode == 0 and len(ids) == 1 and len(st_calls(log)) == 1
+              and not os.path.lexists(st_bk("EV-ST-F3", ids[0]))
+              and st_head() == h0 and len(st_fail_lines(r)) == 1
+              and "no ciphertext on its output" in r.stderr,
               "rc=%s %s %s" % (r.returncode, ids, r.stderr[-500:]))
 
         # --- 3 + 7: success, with a hand-written dead-launcher file ---
@@ -21047,6 +21360,7 @@ sys.exit(3 if mode == "partial" else 0)
                                   "prompt_id": "pst"}, None]]))
         env, log = st_env(script=str(st_script))
         r, ids, h0 = st_launch("EV-ST-OK", env)
+        st_states.append(("OK", st_state()))
         ids = [i for i in ids if i != dead_id]
         lid = ids[0] if len(ids) == 1 else None
         bk = st_bk("EV-ST-OK", lid) if lid else None
@@ -21069,12 +21383,23 @@ sys.exit(3 if mode == "partial" else 0)
         def _after(flag):
             return argv[argv.index(flag) + 1] \
                 if flag in argv and argv.index(flag) + 1 < len(argv) else None
-        # Mutation: passing the wrong recipient (or a passphrase / -a mode),
-        # or piping to stdout instead of --output.
-        check("storage: age is called once, with --encrypt, --recipient <the "
-              "configured key> and --output <path>",
-              len(calls) == 1 and "--encrypt" in argv
-              and _after("--recipient") == st_key and _after("--output"),
+        # Mutation: the wrong recipient (or a passphrase / -a mode); a run
+        # with the network, a pull, a mount or an env file; no entrypoint
+        # (the image's own would read the arguments); the session's derived
+        # image in place of the base; no --name to remove it by.
+        check("storage: age runs once, in the base image, as `docker run "
+              "--rm -i --network none --pull never --name … --entrypoint age "
+              "ground-control:latest --encrypt --recipient <the key>`, with "
+              "no mount or env",
+              len(calls) == 1 and argv[:3] == ["run", "--rm", "-i"]
+              and _after("--network") == "none"
+              and _after("--pull") == "never"
+              and (_after("--name") or "").startswith("gc-event-backup-")
+              and _after("--entrypoint") == "age"
+              and _after("age") == "ground-control:latest"
+              and argv[-3:] == ["--encrypt", "--recipient", st_key]
+              and not {"--mount", "-v", "--volume", "-e", "--env",
+                       "--env-file"} & set(argv),
               str(calls)[:500])
         got = bytes.fromhex(calls[0]["stdin"]) if len(calls) == 1 else b""
         try:
@@ -21091,7 +21416,8 @@ sys.exit(3 if mode == "partial" else 0)
         # name (e.g. the gzip plaintext).
         check("storage: the backup holds exactly what age wrote for that input",
               bk is not None and bk.is_file() and bk.read_bytes()
-              == b"AGE-STUB\n" + _hl.sha256(got).hexdigest().encode() + b"\n",
+              == b"age-encryption.org/v1\n-> stub\n"
+              + _hl.sha256(got).hexdigest().encode() + b"\n",
               repr(bk.read_bytes()[:200]) if bk and bk.is_file() else "none")
         changed = st_changed()
         # Mutation: not committing the backup, or committing the task dir
@@ -21126,6 +21452,12 @@ sys.exit(3 if mode == "partial" else 0)
               .is_dir() else "no dir")
 
         # --- 4: a second launch never rewrites the first backup ---
+        # A temp a killed launcher left behind: the next launch's commit of
+        # event-backups/ must not sweep it in (D32: the engine's
+        # `.*.gc-tmp.*` ignore line keeps it out).
+        st_left = ev.backup_tmp(ltasks / "EV-ST-OK", "leftover-0001")
+        st_left.parent.mkdir(exist_ok=True)
+        st_left.write_bytes(b"age-encryption.org/v1\npartial")
         b1 = bk.read_bytes() if bk and bk.is_file() else None
         i1 = bk.stat().st_ino if bk and bk.is_file() else None
         env, log = st_env()
@@ -21144,6 +21476,22 @@ sys.exit(3 if mode == "partial" else 0)
               r.returncode == 0 and lid2 and lid2 != lid
               and st_bk("EV-ST-OK", lid2).is_file()
               and len(st_calls(log)) == 1, "%s %s" % (ids2, st_calls(log)))
+        st_tracked = sh(root, "git", "ls-files").stdout
+        st_temps = sorted(p.name for p in st_left.parent.glob("*.gc-tmp.*"))
+        # Mutation: a temp name outside the ignored `.<name>.gc-tmp.<pid>`
+        # form (e.g. no leading dot: the launch commits event-backups/ whole,
+        # so the leftover is committed); not unlinking a run's own temp.
+        check("storage: a backup's temp file sits beside it under a name git "
+              "ignores, so a leftover one is never committed, and a launch "
+              "leaves none of its own",
+              st_head() != h0
+              and st_left.parent == ltasks / "EV-ST-OK" / ev.BACKUP_DIR
+              and st_left.name not in st_tracked
+              and sh(root, "git", "check-ignore", "-q", "--",
+                     str(st_left)).returncode == 0
+              and st_temps == [st_left.name],
+              "%s %s" % (st_temps, [ln for ln in st_tracked.splitlines()
+                                    if "gc-tmp" in ln]))
 
         # --- 6: a later success picks up the earlier failure (5b) ---
         env, log = st_env()
@@ -21178,6 +21526,22 @@ sys.exit(3 if mode == "partial" else 0)
               and any(Path(p).name == ids4[0] + ".jsonl.gz.age"
                       for p in changed),
               "%s %s" % (changed, r.stderr[-300:]))
+        # The status line's marker reads the state the launch classified
+        # (D30): one word per launch in the socket directory, the same
+        # answer the mode line gave. Mutation: not writing the state file;
+        # writing the setting's mode in place of the classification ("F0"
+        # would read "encrypted").
+        check("storage: each launch writes its classified state where the "
+              "marker reads it",
+              st_states == [("L0", "local"), ("L1", "local"),
+                            ("U", "local"),
+                            ("P", "plain-ignored"), ("F0", "waits"),
+                            ("OK", "encrypted")], str(st_states))
+        # D31: one path. Mutation: a host `age` preferred when present.
+        check("storage: a host age on PATH is never run",
+              not st_host_age_log.exists(),
+              st_host_age_log.read_text()[:300]
+              if st_host_age_log.exists() else "")
     finally:
         if st_orig is None:
             st_cfg.unlink(missing_ok=True)
@@ -21238,6 +21602,8 @@ sys.exit(3 if mode == "partial" else 0)
         # _event_log_commit returning unless the mode is encrypted.
         r, idsw, h0 = st_launch("EV-ST-W", st_env()[0])
         chw = st_changed() if st_head() != h0 else []
+        check("storage: plain mode with events/ not ignored writes the state "
+              "plain", st_state() == "plain", str(st_state()))
         check("storage: plain mode commits the task's event files when the "
               "launch ends",
               r.returncode == 0 and len(idsw) == 1
@@ -21431,16 +21797,21 @@ sys.exit(3 if mode == "partial" else 0)
     os.symlink(tmp / "ev-bk-elsewhere.jsonl", bt / "events/bklink-0001.jsonl")
     saved_env = {k: os.environ.get(k) for k in ("PATH", "GC_AGE_LOG",
                                                 "GC_AGE_MODE")}
-    os.environ.update(PATH="%s:%s" % (st_age, os.environ.get("PATH", "")),
-                      GC_AGE_LOG=str(tmp / "ev-bk-age.log"), GC_AGE_MODE="ok")
+    bk_log = tmp / "ev-bk-age.log"
+    os.environ.update(PATH="%s:%s" % (estub, os.environ.get("PATH", "")),
+                      GC_AGE_LOG=str(bk_log), GC_AGE_MODE="ok")
+    bk_img = "ground-control:latest"
+    saved_timeout = ev.AGE_TIMEOUT
     try:
-        first = ev.backup_launch(bt, "bkone-0001", st_key)
+        first = ev.backup_launch(bt, "bkone-0001", st_key, bk_img)
         first_bytes = first.read_bytes()
         # Written once. Mutation: os.replace instead of os.link (36).
-        again = _refusal(lambda: ev.backup_launch(bt, "bkone-0001", st_key))
+        again = _refusal(lambda: ev.backup_launch(bt, "bkone-0001",
+                                                   st_key, bk_img))
         # A symlinked event file is not followed. Mutation: no O_NOFOLLOW
         # (37).
-        linked = _refusal(lambda: ev.backup_launch(bt, "bklink-0001", st_key))
+        linked = _refusal(lambda: ev.backup_launch(bt, "bklink-0001",
+                                                    st_key, bk_img))
         # A symlinked backup directory is refused, nothing written through
         # it. Mutation: deleting the dest.parent.is_symlink() refusal (38).
         bt2 = tmp / "ev-bk-task2"
@@ -21449,8 +21820,32 @@ sys.exit(3 if mode == "partial" else 0)
         (tmp / "ev-bk-target").mkdir()
         os.symlink(tmp / "ev-bk-target", bt2 / ev.BACKUP_DIR)
         via_link = _refusal(lambda: ev.backup_launch(bt2, "bktwo-0001",
-                                                      st_key))
+                                                      st_key, bk_img))
+        # A temp an earlier launcher with this pid left behind is replaced,
+        # never written through, and never blocks the backup. Mutation:
+        # dropping the unlink before the O_EXCL open (FileExistsError).
+        (bt / "events/bkleft-0001.jsonl").write_text(end_line)
+        _left = ev.backup_tmp(bt, "bkleft-0001")
+        _left.parent.mkdir(exist_ok=True)
+        _left.write_bytes(b"stale")
+        try:
+            left_ok = ev.backup_launch(bt, "bkleft-0001", st_key,
+                                       bk_img).read_bytes()
+        except ev.EventError as e:
+            left_ok = str(e)
+        # A run that overstays is killed and its container removed by name
+        # (killing the client does not stop the container; G4). Mutation:
+        # no `docker rm -f` on the timeout.
+        (bt / "events/bkslow-0001.jsonl").write_text(end_line)
+        os.environ["GC_AGE_MODE"] = "hang"
+        ev.AGE_TIMEOUT = 1
+        bk_log.unlink(missing_ok=True)
+        slow = _refusal(lambda: ev.backup_launch(bt, "bkslow-0001",
+                                                  st_key, bk_img))
+        bk_calls = [json.loads(ln)["argv"] for ln in
+                    bk_log.read_text().splitlines()] if bk_log.exists() else []
     finally:
+        ev.AGE_TIMEOUT = saved_timeout
         for k, v in saved_env.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -21467,6 +21862,136 @@ sys.exit(3 if mode == "partial" else 0)
     check("a symlinked backup directory is refused and nothing lands behind it",
           via_link is not None and "symlink" in via_link
           and not any((tmp / "ev-bk-target").iterdir()), str(via_link))
+    # A wedged docker at session end: after the first encrypt run times
+    # out, no further backup is tried this launch (each would wait the
+    # whole timeout again), and the launcher says how many it left.
+    # Mutation: dropping the break on BackupTimeout (three runs, three
+    # waits); breaking on any failure (a plain failure would also stop it).
+    _gcl = _ilm_ev.SourceFileLoader("gc_cli_ev", str(root / "bin" / "gc"))
+    gc_ev = _ilu_ev.module_from_spec(_ilu_ev.spec_from_loader(_gcl.name, _gcl))
+    _gcl.exec_module(gc_ev)
+    wt = tmp / "ev-wedge-task"
+    (wt / "events").mkdir(parents=True)
+    for _w in ("wdga-0001", "wdgb-0001", "wdgc-0001"):
+        (wt / ("events/%s.jsonl" % _w)).write_text(end_line)
+    wlog = tmp / "ev-wedge-age.log"
+    saved_env2 = {k: os.environ.get(k) for k in ("PATH", "GC_AGE_LOG",
+                                                 "GC_AGE_MODE")}
+    os.environ.update(PATH="%s:%s" % (estub, os.environ.get("PATH", "")),
+                      GC_AGE_LOG=str(wlog))
+    saved_timeout2 = gc_ev.events.AGE_TIMEOUT
+    wedge = {}
+    try:
+        gc_ev.events.AGE_TIMEOUT = 1
+        for _mode in ("hang", "fail"):
+            os.environ["GC_AGE_MODE"] = _mode
+            wlog.unlink(missing_ok=True)
+            _err = io.StringIO()
+            with contextlib.redirect_stderr(_err):
+                gc_ev._event_log_commit(root, wt, "EV-WEDGE", "wdga-0001",
+                                        "encrypted", st_key)
+            wedge[_mode] = ([json.loads(ln)["argv"][0] for ln in
+                             wlog.read_text().splitlines()]
+                            if wlog.exists() else [], _err.getvalue())
+    finally:
+        gc_ev.events.AGE_TIMEOUT = saved_timeout2
+        for k, v in saved_env2.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    check("a wedged docker stops the catch-up after the first timeout and "
+          "says how many it left; a plain failure does not stop it",
+          wedge["hang"][0] == ["run", "rm"]
+          and "2 more launch(es) not tried this time" in wedge["hang"][1]
+          and wedge["fail"][0] == ["run", "run", "run"]
+          and "not tried" not in wedge["fail"][1],
+          str(wedge)[:600])
+    check("a leftover temp of the same name does not block the backup, and "
+          "is gone after it",
+          isinstance(left_ok, bytes) and left_ok.startswith(ev.AGE_HEADER)
+          and not os.path.lexists(_left), repr(left_ok)[:200])
+    _bk_name = (bk_calls[0][bk_calls[0].index("--name") + 1]
+                if bk_calls and "--name" in bk_calls[0] else None)
+    check("an encrypt run past its timeout fails closed and removes its "
+          "container by name",
+          slow is not None and "did not finish" in slow
+          and not os.path.lexists(ev.backup_path(bt, "bkslow-0001"))
+          and _bk_name and ["rm", "-f", _bk_name] in bk_calls,
+          "%s %s" % (slow, bk_calls))
+
+    # The status line's event-log marker (D29, D30): the launch's state,
+    # read from the socket directory, while the socket is there; "off" in
+    # a container without it; nothing on the host. The socket directory
+    # and the container test are injected: the build container itself may
+    # have a real /run/event-log. Mutation: a marker for a state that is
+    # missing from LOG_MARKERS (unknown -> "mode unknown"); any marker but
+    # encrypted's saying "encrypted"; the marker read without the socket
+    # test (it would show the state with no socket); a marker on the host.
+    import contextlib as _ctl
+    import io as _io
+    mk = ev._script("gc-ctx-guard")
+    mk_saved = (mk.EVENT_LOG_DIR, mk.DOCKERENV)
+    mk_dir = Path(_tf.mkdtemp(prefix="gcmk-"))
+    mk_env = mk_dir / "dockerenv"
+    mk_env.write_text("")
+    mk_sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    mk_sock.bind(str(mk_dir / ev.SOCKET_NAME))
+
+    def mk_line():
+        buf = _io.StringIO()
+        with _ctl.redirect_stdout(buf):
+            mk.on_statusline({"model": {"display_name": "M"}, "cwd": "/x",
+                              "session_id": "mk-0001"})
+        return buf.getvalue()
+
+    try:
+        mk.EVENT_LOG_DIR, mk.DOCKERENV = str(mk_dir), str(mk_env)
+        mk_got = {}
+        for st in ev.LOG_STATES:
+            (mk_dir / ev.STATE_FILE).write_text(st + "\n")
+            mk_got[st] = mk.event_log_marker()
+        (mk_dir / ev.STATE_FILE).write_text("encrypted-ish\n")
+        mk_bogus = mk.event_log_marker()
+        (mk_dir / ev.STATE_FILE).write_text("encrypted\n")
+        mk_enc_line = mk_line()
+        mk_sock.close()
+        (mk_dir / ev.SOCKET_NAME).unlink()
+        mk_off = mk.event_log_marker()
+        mk.DOCKERENV = str(mk_dir / "no-such-dockerenv")
+        mk_host, mk_host_line = mk.event_log_marker(), mk_line()
+    finally:
+        mk.EVENT_LOG_DIR, mk.DOCKERENV = mk_saved
+    check("every event-log state the launcher can write has its own marker, "
+          "and only encrypted's says encrypted",
+          set(mk.LOG_MARKERS) == set(ev.LOG_STATES)
+          and all(mk_got[st] == mk.LOG_MARKERS[st] for st in ev.LOG_STATES)
+          and len(set(mk_got.values())) == len(ev.LOG_STATES)
+          and [st for st, m in mk_got.items() if "encrypted" in m]
+          == ["encrypted"], str(mk_got))
+    # Mutation: an unknown word mapped to any state's marker.
+    check("an unknown state word reads as mode unknown, never encrypted",
+          mk_bogus == mk.LOG_UNKNOWN and "encrypted" not in mk_bogus,
+          repr(mk_bogus))
+    check("the marker is in the status line, at the path the launcher mounts",
+          "log: encrypted" in mk_enc_line
+          and mk.EVENT_LOG_DIR == ev.SOCKET_DIR_IN_CONTAINER, mk_enc_line)
+    check("with no event socket the marker says off, whatever the state file "
+          "says; a host session shows no marker",
+          mk_off == mk.LOG_OFF and "encrypted" not in mk_off
+          and mk_host is None and "log:" not in mk_host_line,
+          "%r %r %r" % (mk_off, mk_host, mk_host_line))
+
+    # D30: the base image's package list carries age, with the label the
+    # launcher asks the listing for. Mutation: age dropped from the apt
+    # line, or the label from beside it.
+    _dkf = (root / "docker/Dockerfile").read_text()
+    _apt = re.search(r"apt-get install -y --no-install-recommends\s*\\\s*\n"
+                     r"\s*([^\\\n]*)", _dkf)
+    check("image: the base image installs age and carries its label",
+          _apt is not None and "age" in _apt.group(1).split()
+          and 'LABEL %s="1"' % ev.AGE_LABEL in _dkf,
+          _apt.group(1) if _apt else "no apt line")
 
     # Criterion 8: every declared type and kind is emitted somewhere in
     # this matrix. A type added to the table with no emitting site (or

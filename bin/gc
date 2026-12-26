@@ -5722,9 +5722,17 @@ def _refresh_image(root, image):
     builds += [(tag, ["-f", str(df)]) for tag, df in chain or []]
     for tag, extra in builds:
         have = _image_version(tag)
-        if have == latest:
+        # The base also goes stale when it predates `age` (D30 (3)): one
+        # rebuild at the first launch after the update, not at the next
+        # Claude Code release. A rebuild that fails leaves the launch in
+        # "backup waits", and the next launch tries again.
+        no_age = tag == _BASE_IMAGE and bool(have) and not _can_encrypt()
+        if have == latest and not no_age:
             continue  # steady state: label matches, nothing to do
-        if have:
+        if have == latest:
+            print("gc launch: %s predates the event log's age (no %s "
+                  "label) — rebuilding it once..." % (tag, events.AGE_LABEL))
+        elif have:
             print("gc launch: Claude Code %s is out, %s has %s — "
                   "rebuilding..." % (latest, tag, have))
         else:
@@ -5817,21 +5825,43 @@ def _codex_login_preflight(image, mode):
                                      gclib.CODEX_AUTH_FILE))
 
 
+def _image_listed(image, label):
+    """Whether docker lists `image` carrying `label`. The listing, not
+    `image inspect`, is asked — `_launch_preflight` says why. Raises
+    RuntimeError naming docker's own error; `_can_encrypt` is the quiet
+    caller, `_managed_hook_preflight` the loud one."""
+    r = subprocess.run(["docker", "images", "-q", "--filter",
+                        "label=%s" % label, image],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise RuntimeError("could not list image '%s' (docker exit %d): %s"
+                           % (image, r.returncode,
+                              (r.stderr or r.stdout).strip()[-300:]))
+    return bool(r.stdout.strip())
+
+
+def _can_encrypt():
+    """Whether the base image carries `age` (its label, D30): read from
+    the listing, never by starting a container. False when docker cannot
+    say — the launch then reports "backup waits" (criterion 13)."""
+    try:
+        return (shutil.which("docker") is not None
+                and _image_listed(_BASE_IMAGE, events.AGE_LABEL))
+    except Exception:  # noqa: BLE001 — a probe must never stop a launch
+        return False
+
+
 def _managed_hook_preflight(root, image, label, what, outcome, key, noun):
     """A host tool `.gc/settings.json` names (`key`) needs an image whose
     managed Codex hooks run it (carrying `label`). An image built before
     them starts the session silently without it, so the launch refuses and
     names the rebuild: the base, then each derived image the session image
-    is built FROM. The listing, not `image inspect`, is asked —
-    `_launch_preflight` says why."""
-    r = subprocess.run(["docker", "images", "-q", "--filter",
-                        "label=%s" % label, image],
-                       capture_output=True, text=True)
-    if r.returncode != 0:
-        die("could not list image '%s' (docker exit %d): %s"
-            % (image, r.returncode, (r.stderr or r.stdout).strip()[-300:]))
-    if r.stdout.strip():
-        return
+    is built FROM."""
+    try:
+        if _image_listed(image, label):
+            return
+    except RuntimeError as e:
+        die(str(e))
     have = _image_version(_BASE_IMAGE)
     cmds = ["docker build -t %s%s docker/" % (
         _BASE_IMAGE, " --build-arg CLAUDE_CODE_VERSION=%s" % have if have else "")]
@@ -6228,63 +6258,94 @@ def _engine_version(root):
         return {"release": None, "commit": None}
 
 
-def _event_log_mode_line(root):
-    """The one line each launch prints about where its event log goes
-    (criterion 14): `.gc/settings.json` is not in git, so a fresh clone
-    would otherwise stop backing up without a word. Never raises."""
+def _event_log_state(root):
+    """The event log's state for this launch, classified ONCE (D30), as
+    (state, detail): one of `events.LOG_STATES`, with the recipient for
+    "encrypted" and "waits" and the reason for an unusable setting. The
+    pre-launch line, the status line's marker (through
+    `events.STATE_FILE`) and the commit at session end all read this one
+    answer, so none of them can say "encrypted" for a launch that will
+    not be backed up. Never raises."""
     try:
         mode, recipient = gclib.event_log_storage(root)
     except ValueError as e:
-        return ("gc launch: event log: local only — the storage setting is "
-                "unusable (%s); nothing will be backed up" % e)
+        return "local", "the storage setting is unusable (%s)" % e
     if mode == "local":
-        return ("gc launch: event log: local only (no backup is committed; "
-                "docs/event-log.md)")
+        return "local", None
     if mode == "plain":
         probe = "domains/d/projects/p/tasks/t/%s/x.jsonl" % events.EVENTS_DIR
-        if gclib.git(root, "check-ignore", "-q", "--", probe,
-                     check=False).returncode == 0:
-            return ("gc launch: event log: plain — but .gitignore still "
-                    "excludes events/, so nothing is committed (remove its "
-                    "events/ line; docs/event-log.md)")
+        ignored = gclib.git(root, "check-ignore", "-q", "--", probe,
+                            check=False).returncode == 0
+        return ("plain-ignored" if ignored else "plain"), None
+    return ("encrypted" if _can_encrypt() else "waits"), recipient
+
+
+def _event_log_mode_line(state, detail):
+    """The one line each launch prints about where its event log goes
+    (criterion 14): `.gc/settings.json` is not in git, so a fresh clone
+    would otherwise stop backing up without a word."""
+    if state == "local" and detail:
+        return ("gc launch: event log: local only — %s; nothing will be "
+                "backed up" % detail)
+    if state == "local":
+        return ("gc launch: event log: local only (no backup is committed; "
+                "docs/event-log.md)")
+    if state == "plain-ignored":
+        return ("gc launch: event log: plain — but .gitignore still "
+                "excludes events/, so nothing is committed (remove its "
+                "events/ line; docs/event-log.md)")
+    if state == "plain":
         return ("gc launch: event log: plain — the event files are committed "
                 "with the task")
-    short = recipient if len(recipient) <= 20 else \
-        recipient[:10] + "…" + recipient[-6:]
-    if shutil.which("age") is None:
-        return ("gc launch: event log: encrypted backup to %s — but `age` is "
-                "not on PATH, so this launch will NOT be backed up" % short)
+    short = detail if len(detail) <= 20 else detail[:10] + "…" + detail[-6:]
+    if state == "waits":
+        return ("gc launch: event log: encrypted backup to %s — but %s has "
+                "no `age` yet, so the backup waits until age is available "
+                "(the plain log stays local; the next launch that can "
+                "encrypt backs it up; docker/README.md)" % (short, _BASE_IMAGE))
     return "gc launch: event log: encrypted backup to %s" % short
 
 
-def _event_log_commit(root, task_dir, task, launch_id):
-    """At session end, commit what the storage mode sends off this machine
-    — the task's last close may already have run, and nothing else would.
-    `encrypted`: encrypt this launch's file (the launcher knows it is
-    finished, even if its `session_ended` could not be written) and every
-    other finished file with no backup yet, then commit the task's whole
-    `event-backups/`, which also retries a backup an earlier commit missed.
-    `plain`: commit the task's `events/`. `local`: nothing. Fails closed
-    and says so in one line per problem; never raises (criterion 13)."""
-    try:
-        mode, recipient = gclib.event_log_storage(root)
-    except ValueError:
-        return  # already said, in the launch's mode line
-    if mode == "local":
+def _event_log_commit(root, task_dir, task, launch_id, state, recipient):
+    """At session end, commit what the launch's classified `state` sends
+    off this machine — the task's last close may already have run, and
+    nothing else would. "encrypted": encrypt this launch's file (the
+    launcher knows it is finished, even if its `session_ended` could not
+    be written) and every other finished file with no backup yet, through
+    the base image's `age` (D31), then commit the task's whole
+    `event-backups/`, which also retries a backup an earlier commit
+    missed. "waits": one line, nothing encrypted or committed. "plain":
+    commit the task's `events/`. "local": nothing. Fails closed and says
+    so in one line per problem; never raises (criterion 13)."""
+    if state == "local":
         return
-    if mode == "encrypted":
+    if state == "waits":
+        print("\ngc launch: event log: backup waits until age is available "
+              "— %s has no `age` yet. This launch's log stays local; the "
+              "next launch that can encrypt backs it up." % _BASE_IMAGE,
+              file=sys.stderr)
+        return
+    if state == "encrypted":
         ids = events.finished_unbacked(task_dir)
         own = events.events_dir(task_dir) / (launch_id + ".jsonl")
         if launch_id not in ids and own.is_file() \
                 and not os.path.lexists(events.backup_path(task_dir, launch_id)):
             ids.insert(0, launch_id)
-        for lid in ids:
+        for i, lid in enumerate(ids):
             try:
-                events.backup_launch(task_dir, lid, recipient)
+                events.backup_launch(task_dir, lid, recipient, _BASE_IMAGE)
             except Exception as e:  # noqa: BLE001 — never in the way
                 print("\ngc launch: event log: backup of launch %s FAILED — "
-                      "%s. Nothing was committed; the plain log stays local "
-                      "only." % (lid, e), file=sys.stderr)
+                      "%s. No plain text is committed; that launch's log "
+                      "stays local only." % (lid, e), file=sys.stderr)
+                # Docker is not answering: each further try would wait the
+                # whole timeout again (criterion 13). The rest wait for the
+                # next launch, as a failed backup always does.
+                if isinstance(e, events.BackupTimeout) and ids[i + 1:]:
+                    print("gc launch: event log: %d more launch(es) not "
+                          "tried this time; the next launch backs them up."
+                          % len(ids[i + 1:]), file=sys.stderr)
+                    break
         target, what = task_dir / events.BACKUP_DIR, "encrypted backup"
     else:
         target, what = events.events_dir(task_dir), "event files"
@@ -6840,7 +6901,15 @@ def cmd_launch(args):
         # never blocks it (criterion 13): with no socket in the directory,
         # the hooks exit before starting Python.
         (Path(creds_dir) / "events").mkdir(mode=0o700)  # host-io: per-launch private dir, event socket
-        print(_event_log_mode_line(root), file=sys.stderr)
+        log_state, log_detail = _event_log_state(root)
+        print(_event_log_mode_line(log_state, log_detail), file=sys.stderr)
+        # The status line's marker reads the same state (D30), from the
+        # directory the container already sees read-only.
+        try:
+            (Path(creds_dir) / "events" / events.STATE_FILE).write_text(  # host-io: per-launch private dir, event-log state
+                log_state + "\n")
+        except OSError as e:
+            launch_ev.note_failure("event-log state", e)
         collector = None
         if cli == "claude":
             collector = events.Collector(launch_ev, Path(creds_dir) / "events")
@@ -6940,7 +7009,8 @@ def cmd_launch(args):
             launch_ev.ended(provider_session_id=session_id,
                             exit_code=proc.poll(),
                             duration_s=round(time.monotonic() - started, 1))
-            _event_log_commit(root, task_dir, args.task, launch_ev.id)
+            _event_log_commit(root, task_dir, args.task, launch_ev.id,
+                              log_state, log_detail)
     # The TUI has handed the terminal back: say once what logging lost.
     # A socket no hook ever reached means this machine's container could
     # not connect to it (F18 is one machine) — the session's own events are

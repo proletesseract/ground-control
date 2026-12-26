@@ -25,6 +25,7 @@ Usage (wired in .claude/settings.json):  gc-ctx-guard <event>
   tool         PostToolUse       notification only, urgent level only
   postcompact  PostCompact       re-arm the warnings (main session only)
   statusline   statusLine        "<model> · <dir> · 142k to compact"
+                                 (+ " · log: …" in a `gc launch` session)
 
 Headroom = (effective window - RESERVE) - tokens in context, in absolute
 tokens: a percentage of a 1M window would warn 100k+ early. Effective window
@@ -60,6 +61,20 @@ STATE_DIR = Path.home() / ".claude" / "ctx-guard"
 USAGE_GUARD_SCRIPT = "/opt/usage-guard/usage-guard.py"
 # The most a guard may delay the status line (F8: ~45 ms warm).
 FORWARD_TIMEOUT = 1.0
+# The event log's marker (GC2-001, D29/D30). `gc launch` mounts the event
+# collector's socket directory here, read-only, with the launch's state,
+# classified once by the launcher, in its `state` file (lib/events.py
+# LOG_STATES, SOCKET_NAME, STATE_FILE: the matrix holds them equal). Only
+# "encrypted" says encrypted: it is the one state that will be backed up.
+EVENT_LOG_DIR = "/run/event-log"
+DOCKERENV = "/.dockerenv"
+LOG_MARKERS = {"encrypted": "log: encrypted",
+               "waits": "\033[33mlog: backup waits for age\033[0m",
+               "local": "log: local only",
+               "plain": "log: plain, committed",
+               "plain-ignored": "\033[33mlog: plain, not committed\033[0m"}
+LOG_OFF = "\033[33mlog: off\033[0m"
+LOG_UNKNOWN = "log: on, mode unknown"
 
 # Prompts the harness delivers rather than the human types: a background
 # agent's hand-back or a task notification. They are not in the input
@@ -274,6 +289,27 @@ def on_postcompact(data):
     save_state(sid, st)
 
 
+def event_log_marker():
+    """The status line's event-log marker: the launch's state while its
+    event socket is there, "log: off" in a container without one (the
+    collector did not start, or the session was not started by
+    `gc launch`), and None in a host session, which has no event log."""
+    if not os.path.exists(DOCKERENV):
+        return None
+    d = Path(EVENT_LOG_DIR)
+    try:
+        if not (d / "sock").is_socket():
+            return LOG_OFF
+    except Exception:
+        return LOG_OFF
+    try:
+        with open(d / "state") as f:  # host-io: the launcher's state word, in its socket dir mounted read-only
+            state = f.read(64).strip()
+    except Exception:
+        return LOG_UNKNOWN
+    return LOG_MARKERS.get(state, LOG_UNKNOWN)
+
+
 def on_statusline(data):
     model = (data.get("model") or {}).get("display_name") or "claude"
     cw = (data.get("context_window") or {}).get("context_window_size")
@@ -292,6 +328,9 @@ def on_statusline(data):
         parts.append("%s%s to compact\033[0m" % (color, fmt(max(room, 0))))
     if disabled(load_state(data.get("session_id"))):
         parts.append("\033[2mguard off\033[0m")
+    marker = event_log_marker()
+    if marker:
+        parts.append(marker)
     print(" · ".join(parts))
 
 

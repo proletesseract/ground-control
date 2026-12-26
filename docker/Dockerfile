@@ -20,9 +20,16 @@ FROM node:22
 # gh from Debian's own repo — the official devcontainer's decision (F13);
 # bookworm's ~2.23 trails upstream but the harness contract is read-only
 # discovery subcommands, all long-stable.
+# age is for the event log's encrypted backup (GC2-001 D30, D31): `gc
+# launch` encrypts at session end by running THIS image (`docker run …
+# --entrypoint age`, plaintext on stdin, ciphertext on stdout, no mount, no
+# network), so the host needs nothing installed. The label is how the
+# launcher tells a base that has it from one built before it, without
+# starting a container; a base without it is rebuilt at launch.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        git gh jq python3 python3-yaml \
+        git gh jq python3 python3-yaml age \
     && rm -rf /var/lib/apt/lists/*
+LABEL gc.age="1"
 
 # Claude Code >=2.1.207: expiry-driven awsCredentialExport re-execution and
 # 403-clears-cache landed there (F20) — the refresh design depends on it.

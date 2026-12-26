@@ -47,7 +47,6 @@ import importlib.util
 import json
 import os
 import re
-import shutil
 import socket
 import stat
 import subprocess
@@ -199,6 +198,11 @@ _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{7,63}$")
 class EventError(Exception):
     """An event was refused (undeclared, malformed, unsafe destination)
     or could not be written."""
+
+
+class BackupTimeout(EventError):
+    """The encrypt run did not finish in AGE_TIMEOUT: docker itself is not
+    answering, so the launcher tries no further backups this launch."""
 
 
 # ------------------------------------------------------------------ ids ----
@@ -455,6 +459,21 @@ def load_events(task_dir, errors=None):
 BACKUP_DIR = "event-backups"
 BACKUP_SUFFIX = ".jsonl.gz.age"
 AGE_TIMEOUT = 120
+# `age` runs in the base image, not on the host (D30, D31): the image
+# carries this label beside its install, and the launcher reads it from
+# the image listing to know whether this launch can encrypt.
+AGE_LABEL = "gc.age"
+# Every age file starts with this line. Anything else on age's stdout is
+# not ciphertext, and is never kept (criterion 14: no plain text).
+AGE_HEADER = b"age-encryption.org/v1\n"
+
+# The event log's state for one launch, classified once by the launcher
+# (D30) and written to STATE_FILE in the socket directory, which the
+# container sees read-only: the status line's marker reads it there.
+# "waits": encrypted, but the base image cannot encrypt yet.
+# "plain-ignored": plain, but `.gitignore` still excludes `events/`.
+LOG_STATES = ("encrypted", "waits", "local", "plain", "plain-ignored")
+STATE_FILE = "state"
 
 
 def backup_path(task_dir, launch_id):
@@ -494,18 +513,39 @@ def finished_unbacked(task_dir):
     return out
 
 
-def backup_launch(task_dir, launch_id, recipient):
+def backup_tmp(task_dir, launch_id):
+    """Where a backup is written before it is linked into place: beside
+    it, so the hard link never crosses a filesystem, named as every gc
+    atomic-write temp is (`.<name>.gc-tmp.<pid>`), which the engine's
+    `.gitignore` excludes — so a temp a killed launcher leaves is never
+    swept into the commit of `event-backups/` (D32)."""
+    dest = backup_path(task_dir, launch_id)
+    return dest.parent / (".%s.gc-tmp.%d" % (dest.name, os.getpid()))
+
+
+def age_argv(image, recipient, name):
+    """The one `docker run` that encrypts: `age` in `image`, plaintext in
+    on stdin, ciphertext out on stdout. No mount and no network; never
+    pulls (a missing image fails, it is not fetched); the entrypoint is
+    named, so the image's own cannot reinterpret the arguments; `--name`
+    so a run that overstays can be removed (killing the client does not
+    stop the container)."""
+    return ["docker", "run", "--rm", "-i", "--network", "none",
+            "--pull", "never", "--name", name, "--entrypoint", "age",
+            image, "--encrypt", "--recipient", recipient]
+
+
+def backup_launch(task_dir, launch_id, recipient, image):
     """Compress one launch's finished event file and encrypt the whole of
-    it to `recipient` with `age`, as `event-backups/<id>.jsonl.gz.age`.
-    Written once: the ciphertext goes to a temp name and is hard-linked
-    into place, which refuses an existing file, so a backup is never
-    rewritten. Raises EventError on any failure, leaving nothing at the
-    final name — fail closed: no plain text, and no partial ciphertext."""
+    it to `recipient` with the `age` in `image` (D30, D31), as
+    `event-backups/<id>.jsonl.gz.age`. Written once: the ciphertext goes
+    to a temp file (`backup_tmp`) and is hard-linked into place, which
+    refuses an existing file, so a backup is never rewritten. Raises
+    EventError on any failure, leaving nothing at the final name — fail
+    closed: no plain text, and no partial ciphertext. Run with the
+    launcher's own environment, never a launch's `.env`."""
     src = events_dir(task_dir) / (launch_id + ".jsonl")
     dest = backup_path(task_dir, launch_id)
-    age = shutil.which("age")
-    if age is None:
-        raise EventError("`age` is not on PATH")
     try:
         fd = os.open(str(src), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as f:  # host-io: the task's own event file, read-only
@@ -517,18 +557,34 @@ def backup_launch(task_dir, launch_id, recipient):
         dest.parent.mkdir(exist_ok=True)  # host-io: the task's backup dir, host-written only
     except OSError as e:
         raise EventError("could not read %s: %s" % (src.name, e))
-    tmp = dest.parent / (".%s.gc-tmp.%d" % (dest.name, os.getpid()))
+    tmp = backup_tmp(task_dir, launch_id)
+    name = "gc-event-backup-%s" % uuid.uuid4().hex[:12]
     try:
-        # Flags only: which recipient, which output. mtime=0 keeps the
-        # gzip header free of the time it was made.
-        r = subprocess.run([age, "--encrypt", "--recipient", recipient,
-                            "--output", str(tmp)],
-                           input=gzip.compress(plain, mtime=0),
-                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                           timeout=AGE_TIMEOUT)
-        if r.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+        try:
+            os.unlink(tmp)  # host-io: a temp an earlier launcher of this pid left
+        except FileNotFoundError:
+            pass
+        # O_EXCL: written fresh, never through a file that is already there.
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        with os.fdopen(fd, "wb") as out:  # host-io: the backup's own temp file, host-written only
+            try:
+                # mtime=0 keeps the gzip header free of the time it was made.
+                r = subprocess.run(age_argv(image, recipient, name),
+                                   input=gzip.compress(plain, mtime=0),
+                                   stdout=out, stderr=subprocess.PIPE,
+                                   timeout=AGE_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                subprocess.run(["docker", "rm", "-f", name],
+                               capture_output=True, timeout=30)
+                raise BackupTimeout("age did not finish within %ds"
+                                    % AGE_TIMEOUT)
+        with open(tmp, "rb") as f:  # host-io: the backup's own temp file, host-written only
+            head = f.read(len(AGE_HEADER))
+        if r.returncode != 0 or head != AGE_HEADER:
             raise EventError("age failed (exit %s): %s" % (
-                r.returncode, r.stderr.decode("utf-8", "replace").strip()[:300]))
+                r.returncode, r.stderr.decode("utf-8", "replace").strip()[:300]
+                or "no ciphertext on its output"))
         os.link(tmp, dest)
     except FileExistsError:
         raise EventError("%s already exists — a backup is never rewritten"
@@ -599,11 +655,14 @@ EXTRA_SECRETS = (
     # Secret access keys, by their name or a key id on the same line
     # (docs/event-log.md lists the forms). They run before `aws-key`, which
     # would remove the id they look for. The same-line gap is bounded: an
-    # open-ended one is quadratic on a long line of ids (r4 critique).
+    # open-ended one is quadratic on a long line of ids (r4 critique). The
+    # separator after the name is an operator with optional blanks, or
+    # blanks alone, never blank runs side by side: two adjacent runs that
+    # can share a blank are quadratic on a long run of them (review r1, A1).
     ("aws-secret", re.compile(
         r"(?i:secret[_\- ]?(?:access[_\- ]?)?key)\\?[\"']?"
         r"(?:[ \t]*\[[^\]\n]{0,20}\])?"
-        r"[ \t]*(?:=>|[:= \t])[ \t]*\\?[\"']?" + _AWS_SECRET)),
+        r"(?:[ \t]*(?:=>|[:=])[ \t]*|[ \t]+)\\?[\"']?" + _AWS_SECRET)),
     ("aws-secret", re.compile(_AWS_ID + _SAME_LINE + _AWS_SECRET)),
     ("aws-secret", re.compile(_AWS_SECRET + _SAME_LINE + _AWS_ID)),
     # Access key ids, long-lived (AKIA) and temporary (ASIA).
@@ -640,6 +699,27 @@ def _scrub(value, path, patterns, cuts, counts):
     return value
 
 
+def _secret_patterns():
+    key_re = _pattern("gc-secret-guard", "KEY")
+    if key_re is None:
+        raise EventError("the secret guard's key pattern could not be "
+                         "loaded, so nothing can be redacted — not written")
+    return (("anthropic-key", key_re),) + EXTRA_SECRETS
+
+
+def sender_text_patterns():
+    """Every regex the collector runs on text a session sent, as (name,
+    pattern, how): "sub" scans the whole string (redaction), "match" only
+    its start. A session chooses that text, and `re` holds the GIL while it
+    matches, so one pattern that backtracks without bound on some input
+    stalls the launcher's every thread (criterion 13). The matrix times
+    each entry on long runs of what it repeats, and fails on an entry it
+    has no probe for: a new pattern on sender text belongs here."""
+    return ([(kind, rx, "sub") for kind, rx in _secret_patterns()]
+            + [("injected", _pattern("gc-ctx-guard", "INJECTED"), "match"),
+               ("slash-command", _SLASH, "match")])
+
+
 def scrub(data):
     """Redact Anthropic keys (the secret guard's own pattern, F14), GitHub
     tokens and AWS access key ids (D22), AWS secret access keys by their
@@ -648,13 +728,8 @@ def scrub(data):
     `redactions` (a count per kind, e.g. {"github-token": 1}) and
     `truncated`, each only when non-empty. Fails closed: without the
     guard's pattern nothing is written."""
-    key_re = _pattern("gc-secret-guard", "KEY")
-    if key_re is None:
-        raise EventError("the secret guard's key pattern could not be "
-                         "loaded, so nothing can be redacted — not written")
     cuts, counts = {}, {}
-    out = _scrub(data, "", (("anthropic-key", key_re),) + EXTRA_SECRETS,
-                 cuts, counts)
+    out = _scrub(data, "", _secret_patterns(), cuts, counts)
     if counts:
         out["redactions"] = counts
     if cuts:
@@ -750,6 +825,16 @@ MAX_KEPT = 100_000
 _SLASH = re.compile(r"^\s*/([A-Za-z0-9][\w:.-]*)(?=\s|$)")
 _TOKEN_KEYS = ("input_tokens", "output_tokens", "cache_read_input_tokens",
                "cache_creation_input_tokens")
+
+
+def _refusal(err, raw):
+    """What `.gc/launches.log` keeps of a message the collector refused:
+    the refusal's kind and the message's size, never what was sent
+    (docs/event-log.md). The collector's own refusals (EventError) are
+    worded without the sender's bytes; any other error raised on them may
+    quote them, so only its class is kept."""
+    kind = str(err) if isinstance(err, EventError) else type(err).__name__
+    return kind if raw is None else "%s (%d bytes)" % (kind, len(raw))
 
 
 def _command(text):
@@ -859,12 +944,13 @@ class Collector:
                 self.launch.note_failure("collector", e)
                 return
             self.connections += 1
+            raw = None
             try:
                 raw = self._read(conn)
                 if raw is not None:
                     self.handle(raw)
             except Exception as e:  # noqa: BLE001 — never in the way
-                self.launch.note_failure("session event", e)
+                self.launch.note_failure("session event", _refusal(e, raw))
             finally:
                 conn.close()
 
@@ -898,8 +984,12 @@ class Collector:
             raise EventError("message is not a JSON object")
         etype = msg.get("type")
         if etype not in SENDER_TYPES:
-            raise EventError("%r is not a type a session may send" % (etype,))
+            raise EventError("its type is not one a session may send")
         data = dict(msg.get("data") or {})
+        # What the host did to the text, never the sender's word (scrub
+        # sets them only when it redacted or cut).
+        data.pop("redactions", None)
+        data.pop("truncated", None)
         # A handler returns False for a message it drops on purpose (a turn
         # already written complete) — not a failure, so nothing is logged —
         # or the earlier event ids the new one refs.
