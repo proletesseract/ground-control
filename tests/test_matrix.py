@@ -13668,9 +13668,14 @@ model_reasoning_effort = "high"
         ("docs/event-log.md", "--entrypoint"):
             "docker run flag in the image's age commands (D30, D31)",
         ("docs/event-log.md", "--user"):
-            "docker run flag in the image's decrypt command (D30, G6)",
+            "docker run flag in the image's keygen and decrypt commands "
+            "(D30, G6; review r2 S2)",
         ("docs/event-log.md", "--mount"):
-            "docker run flag in the image's decrypt command (D30, G6)",
+            "docker run flag in the image's keygen and decrypt commands "
+            "(D30, G6; review r2 S2)",
+        ("docs/event-log.md", "--log-driver"):
+            "docker run flag in the image's encrypt and decrypt commands "
+            "(D33, review r2 X2)",
     }
     _reg_flags = set()
     for _n in _a4.walk(_a4.parse((root / "bin" / "gc").read_text())):
@@ -19703,8 +19708,19 @@ def run_event_log(tmp, root, gc_tty, src_repo, github, rt_round, s2_ready,
     estub = tmp / "ev-stub-sender"
     estub.mkdir()
     (estub / "docker").write_text(r'''#!/usr/bin/env python3
-import hashlib, json, os, subprocess, sys, time
+import base64, hashlib, json, os, subprocess, sys, time
 a = sys.argv[1:]
+
+
+def age_out(data):
+    # Shaped as age's output for this input (C2SP age spec, `### Payload`),
+    # with a digest of the input inside: the header closed by its
+    # `--- <mac>` line, then 16 + n + 16 per 64 KiB chunk (at least one).
+    d = hashlib.sha256(data).digest()
+    plen = 16 + len(data) + 16 * max(1, -(-len(data) // 65536))
+    return (b"age-encryption.org/v1\n-> stub\n--- "
+            + base64.b64encode(d).rstrip(b"=") + b"\n"
+            + d + b"\0" * (plen - len(d)))
 
 
 def age_log(rec):
@@ -19722,25 +19738,31 @@ if a[:1] == ["images"]:
     sys.exit(0)
 if a[:1] == ["rm"]:
     age_log({"argv": a})
+    if os.environ.get("GC_AGE_MODE") == "wedged":
+        time.sleep(30)  # a daemon that answers nothing hangs the rm too
     sys.exit(0)
 # `docker run ... --entrypoint age <image> --encrypt ...`: plays age in the
 # image. Logs its argv and stdin; GC_AGE_MODE "ok" writes a ciphertext
-# stand-in (age's real header + a digest of the input) to stdout; "fail"
-# writes nothing and exits 1; "partial" writes it THEN exits 3; "plain"
-# exits 0 echoing its input (not ciphertext); "hang" sleeps.
+# stand-in (`age_out`: age's shape for this input) to stdout; "short" and
+# "long" write it one byte cut or one byte added; "fail" writes nothing
+# and exits 1; "partial" writes it THEN exits 3; "plain" exits 0 echoing
+# its input (not ciphertext); "hang" sleeps; "wedged" sleeps on the run
+# AND on the `rm` (a failed daemon fails every call).
 if a[:1] == ["run"] and "--entrypoint" in a \
         and a[a.index("--entrypoint") + 1] == "age":
     data = sys.stdin.buffer.read()
     age_log({"argv": a, "stdin": data.hex()})
     mode = os.environ.get("GC_AGE_MODE", "ok")
-    if mode == "hang":
+    if mode in ("hang", "wedged"):
         time.sleep(30)
     if mode == "fail":
         sys.stderr.write("age: stub failure\n")
         sys.exit(1)
-    out = data if mode == "plain" else (
-        b"age-encryption.org/v1\n-> stub\n"
-        + hashlib.sha256(data).hexdigest().encode() + b"\n")
+    out = data if mode == "plain" else age_out(data)
+    out = {"short": out[:-1], "long": out + b"\0"}.get(mode, out)
+    if os.environ.get("GC_AGE_LOG"):  # what it wrote, beside the call log
+        with open(os.environ["GC_AGE_LOG"] + ".out", "a") as f:
+            f.write(out.hex() + "\n")
     sys.stdout.buffer.write(out)
     sys.exit(3 if mode == "partial" else 0)
 if "inspect" in a:
@@ -21341,8 +21363,26 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
               r.returncode == 0 and len(ids) == 1 and len(st_calls(log)) == 1
               and not os.path.lexists(st_bk("EV-ST-F3", ids[0]))
               and st_head() == h0 and len(st_fail_lines(r)) == 1
-              and "no ciphertext on its output" in r.stderr,
+              and "not shaped as age ciphertext" in r.stderr,
               "rc=%s %s %s" % (r.returncode, ids, r.stderr[-500:]))
+
+        # --- 5e: age's header, but one byte cut or one byte added ---
+        # Mutation: checking the header alone (dropping age_shaped's length
+        # test): a truncated or padded ciphertext would be kept for good,
+        # and fail only at decrypt.
+        for _sl, _mode in (("EV-ST-F4", "short"), ("EV-ST-F5", "long")):
+            gc(root, "new", "evproj", _sl)
+            env, log = st_env(mode=_mode)
+            r, ids, h0 = st_launch(_sl, env)
+            check("storage: age output with the right header but one byte "
+                  "%s leaves nothing at the backup name — no commit, one "
+                  "FAILED line" % ("cut" if _mode == "short" else "added"),
+                  r.returncode == 0 and len(ids) == 1
+                  and len(st_calls(log)) == 1
+                  and not os.path.lexists(st_bk(_sl, ids[0]))
+                  and st_head() == h0 and len(st_fail_lines(r)) == 1
+                  and "not shaped as age ciphertext" in r.stderr,
+                  "rc=%s %s %s" % (r.returncode, ids, r.stderr[-500:]))
 
         # --- 3 + 7: success, with a hand-written dead-launcher file ---
         gc(root, "new", "evproj", "EV-ST-OK")
@@ -21386,13 +21426,15 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
         # Mutation: the wrong recipient (or a passphrase / -a mode); a run
         # with the network, a pull, a mount or an env file; no entrypoint
         # (the image's own would read the arguments); the session's derived
-        # image in place of the base; no --name to remove it by.
+        # image in place of the base; no --name to remove it by; no
+        # --log-driver none (the daemon's log driver would keep stdout).
         check("storage: age runs once, in the base image, as `docker run "
-              "--rm -i --network none --pull never --name … --entrypoint age "
-              "ground-control:latest --encrypt --recipient <the key>`, with "
-              "no mount or env",
+              "--rm -i --network none --log-driver none --pull never --name "
+              "… --entrypoint age ground-control:latest --encrypt "
+              "--recipient <the key>`, with no mount or env",
               len(calls) == 1 and argv[:3] == ["run", "--rm", "-i"]
               and _after("--network") == "none"
+              and _after("--log-driver") == "none"
               and _after("--pull") == "never"
               and (_after("--name") or "").startswith("gc-event-backup-")
               and _after("--entrypoint") == "age"
@@ -21414,10 +21456,13 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
               "%r vs %r" % (unz[-200:], plain_bytes[-200:]))
         # Mutation: writing anything but age's own output to the backup
         # name (e.g. the gzip plaintext).
+        _outp = Path(str(log) + ".out")
+        _outs = _outp.read_text().split() if _outp.exists() else []
+        _want = bytes.fromhex(_outs[0]) if len(_outs) == 1 else None
         check("storage: the backup holds exactly what age wrote for that input",
-              bk is not None and bk.is_file() and bk.read_bytes()
-              == b"age-encryption.org/v1\n-> stub\n"
-              + _hl.sha256(got).hexdigest().encode() + b"\n",
+              bk is not None and bk.is_file() and _want
+              and _hl.sha256(got).digest() in _want
+              and bk.read_bytes() == _want,
               repr(bk.read_bytes()[:200]) if bk and bk.is_file() else "none")
         changed = st_changed()
         # Mutation: not committing the backup, or committing the task dir
@@ -21880,10 +21925,12 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
     os.environ.update(PATH="%s:%s" % (estub, os.environ.get("PATH", "")),
                       GC_AGE_LOG=str(wlog))
     saved_timeout2 = gc_ev.events.AGE_TIMEOUT
+    saved_rm_timeout = gc_ev.events.RM_TIMEOUT
     wedge = {}
     try:
         gc_ev.events.AGE_TIMEOUT = 1
-        for _mode in ("hang", "fail"):
+        gc_ev.events.RM_TIMEOUT = 1
+        for _mode in ("hang", "wedged", "fail"):
             os.environ["GC_AGE_MODE"] = _mode
             wlog.unlink(missing_ok=True)
             _err = io.StringIO()
@@ -21895,6 +21942,7 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
                             if wlog.exists() else [], _err.getvalue())
     finally:
         gc_ev.events.AGE_TIMEOUT = saved_timeout2
+        gc_ev.events.RM_TIMEOUT = saved_rm_timeout
         for k, v in saved_env2.items():
             if v is None:
                 os.environ.pop(k, None)
@@ -21907,6 +21955,254 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
           and wedge["fail"][0] == ["run", "run", "run"]
           and "not tried" not in wedge["fail"][1],
           str(wedge)[:600])
+    # The same when the daemon answers nothing at all: the cleanup `rm`
+    # times out too (RM_TIMEOUT lowered below the stub's sleep), and the
+    # catch-up still stops after the first launch.
+    # Mutation: today's unguarded `rm` (its TimeoutExpired escapes as a
+    # plain EventError, so the loop runs all three, ~3 x 2 s).
+    check("a wedged docker that hangs the cleanup rm too still stops the "
+          "catch-up after the first timeout",
+          wedge["wedged"][0] == ["run", "rm"]
+          and "did not finish" in wedge["wedged"][1]
+          and "2 more launch(es) not tried this time" in wedge["wedged"][1],
+          str(wedge.get("wedged"))[:600])
+    # age's payload length against an outside reference (brief item 5,
+    # X1): the C2SP/CCTV age test vectors (github.com/C2SP/CCTV,
+    # age/testdata/, commit b88c4b2), each file's payload length after its
+    # header's `--- <mac>` line, transcribed (F39). A vector age accepts
+    # has an input length n with age_payload_len(n) == its length; one it
+    # rejects for its chunking has none. Also the two real backups from
+    # review r2's try-out (gzip length, payload length).
+    # Mutation: `n // AGE_CHUNK + 1` chunks (a multiple of 64 KiB gains an
+    # empty last chunk: last_chunk_full has no n, last_chunk_empty gets
+    # one); dropping the max(1, …) (an empty input has no chunk).
+    cctv = {"stream_empty_payload": (32, True),
+            "stream_last_chunk_full": (65568, True),
+            "stream_two_chunks": (131120, True),
+            "stream_last_chunk_full_second": (131120, True),
+            "stream_three_chunks": (196672, True),
+            "stream_257_chunks": (16781345, True),
+            "stream_257_chunks_full": (16846880, True),
+            "stream_last_chunk_empty": (65584, False),
+            "stream_trailing_garbage_short": (65580, False),
+            "stream_no_chunks": (16, False),
+            "stream_short_chunk": (28, False),
+            "stream_missing_tag": (19, False)}
+
+    def _has_n(length):
+        return any(ev.age_payload_len(length - 16 - 16 * c) == length
+                   for c in range(1, length // 65536 + 3)
+                   if length - 16 - 16 * c >= 0)
+    cctv_bad = [k for k, (ln, ok) in cctv.items() if _has_n(ln) != ok]
+    real_bad = [(n, ln) for n, ln in ((1603, 1635), (1247, 1279))
+                if ev.age_payload_len(n) != ln]
+    check("age's payload length matches the CCTV age vectors (accepted and "
+          "rejected, up to 257 chunks) and the two real backups",
+          not cctv_bad and not real_bad, str((cctv_bad, real_bad)))
+    # The shape check itself: the header ends at its FIRST `--- ` line,
+    # which must carry a 43-character mac; nothing else passes.
+    # Mutation: searching on past a malformed first `--- ` line; accepting
+    # a file with no mac line; a mac of any length or alphabet; no test of
+    # age's first line.
+    _pay = b"\0" * ev.age_payload_len(10)
+    _mac = b"A" * 43 + b"\n"
+    shaped = {
+        "good": ev.AGE_HEADER + b"-> x\n--- " + _mac + _pay,
+        "no-mac": ev.AGE_HEADER + b"-> x\n" + _pay,
+        "short-mac": ev.AGE_HEADER + b"-> x\n--- " + b"A" * 42 + b"\n" + _pay,
+        "mac-not-base64": ev.AGE_HEADER + b"-> x\n--- " + b"A" * 42 + b"!\n"
+        + _pay,
+        "long-mac": ev.AGE_HEADER + b"-> x\n--- " + b"A" * 44 + b"\n"
+        + _pay[:-1],
+        "first-malformed": ev.AGE_HEADER + b"-> x\n--- bad\n--- " + _mac + _pay,
+        "no-header": b"age-encryption.org/v2\n-> x\n--- " + _mac + _pay,
+    }
+    # A real age header: CCTV `stream_two_chunks` (F39), an X25519 stanza,
+    # whose payload is 131120 bytes for its 131072-byte input.
+    _real = (b"age-encryption.org/v1\n-> X25519 "
+             b"TEiF0ypqr+bpvcqXNyCVJpL7OuwPdVwPL7KQEbFDOCc\n"
+             b"hjabGXwSLQ9c3S6Lw2i+S2Tu2fiwQHHslbBN6B41FLE\n"
+             b"--- WyJp9F/9FOZh7gJdheq2WIJcwHgYc8NIVh3ddwhrcNg\n")
+    shaped_real = {
+        "real": (_real + b"\0" * 131120, 131072),
+        "real-cut": (_real + b"\0" * 131119, 131072),
+    }
+    shaped.update({k: v[0] for k, v in shaped_real.items()})
+    _nfor = dict({k: 10 for k in shaped}, **{k: v[1] for k, v in
+                                             shaped_real.items()})
+    got_shaped = {k: ev.age_shaped(v, _nfor[k]) for k, v in shaped.items()}
+    check("age_shaped accepts only age's first line, a header closed by its "
+          "first `--- <43-char mac>` line, and the exact payload length",
+          got_shaped == {"good": True, "no-mac": False, "short-mac": False,
+                         "mac-not-base64": False, "long-mac": False,
+                         "first-malformed": False, "no-header": False,
+                         "real": True, "real-cut": False},
+          str(got_shaped))
+    # The key setup and decrypt lines of docs/event-log.md, RUN as written
+    # (brief items 2 and 3): each code block is taken from the doc itself,
+    # so the doc and this check cannot drift apart. They run under bash
+    # with a temp HOME and stubs for docker, age-keygen and age that play
+    # the real tools: age-keygen's -o opens O_EXCL (keygen.go:91 at
+    # v1.1.1, F40), age --decrypt writes a gzip stream. A stub cannot show
+    # the REAL age-keygen refusing; what this pins is the doc's own shell:
+    # -o into the mounted folder, never a shell redirect onto the key.
+    import gzip as _dgz
+    dstub = tmp / "ev-doc-stub"
+    dstub.mkdir()
+    _dstub_py = r"""#!/usr/bin/env python3
+import gzip, json, os, sys
+a = sys.argv[1:]
+tool = os.path.basename(sys.argv[0])
+with open(os.environ["DOC_LOG"], "a") as f:
+    f.write(json.dumps([tool] + a) + "\n")
+if os.environ.get("DOC_FAIL") == "1":
+    sys.stderr.write("stub: failure (no such image)\n")
+    sys.exit(125)
+mounts = {}
+if tool == "docker":
+    for i, x in enumerate(a):
+        if x == "--mount":
+            kv = dict(p.split("=", 1) for p in a[i + 1].split(",") if "=" in p)
+            mounts[kv["target"]] = kv["source"]
+    ep = a[a.index("--entrypoint") + 1]
+    a = a[a.index("--entrypoint") + 3:]
+else:
+    ep = tool
+def host(path):
+    for t, src in mounts.items():
+        if path == t or path.startswith(t + "/"):
+            return src + path[len(t):]
+    return path if not mounts else None
+if ep == "age-keygen":
+    out = host(a[a.index("-o") + 1])
+    try:
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError as e:
+        sys.stderr.write("age-keygen: error: failed to open output file: %s\n" % e)
+        sys.exit(1)
+    os.write(fd, b"# public key: age1stub\nAGE-SECRET-KEY-1STUBNEW\n")
+    os.close(fd)
+    sys.stderr.write("Public key: age1stub\n")
+    sys.exit(0)
+if ep == "age" and "--decrypt" in a:
+    key = host(a[a.index("-i") + 1])
+    if not key or not os.path.isfile(key):
+        sys.exit(1)
+    src = a[-1] if a[-1].endswith(".age") else None
+    (open(src, "rb") if src else sys.stdin.buffer).read()
+    sys.stdout.buffer.write(gzip.compress(b"PLAIN-EVENT-LINE\n"))
+    sys.exit(0)
+sys.exit(2)
+"""
+    for _tool in ("docker", "age-keygen", "age"):
+        (dstub / _tool).write_text(_dstub_py)
+        (dstub / _tool).chmod(0o755)
+    _doc = (root / "docs" / "event-log.md").read_text()
+    _sec = _doc.split("### The encrypted backup", 1)[-1].split("\n## ", 1)[0]
+    _blocks = re.findall(r"^```[a-z]*\n(.*?)\n```$", _sec, re.S | re.M)
+
+    def _one(pred):
+        hits = [b for b in _blocks if pred(b)]
+        return hits[0] if len(hits) == 1 else None
+    doc_lines = {
+        "keygen-image": _one(lambda b: "--entrypoint age-keygen" in b),
+        "keygen-host": _one(lambda b: "age-keygen" in b and "docker" not in b),
+        "decrypt-image": _one(lambda b: "--decrypt" in b and "docker" in b),
+        "decrypt-host": _one(lambda b: "--decrypt" in b and "docker" not in b),
+    }
+    dlog = tmp / "ev-doc-stub.log"
+
+    def _run_doc(line, home, cwd, fail=False):
+        dlog.unlink(missing_ok=True)
+        env = dict(os.environ, HOME=str(home), DOC_LOG=str(dlog),
+                   PATH="%s:%s" % (dstub, os.environ.get("PATH", "")))
+        env.pop("DOC_FAIL", None)
+        if fail:
+            env["DOC_FAIL"] = "1"
+        # umask 022, so a private result is the doc's doing, not the
+        # runner's.
+        r = subprocess.run(["bash", "-c", "umask 022\n" + line],
+                           cwd=str(cwd), env=env,
+                           capture_output=True, text=True, timeout=60)
+        calls = [json.loads(x) for x in dlog.read_text().splitlines()] \
+            if dlog.exists() else []
+        return r, calls
+    keygen = {}
+    for _form in ("keygen-image", "keygen-host"):
+        line = doc_lines[_form]
+        if not line:
+            keygen[_form] = "block not found"
+            continue
+        h = tmp / ("ev-doc-home-" + _form)
+        h.mkdir()
+        k = h / "gc-keys" / "event-log.key"
+        r1, c1 = _run_doc(line, h, h)
+        # The key's own 0600 is age-keygen's (F40; the stub plays it); the
+        # folder's 0700 is the doc's.
+        made = k.is_file() and (k.parent.stat().st_mode & 0o777) == 0o700
+        k.write_bytes(b"AGE-SECRET-KEY-1THEOPERATORSOWNKEY\n")
+        r2, c2 = _run_doc(line, h, h)
+        kept = k.read_bytes() == b"AGE-SECRET-KEY-1THEOPERATORSOWNKEY\n"
+        h2 = tmp / ("ev-doc-home-fail-" + _form)
+        h2.mkdir()
+        r3, c3 = _run_doc(line, h2, h2, fail=True)
+        left = os.path.lexists(h2 / "gc-keys" / "event-log.key")
+        mounts = [c[c.index("--mount") + 1] for c in c1 if "--mount" in c]
+        keygen[_form] = dict(
+            made=made, kept=kept, refused=r2.returncode != 0,
+            failed_leaves_none=r3.returncode != 0 and not left and bool(c3),
+            mounts_ok=(mounts == ["type=bind,source=%s/gc-keys,target=/keys"
+                                  % h] if _form == "keygen-image"
+                       else not mounts))
+    # Mutation: a shell redirect onto the key (`… > ~/gc-keys/event-log.key`,
+    # the line review r2 found) empties an existing key and leaves an empty
+    # file when docker fails; mounting more than ~/gc-keys.
+    check("the documented key setup lines (image and host) make the key in a "
+          "0700 ~/gc-keys, never touch an existing key, and leave no file "
+          "when they fail",
+          all(isinstance(v, dict) and all(v.values())
+              for v in keygen.values()), str(keygen))
+    # Decrypt from a task directory of an instance-like repo that ignores
+    # what the engine's .gitignore ignores.
+    drepo = tmp / "ev-doc-inst"
+    dtask = drepo / "domains/d/projects/p/tasks/t"
+    (dtask / "event-backups").mkdir(parents=True)
+    shutil.copy(root / ".gitignore", drepo / ".gitignore")
+    _did = "01a2b173-e6df-7d3a-9d88-c209cce1063d"
+    (dtask / "event-backups" / (_did + ".jsonl.gz.age")).write_bytes(
+        b"age-encryption.org/v1\n")
+    sh(drepo, "git", "init", "-q")
+    sh(drepo, "git", "add", "-A")
+    sh(drepo, "git", "commit", "-qm", "base")
+    decrypt = {}
+    for _form in ("decrypt-image", "decrypt-host"):
+        line = doc_lines[_form]
+        if not line:
+            decrypt[_form] = "block not found"
+            continue
+        h = tmp / ("ev-doc-home-" + _form)
+        (h / "gc-keys").mkdir(parents=True)
+        (h / "gc-keys" / "event-log.key").write_text("AGE-SECRET-KEY-1X\n")
+        r, c = _run_doc(line.replace("<launch-id>", _did), h, dtask)
+        out = h / (_did + ".jsonl")
+        st = sh(drepo, "git", "status", "--porcelain", "--untracked-files=all"
+                ).stdout
+        decrypt[_form] = dict(
+            ran=r.returncode == 0 and out.is_file()
+            and out.read_bytes() == b"PLAIN-EVENT-LINE\n",
+            private=out.is_file() and (out.stat().st_mode & 0o077) == 0,
+            task_clean=st == "",
+            log_driver=(_form == "decrypt-host"
+                        or any(x[x.index("--log-driver") + 1] == "none"
+                               for x in c if "--log-driver" in x)))
+    # Mutation: the decrypt's output back in the current directory (`>
+    # <launch-id>.jsonl`, the line review r2 found): the plain log sits in
+    # the task, where the next close commits it; the image form without
+    # --log-driver none.
+    check("the documented decrypt lines write the plain log outside the "
+          "instance, private to the user, leaving nothing for a task commit",
+          all(isinstance(v, dict) and all(v.values())
+              for v in decrypt.values()), str(decrypt))
     check("a leftover temp of the same name does not block the backup, and "
           "is gone after it",
           isinstance(left_ok, bytes) and left_ok.startswith(ev.AGE_HEADER)

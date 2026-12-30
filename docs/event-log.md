@@ -277,6 +277,7 @@ answer as a marker:
 | `log: plain, committed` | Plain mode |
 | `log: plain, not committed` | Plain mode, but `.gitignore` still excludes `events/` |
 | `log: off` | No event socket: this session's events are not being logged |
+| `log: on, mode unknown` | The event socket is there, but the launcher's state word cannot be read |
 
 The launcher classifies the state once and both the line and the marker
 read it, so the marker never says "encrypted" for a launch that will not be
@@ -301,55 +302,69 @@ finished launch file of the task that has no backup yet (one an earlier
 failure left behind). It encrypts each whole file to the recipient with
 [`age`](https://github.com/FiloSottile/age) and writes it to
 `event-backups/<launch-id>.jsonl.gz.age`. A backup is written once and never
-rewritten.
-
-`age` runs inside the base image, `ground-control:latest`, so the host needs
-nothing installed: the launcher runs `docker run --rm -i --network none
---pull never --entrypoint age ground-control:latest --encrypt --recipient …`,
-with the compressed file on its stdin and the ciphertext on its stdout, and
-no mount. A host `age` is never used. A base image built before `age` was
-added has no `gc.age` label; the launch rebuilds it (`docker/README.md`). If
-that rebuild fails (offline, say), the launch says the backup waits until
-age is available, and nothing is lost: the next launch that can encrypt
-backs up every finished launch that has none. Then it commits the task's `event-backups/`, and nothing else,
+rewritten. Then it commits the task's `event-backups/`, and nothing else,
 because the task's last close may already have run; a backup whose commit
 failed is committed by the next launch or close.
 
+`age` runs inside the base image, `ground-control:latest`, so the host needs
+nothing installed: the launcher runs `docker run --rm -i --network none
+--log-driver none --pull never --entrypoint age ground-control:latest
+--encrypt --recipient …`, with the compressed file on its stdin and the
+ciphertext on its stdout, and no mount. A host `age` is never used. A base
+image built before `age` was added has no `gc.age` label; the launch
+rebuilds it (`docker/README.md`). The rebuild needs the npm registry, so
+without it there is no rebuild; then, or when a rebuild fails, the launch
+says the backup waits until age is available, and nothing is encrypted or
+committed. Nothing is lost: the next launch that can encrypt backs up every
+finished launch that has none.
+
 It fails closed. If the key is unusable, the encryption fails or its output
-is not age ciphertext, nothing is written at the backup name, no plain text
+is not shaped as age ciphertext of this input (age's header, and exactly
+the length age writes for that many bytes), nothing is written at the
+backup name, no plain text
 is committed, and the launcher says so in one line. Another launch's file counts as finished
 only once it ends with `session_ended`, so the file of a launcher that died
 stays local only. `host.jsonl` is not backed up:
 each transition already leaves a commit.
 
 Key setup, once, with the image's `age-keygen` (it prints "Public key:
-age1…"):
+age1…"). It writes the key into `~/gc-keys/`, the only folder the container
+is given, as your own user; `-o` refuses a key that is already there, and a
+run that fails leaves no file. Under rootless or user-namespace-remapped
+docker the container cannot write as your user; use the host form below:
 
 ```
-(umask 077; docker run --rm --network none --pull never --entrypoint age-keygen ground-control:latest > ~/gc-event-log.key)
+mkdir -p -m 700 ~/gc-keys && docker run --rm --network none --pull never --user "$(id -u)" --mount type=bind,source="$HOME/gc-keys",target=/keys --entrypoint age-keygen ground-control:latest -o /keys/event-log.key
 ```
 
-A host `age-keygen -o ~/gc-event-log.key` (`sudo apt install age`) does the
-same.
+With a host `age` (`sudo apt install age`), the same:
 
-Put the contents of `~/gc-event-log.key` in your password manager, then
+```
+mkdir -p -m 700 ~/gc-keys && age-keygen -o ~/gc-keys/event-log.key
+```
+
+Put the contents of `~/gc-keys/event-log.key` in your password manager, then
 name the public key in the instance's `.gc/settings.json`:
 
 ```json
 { "eventLogRecipient": "age1…" }
 ```
 
-Decrypt one backup, with the image (the key is mounted read-only, as your
-own user so the container can read it; nothing else goes in):
+Decrypt one backup, from the task's directory. The plain log is written to
+your home directory, outside the instance: anywhere under the task, the next
+close or `gc record` would commit it, since they commit the whole task
+directory. With the image (the key is mounted read-only, as your own user so
+the container can read it; nothing else goes in):
 
 ```
-docker run --rm -i --network none --pull never --user "$(id -u)" --mount type=bind,source="$HOME/gc-event-log.key",target=/key,readonly --entrypoint age ground-control:latest --decrypt -i /key < event-backups/<launch-id>.jsonl.gz.age | gunzip > <launch-id>.jsonl
+(umask 077; docker run --rm -i --network none --log-driver none --pull never --user "$(id -u)" --mount type=bind,source="$HOME/gc-keys/event-log.key",target=/key,readonly --entrypoint age ground-control:latest --decrypt -i /key < event-backups/<launch-id>.jsonl.gz.age | gunzip > ~/<launch-id>.jsonl)
 ```
 
-or with a host `age`:
+or with a host `age`, which also works where the image form cannot read the
+key (rootless or user-namespace-remapped docker, as for key setup):
 
 ```
-age --decrypt -i ~/gc-event-log.key event-backups/<launch-id>.jsonl.gz.age | gunzip > <launch-id>.jsonl
+(umask 077; age --decrypt -i ~/gc-keys/event-log.key event-backups/<launch-id>.jsonl.gz.age | gunzip > ~/<launch-id>.jsonl)
 ```
 
 **Losing the private key loses the backup.** Nothing else can decrypt it.

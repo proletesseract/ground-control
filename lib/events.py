@@ -49,6 +49,7 @@ import os
 import re
 import socket
 import stat
+import string
 import subprocess
 import sys
 import threading
@@ -459,13 +460,24 @@ def load_events(task_dir, errors=None):
 BACKUP_DIR = "event-backups"
 BACKUP_SUFFIX = ".jsonl.gz.age"
 AGE_TIMEOUT = 120
+# The `docker rm -f` of a run that overstayed AGE_TIMEOUT.
+RM_TIMEOUT = 30
 # `age` runs in the base image, not on the host (D30, D31): the image
 # carries this label beside its install, and the launcher reads it from
 # the image listing to know whether this launch can encrypt.
 AGE_LABEL = "gc.age"
-# Every age file starts with this line. Anything else on age's stdout is
-# not ciphertext, and is never kept (criterion 14: no plain text).
+# Every age file starts with this line. Output not shaped as age
+# ciphertext of this input (`age_shaped`: header and exact length) is
+# never kept (criterion 14: no plain text).
 AGE_HEADER = b"age-encryption.org/v1\n"
+# The header ends at its first `--- <mac>` line: 43 base64 characters.
+_AGE_MAC_CHARS = frozenset(string.ascii_letters.encode()
+                           + string.digits.encode() + b"+/")
+# age's STREAM payload (C2SP age spec, `### Payload`): a 16-byte nonce,
+# then the input in chunks of 64 KiB, each sealed with a 16-byte tag; the
+# last chunk is short or full, and empty only when it is the only one.
+AGE_CHUNK = 65536
+AGE_NONCE = AGE_TAG = 16
 
 # The event log's state for one launch, classified once by the launcher
 # (D30) and written to STATE_FILE in the socket directory, which the
@@ -529,10 +541,33 @@ def age_argv(image, recipient, name):
     pulls (a missing image fails, it is not fetched); the entrypoint is
     named, so the image's own cannot reinterpret the arguments; `--name`
     so a run that overstays can be removed (killing the client does not
-    stop the container)."""
+    stop the container); `--log-driver none`, so the daemon keeps no copy
+    of what crosses its stdout, whatever its configured log driver."""
     return ["docker", "run", "--rm", "-i", "--network", "none",
+            "--log-driver", "none",
             "--pull", "never", "--name", name, "--entrypoint", "age",
             image, "--encrypt", "--recipient", recipient]
+
+
+def age_payload_len(n):
+    """The exact length of age's payload for an `n`-byte input."""
+    return AGE_NONCE + n + AGE_TAG * max(1, -(-n // AGE_CHUNK))
+
+
+def age_shaped(blob, n):
+    """Whether `blob` is shaped as age ciphertext of an `n`-byte input:
+    age's first line, a header that ends at its first `--- <mac>` line,
+    then a payload of exactly `age_payload_len(n)` bytes. The shape only:
+    the host holds no private key, so it cannot check the content. A
+    truncated or padded file fails here, not years later at decrypt."""
+    if not blob.startswith(AGE_HEADER):
+        return False
+    i = blob.find(b"\n--- ")
+    mac = blob[i + 5:i + 48] if i >= 0 else b""
+    if len(mac) != 43 or not _AGE_MAC_CHARS.issuperset(mac) \
+            or blob[i + 48:i + 49] != b"\n":
+        return False
+    return len(blob) - (i + 49) == age_payload_len(n)
 
 
 def backup_launch(task_dir, launch_id, recipient, image):
@@ -542,7 +577,8 @@ def backup_launch(task_dir, launch_id, recipient, image):
     to a temp file (`backup_tmp`) and is hard-linked into place, which
     refuses an existing file, so a backup is never rewritten. Raises
     EventError on any failure, leaving nothing at the final name — fail
-    closed: no plain text, and no partial ciphertext. Run with the
+    closed: no plain text, and nothing not shaped as age ciphertext of
+    this input (`age_shaped`: header and exact length). Run with the
     launcher's own environment, never a launch's `.env`."""
     src = events_dir(task_dir) / (launch_id + ".jsonl")
     dest = backup_path(task_dir, launch_id)
@@ -567,24 +603,34 @@ def backup_launch(task_dir, launch_id, recipient, image):
         # O_EXCL: written fresh, never through a file that is already there.
         fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL
                      | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        # mtime=0 keeps the gzip header free of the time it was made.
+        sent = gzip.compress(plain, mtime=0)
         with os.fdopen(fd, "wb") as out:  # host-io: the backup's own temp file, host-written only
             try:
-                # mtime=0 keeps the gzip header free of the time it was made.
                 r = subprocess.run(age_argv(image, recipient, name),
-                                   input=gzip.compress(plain, mtime=0),
+                                   input=sent,
                                    stdout=out, stderr=subprocess.PIPE,
                                    timeout=AGE_TIMEOUT)
             except subprocess.TimeoutExpired:
-                subprocess.run(["docker", "rm", "-f", name],
-                               capture_output=True, timeout=30)
+                # Best effort: a daemon that let the run overstay may not
+                # answer the `rm` either, and whatever the cleanup does, a
+                # timed-out encrypt ends the catch-up (BackupTimeout).
+                try:
+                    subprocess.run(["docker", "rm", "-f", name],
+                                   capture_output=True, timeout=RM_TIMEOUT)
+                except (OSError, subprocess.SubprocessError):
+                    pass
                 raise BackupTimeout("age did not finish within %ds"
                                     % AGE_TIMEOUT)
-        with open(tmp, "rb") as f:  # host-io: the backup's own temp file, host-written only
-            head = f.read(len(AGE_HEADER))
-        if r.returncode != 0 or head != AGE_HEADER:
+        if r.returncode != 0:
             raise EventError("age failed (exit %s): %s" % (
                 r.returncode, r.stderr.decode("utf-8", "replace").strip()[:300]
-                or "no ciphertext on its output"))
+                or "no message"))
+        with open(tmp, "rb") as f:  # host-io: the backup's own temp file, host-written only
+            if not age_shaped(f.read(), len(sent)):
+                raise EventError("age's output is not shaped as age "
+                                 "ciphertext of this input (header and "
+                                 "exact length)")
         os.link(tmp, dest)
     except FileExistsError:
         raise EventError("%s already exists — a backup is never rewritten"

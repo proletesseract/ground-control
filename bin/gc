@@ -5689,8 +5689,10 @@ def _refresh_image(root, image):
     exists (the in-container auto-updater is deliberately disabled: a
     root-owned npm prefix is what keeps the agent from rewriting its own
     harness). Checks the npm registry for the latest release and rebuilds
-    the base image when its gc.claude-code-version label differs; Docker's
-    layer cache makes the rebuild a no-op when nothing else changed.
+    the base image when its gc.claude-code-version label differs, or when
+    the base lacks the event log's `gc.age` label (events.AGE_LABEL, D30:
+    a base built before `age` was installed); Docker's layer cache makes
+    the rebuild a no-op when nothing else changed.
 
     The base is refreshed whatever image the project uses. A derived image
     inherits the label from the base it was built FROM, so the same label
@@ -5731,7 +5733,7 @@ def _refresh_image(root, image):
             continue  # steady state: label matches, nothing to do
         if have == latest:
             print("gc launch: %s predates the event log's age (no %s "
-                  "label) — rebuilding it once..." % (tag, events.AGE_LABEL))
+                  "label) — rebuilding it this launch..." % (tag, events.AGE_LABEL))
         elif have:
             print("gc launch: Claude Code %s is out, %s has %s — "
                   "rebuilding..." % (latest, tag, have))
@@ -6302,7 +6304,8 @@ def _event_log_mode_line(state, detail):
         return ("gc launch: event log: encrypted backup to %s — but %s has "
                 "no `age` yet, so the backup waits until age is available "
                 "(the plain log stays local; the next launch that can "
-                "encrypt backs it up; docker/README.md)" % (short, _BASE_IMAGE))
+                "encrypt backs it up once its file is finished; "
+                "docker/README.md)" % (short, _BASE_IMAGE))
     return "gc launch: event log: encrypted backup to %s" % short
 
 
@@ -6322,7 +6325,8 @@ def _event_log_commit(root, task_dir, task, launch_id, state, recipient):
     if state == "waits":
         print("\ngc launch: event log: backup waits until age is available "
               "— %s has no `age` yet. This launch's log stays local; the "
-              "next launch that can encrypt backs it up." % _BASE_IMAGE,
+              "next launch that can encrypt backs it up once its file is "
+              "finished." % _BASE_IMAGE,
               file=sys.stderr)
         return
     if state == "encrypted":
@@ -6336,8 +6340,10 @@ def _event_log_commit(root, task_dir, task, launch_id, state, recipient):
                 events.backup_launch(task_dir, lid, recipient, _BASE_IMAGE)
             except Exception as e:  # noqa: BLE001 — never in the way
                 print("\ngc launch: event log: backup of launch %s FAILED — "
-                      "%s. No plain text is committed; that launch's log "
-                      "stays local only." % (lid, e), file=sys.stderr)
+                      "%s. No plain text is committed; the plain log stays "
+                      "local, and the next launch that can encrypt backs it "
+                      "up once its file is finished." % (lid, e),
+                      file=sys.stderr)
                 # Docker is not answering: each further try would wait the
                 # whole timeout again (criterion 13). The rest wait for the
                 # next launch, as a failed backup always does.
