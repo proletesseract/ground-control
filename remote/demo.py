@@ -399,7 +399,7 @@ class Demo:
             t["closed_at"] = self._clock()
             return 200, {"ok": True}
 
-    def send(self, slug, wait, text=None, option=None):
+    def send(self, slug, wait, text=None, option=None, line=None):
         """A message (text) or a lock-in press (option id). Returns
         (http_status, payload). A refusal echoes the text back so the
         page never loses it."""
@@ -421,11 +421,24 @@ class Demo:
                 return 409, {"ok": False, "reason": "stale_wait",
                              "text": text}
             lockin = None
-            if option is not None:
+            if option is None:
+                # The live backend's filter, so the demo refuses exactly
+                # what a session's keyboard would (D20).
+                kb = _keyboard()
+                try:
+                    kb.check_text(text if isinstance(text, str) else "")
+                except kb.Refused as e:
+                    return 409, {"ok": False, "reason": e.reason,
+                                 "text": text}
+            else:
                 offered = t["turns"][-1].get("options") or []
                 lockin = next((o for o in offered if o["n"] == option), None)
                 if lockin is None:
                     return 400, {"ok": False, "reason": "no_such_option"}
+                if line != lockin_line(lockin):
+                    # As live: the press is bound to the line he saw.
+                    return 409, {"ok": False, "reason": "stale_wait",
+                                 "text": None}
                 text = lockin_line(lockin)
             mid = self._id("m")
             t["turns"].append({"id": self._id("t"), "from": "you",
@@ -446,6 +459,13 @@ class Demo:
         with self._lock:
             self.next_failure = kind
         return True
+
+
+def _keyboard():
+    """remote/keyboard.py, imported on first use, as live.py does: the
+    one filter on what may reach a session's keyboard (D20)."""
+    import keyboard
+    return keyboard
 
 
 def _clip(text, n=70):

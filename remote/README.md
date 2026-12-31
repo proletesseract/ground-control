@@ -1,13 +1,14 @@
 # Ground Control remote — answer waiting sessions from your phone
 
 A small server on the desktop that serves one page to your phone. The phone
-reaches it over Tailscale. From off the desktop only your tailnet devices
-can reach it; programs on the desktop itself can too, which is why slice 2
-adds a device credential before anything real is behind it.
+reaches it over Tailscale. It shows the sessions waiting on you, and what
+you send is typed into the waiting session's terminal, as if you had typed
+it at the desk (D20). It cannot launch, approve, close or merge anything,
+and it runs no `gc` command.
 
-**Status: demo only (slice 1 of GC2-phone-remote).** The tasks and replies
-are fake, and the page says so on every screen. Nothing reaches a session.
-The real remote (live sessions, real replies) is slice 2.
+**Status: slice 2 of GC2-phone-remote** — live sessions, real replies.
+`--demo` still serves the fake tasks from slice 1. Notifications are slice
+3; Cranny's voice and pictures slice 4.
 
 ## Run it
 
@@ -15,22 +16,43 @@ On the desktop, in a terminal of its own (it holds the terminal), from the
 instance root:
 
 ```
-./bin/gc remote --demo
+./bin/gc remote
 ```
 
 It listens on `127.0.0.1:4527` only (`--port N` to change; there is no
 probing upward, because the Tailscale mapping below names the port).
+`./bin/gc remote --demo` serves the fake tasks instead, with no pairing.
 
-Then share that port on your tailnet, once. On a Windows host with WSL2,
-in PowerShell:
+**Once: share the port on your tailnet.** On a Windows host with WSL2, in
+PowerShell:
 
 ```
 tailscale serve --bg --https=8443 http://127.0.0.1:4527
 ```
 
-`tailscale serve status` prints the address; open it on the phone with
-Tailscale on. Use `serve`, never `funnel`: funnel puts the page on the
-public internet. Undo with `tailscale serve --https=8443 off`.
+`tailscale serve status` prints the address. Use `serve`, never `funnel`:
+funnel puts the page on the public internet. Undo with
+`tailscale serve --https=8443 off`.
+
+**Once: tell the server that address.** Every request must name an allowed
+host (a guard against DNS rebinding), and the phone's request names the
+tailnet address with its port:
+
+```
+./bin/gc remote --host <desktop>.<tailnet>.ts.net:8443
+```
+
+(Served on 443 instead, the browser leaves the port out: give the bare
+name.) Loopback (`127.0.0.1:<port>`, `localhost:<port>`) is always allowed.
+
+**Once per phone: pair it.** Each `gc remote` start prints a pairing link,
+`https://<address>/pair#<code>`. Open it on the phone (Tailscale on): the
+phone gets a device cookie and the page opens. The link works once, for 10
+minutes, and burns after 5 wrong tries; restart `gc remote` for a new one.
+The cookie lasts a year. `./bin/gc remote --forget-devices` unpairs every
+phone. Paired devices are kept (as hashes, never the cookie itself) in
+`~/.config/gc-remote/devices.json`, outside every repository, so no
+session container can read them.
 
 **If the phone has a password manager** (Bitwarden, 1Password and the
 like), add this address to its never-fill list once. On Android those apps
@@ -44,7 +66,36 @@ address, and the rule then covers every port).
 `/check` on the same address is a connection check: it shows the page is
 on HTTPS and records four seconds from the microphone, kept on the phone.
 
-## What the demo shows
+## How a message reaches a session
+
+- **Who is waiting** comes from the task event log (`docs/event-log.md`):
+  a live launch whose last turn has ended, with no prompt after it, no
+  sub-agent and no background task still running. One queue item per task.
+- **Sending** types into that session's terminal through Docker's attach
+  API: `gc launch` names every container `gc-<launch id>`, the id the
+  launch's event file is named after. Your text goes in as one paste,
+  under a first line `PHONE MESSAGE FROM THE OPERATOR:`, then Enter. The
+  session's constitution (`CLAUDE.md`, "Phone messages") says what that
+  line means. A lock-in goes in as its own fixed line, built by the server
+  from the option the session offered.
+- **One filter is the only way in** (`keyboard.py`). It treats every
+  message as untrusted, typed or dictated, and refuses rather than cleans:
+  control or invisible characters, a first character `/` (a command) or
+  `!` (a shell escape), a line that fakes a lock-in or a phone-message
+  header, or more than 4,000 characters. The page keeps your text and says
+  why.
+- **One message per wait.** Answer at the desk instead, and the phone's
+  chance is gone: a late send is refused and your text kept. A message the
+  session has not picked up after 15 seconds is marked late: something on
+  the desk screen (a dialog) may be in the way, so answer at the desk.
+- **Options** come from a `gc-phone` block at the end of the session's
+  reply (the format is in `CLAUDE.md`); a block that does not parse shows
+  as plain text, with no buttons.
+- **Where it keeps its own state** (what you sent, what you marked done,
+  what you have read): `~/.local/state/gc-remote/`, outside every
+  repository. Nothing the remote handles is committed to git.
+
+## What the page shows (and the demo fakes)
 
 - A queue: one item per task waiting on you (a gate is one item, and the
   agent walks it one question at a time), then the tasks you have answered,
@@ -72,16 +123,20 @@ on HTTPS and records four seconds from the microphone, kept on the phone.
 - Read aloud with the browser's voice. A reply that waits on you is read
   as it opens, options included; **Settings** turns that off, or turns
   voice off altogether. Every reply keeps its Listen button.
-- The **Demo** pill chooses what the next send does, and resets the demo.
+- In the demo only: the **Demo** pill chooses what the next send does,
+  and resets the demo.
 
 ## Files
 
 | File | What it is |
 |---|---|
-| `server.py` | Stdlib HTTP server: the page, and the JSON API below |
+| `server.py` | Stdlib HTTP server: the page, and the JSON API below; Host allowlist, pairing, the POST wall |
+| `live.py` | The real backend: the event log in, typed messages out |
+| `keyboard.py` | The only path to a session's keyboard: the filter and the Docker attach |
+| `auth.py` | Device pairing, the device cookie, the Host allowlist |
 | `demo.py` | The fake backend: three tasks, canned replies |
-| `page/` | The phone page: `index.html`, `app.js`, `style.css`, `check.html`. No build step |
-| `test_remote.py` | Unit tests; `tests/test_matrix.py` runs them |
+| `page/` | The phone page: `index.html`, `app.js`, `style.css`, `check.html`, `pair.html`, `pair.js`. No build step |
+| `test_remote.py`, `test_guards.py` | Unit tests, and the walls' property tests; `tests/test_matrix.py` runs both |
 | `check.py`, `page_check.mjs` | The page check: drives the page in a headless browser (below) |
 
 ## The page check
@@ -90,7 +145,9 @@ on HTTPS and records four seconds from the microphone, kept on the phone.
 python3 remote/check.py --out <task>/shared/outbox
 ```
 
-Starts the demo server on a free loopback port and drives the page at
+Starts the demo server on a free loopback port, and an unpaired live
+server on another (an empty instance root, its device file and state in
+temp) for the pairing screens, and drives the page at
 phone size in the headless Chromium the `ground-control-ui` image ships,
 over the DevTools protocol from Node (no npm packages). Each run writes a
 timestamped folder under the output directory: the log, one line per
@@ -99,14 +156,14 @@ It fails loudly when there is no browser or no Node, so "0 failed" always
 means the checks ran. What it cannot check is a real phone: the keyboard,
 the voice and the network leg are tried by hand.
 
-## The wire format (v1, agreed in slice 1)
+## The wire format (v1, agreed in slice 1; slice 2 additions at the end)
 
-All JSON. Every payload from the demo carries `"demo": true`.
+All JSON. Every payload from the demo carries `"demo": true`; from the live
+backend, `"demo": false`.
 
 - A task entry is `{task, title, stage, round, kind, line, state, since,
   unseen, can_close, closed_at, progress}`. `state` is `waiting` (on you: a `wait`
-  id is set and you may send), `sent` (your message is in the session's
-  slot), `working`, `ended`, or `desk` (waiting only for a keystroke at
+  id is set and you may send), `sent` (your message was typed into the session), `working`, `ended`, or `desk` (waiting only for a keystroke at
   the desk: nothing to send from the phone). `since` is when it entered
   that state. `progress` is `{answered, total}` for a task of several
   questions (a gate), else null. `unseen` means a reply you have not opened. `can_close` is
@@ -134,7 +191,17 @@ All JSON. Every payload from the demo carries `"demo": true`.
   still_waiting|in_flight|already_closed}`.
 - A `502`, or no answer at all, means the desktop is unreachable.
 - POSTs must send `Content-Type: application/json` and `X-GC-Remote: 1`.
-- Slice 2 fills `byline`, `detail`, `recommended` and `desk` from a fixed
-  block at the end of the session's reply, read strictly (missing or
-  malformed means plain text, no options); the rest from the event log and
-  the message slots.
+- Slice 2 additions:
+  - `409`/`503` refusals of a send also carry `empty`, `too_long`,
+    `control_char`, `command`, `lockin_prefix`, `header` (the filter) and
+    `unreachable` (the desktop could not type), always with `text`. The
+    demo applies the same filter, so it refuses what the live backend does.
+  - `421 {error: "unknown host"}` for a Host not on the allowlist, on every
+    path; `401 {error: "not paired"}` for any `/api/*` without a paired
+    device cookie (the page then shows "pair this phone").
+  - `POST /api/pair {code}` → `200` with the device cookie, or `403`
+    `wrong_code` / `no_code`. Live mode only.
+  - `/api/demo` exists only under `--demo`.
+  - `byline`, `detail`, `recommended`, `progress` and `desk` come from the
+    session's `gc-phone` block; everything else from the event log and
+    the remote's own state.

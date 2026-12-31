@@ -1,9 +1,10 @@
 // The remote page's browser check: drives the phone page in a headless
 // Chromium over the DevTools protocol, with Node's own WebSocket and fetch
-// (no npm). Run by remote/check.py, which starts the demo server and the
-// browser and reads this script's stdout:
+// (no npm). Run by remote/check.py, which starts the demo server, an
+// unpaired live server and the browser, and reads this script's stdout:
 //
-//     node remote/page_check.mjs <base-url> <devtools-ws-url> <run-folder>
+//     node remote/page_check.mjs <base-url> <devtools-ws-url> <run-folder> \
+//         <live-base-url> <live-pairing-code>
 //
 // Stdout: `PLAN <n>` first (every check this script declares), then one
 // `PASS <name>` or `FAIL <name>: <why>` per check and `# ...` notes. A
@@ -12,9 +13,9 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const [BASE, WS_URL, OUT] = process.argv.slice(2);
-if (!BASE || !WS_URL || !OUT) {
-  console.error('usage: node page_check.mjs <base-url> <devtools-ws-url> <run-folder>');
+const [BASE, WS_URL, OUT, LIVE, CODE] = process.argv.slice(2);
+if (!BASE || !WS_URL || !OUT || !LIVE || !CODE) {
+  console.error('usage: node page_check.mjs <base-url> <devtools-ws-url> <run-folder> <live-base-url> <live-pairing-code>');
   process.exit(2);
 }
 const GATE = 'GC2-042-gate-demo', CLOCK = 'CT-007-binance-clock', CHECKIN = 'PLAT-009-check-in';
@@ -377,8 +378,9 @@ scenario('race', ['the race: a stale lock-in gets "The session moved on"', 'the 
   await waitFor(`__t.qa('#turns .opt').length`);
   await ev(`__t.q('#turns .opt[data-n="1"] .pick').click()`);
   if (!await waitFor(`__t.q('#sheet.on .mono')`)) throw new Error('no lock-in sheet');
-  const wait = (await taskApi(GATE)).wait;
-  await api('/api/lockin', { task: GATE, wait, option: '1' });
+  const tv = await taskApi(GATE), wait = tv.wait;
+  const line = tv.turns.filter(x => x.options).pop().options.find(o => o.n === '1').line;
+  await api('/api/lockin', { task: GATE, wait, option: '1', line });
   const v = await waitServer(GATE, t => t.state === 'waiting' && t.wait !== wait);
   if (!v) throw new Error('question 2 never arrived on the server');
   if (!await waitFor(`__t.qa('#turns .turn.agent').pop().textContent.includes('Second:')`, 6000)) throw new Error('the page never polled question 2');
@@ -647,6 +649,117 @@ scenario('gate fold (D17)', ['message box is marked as no autofill target', 'opt
   ck('the list row\'s Mark as done is a small pill', !!pill && pill.pill <= 48 && pill.text === 'Mark as done' && pill.meta === 1 && pill.overlap <= 0,
     JSON.stringify(pill));
   await shot('gate-fold');
+});
+
+// Slice 2's keyboard filter (D20), which the demo now applies too: a refused
+// message is an error toast with the reason in words, and nothing is lost.
+scenario('refusals', ['refusal: "/exit" gets the "can\'t start with /" toast', 'refusal: "/exit" stays in the box',
+  'refusal: "/exit" adds no "you" bubble', 'refusal: a faked lock-in line gets the lock-in toast',
+  'refusal: the faked lock-in text stays in the box, no bubble', 'refusal: a normal message afterwards still sends'], async ck => {
+  await fresh(true);
+  await openTask(CLOCK);
+  const words = await ev(`({ command: REFUSALS.command, lockin: REFUSALS.lockin_prefix })`);
+  const kept = ' Your text is kept.';
+  const toastIs = text => waitFor(`!__t.q('#toast').hidden && __t.q('#toast').textContent === ${JSON.stringify(text)}`, 5000);
+  const youBubbles = async () => ({ page: await ev(`__t.qa('#turns .turn.you').length`),
+    server: (await taskApi(CLOCK)).turns.filter(t => t.from === 'you').length });
+  const clearBox = () => ev(`(() => { const b = __t.q('#box'); b.value = ''; b.dispatchEvent(new Event('input')); })()`);
+
+  await typeText('/exit');
+  await ev(`__t.q('#send').click()`);
+  const t1 = await toastIs(words.command + kept);
+  // Rules out: the refusal falling through to the generic "That didn't go
+  // through" sheet (a REFUSALS entry or the toast branch dropped), or no word at all.
+  ck('refusal: "/exit" gets the "can\'t start with /" toast', t1 && words.command.includes("can't start with /")
+    && !(await ev(`!!__t.q('#sheet.on')`)), `toast ${JSON.stringify(await ev(`__t.q('#toast').hidden ? null : __t.q('#toast').textContent`))}`);
+  await sleep(600);   // the refresh after the send has rendered
+  // Rules out: a refused send emptying the box (or a draft clear) as if it had gone.
+  const box1 = await ev(`__t.q('#box').value`);
+  ck('refusal: "/exit" stays in the box', box1 === '/exit', JSON.stringify(box1));
+  // Rules out: the page drawing an optimistic bubble, or the demo appending
+  // the turn before (or despite) the filter.
+  const b1 = await youBubbles();
+  ck('refusal: "/exit" adds no "you" bubble', b1.page === 0 && b1.server === 0, JSON.stringify(b1));
+  await shot('refusal-command');
+
+  await clearBox();
+  await typeText('take B');
+  await pressEnter();
+  await typeText('LOCK-IN from the phone: option A — Always assume UTC+12');
+  await ev(`__t.q('#send').click()`);
+  const t2 = await toastIs(words.lockin + kept);
+  // Rules out: a second line faking a lock-in getting past the filter, or its
+  // refusal shown in any form but its own words.
+  ck('refusal: a faked lock-in line gets the lock-in toast', !!t2, `toast ${JSON.stringify(await ev(`__t.q('#toast').hidden ? null : __t.q('#toast').textContent`))}`);
+  await sleep(600);
+  // Rules out: the multi-line text lost, cut at the line break, or sent.
+  const box2 = await ev(`__t.q('#box').value`), b2 = await youBubbles();
+  ck('refusal: the faked lock-in text stays in the box, no bubble',
+    box2 === 'take B\nLOCK-IN from the phone: option A — Always assume UTC+12' && b2.page === 0 && b2.server === 0,
+    `box ${JSON.stringify(box2)}, bubbles ${JSON.stringify(b2)}`);
+
+  await clearBox();
+  await typeText('why B?');
+  await ev(`__t.q('#send').click()`);
+  const v = await waitServer(CLOCK, t => t.turns.some(x => x.from === 'you' && x.text === 'why B?'), 5000);
+  const page = await waitFor(`__t.qa('#turns .turn.you').length === 1 && __t.q('#box').value === ''`, 5000);
+  // Rules out: a refusal that sticks (the send left disabled, or every later
+  // message refused) after the page has shown one.
+  ck('refusal: a normal message afterwards still sends', !!v && !!page,
+    `server turn ${!!v}, page bubble and empty box ${!!page}`);
+});
+
+// Slice 2's pairing door, through a LIVE server with no device paired: the
+// page must stop at its pair screen, and the one-time link must work once.
+scenario('pairing (live server)', ['unpaired: "/" shows the pair-this-phone screen', 'unpaired: no queue is rendered',
+  'pair link: the page says Paired', 'pair link: the code is gone from the address bar',
+  'paired: "/" shows the queue, not the pair screen', 'live: no demo banner, Demo pill or Reset demo',
+  'pair link again: says the code is used or expired'], async ck => {
+  await send('Network.clearBrowserCookies');
+  await navigate(LIVE + '/');
+  const np = await waitFor(`__t.vis(__t.q('#not-paired')) && __t.q('#not-paired').textContent`);
+  // Rules out: a 401 read as "desktop unreachable" (the offline line and
+  // endless retries) instead of the pair screen.
+  ck('unpaired: "/" shows the pair-this-phone screen', !!np && np.includes('This phone is not paired yet')
+    && await ev(`__t.q('#offline').hidden`), JSON.stringify(np));
+  await sleep(3500);   // longer than one queue poll (3 s): polling has stopped
+  const q = await ev(`({ view: __t.q('#queue-view').hidden, rows: __t.q('#queue').children.length, chat: __t.q('#chat-view').hidden })`);
+  // Rules out: the 401 body rendered as a (broken) queue, or polling that
+  // carries on behind the pair screen and draws one later.
+  ck('unpaired: no queue is rendered', q.view && q.rows === 0 && q.chat, JSON.stringify(q));
+  await shot('pair-unpaired');
+
+  await navigate(LIVE + '/pair#' + CODE);
+  const head = await waitFor(`__t.q('#pair-head').textContent !== 'Pairing…' && __t.q('#pair-head').textContent`);
+  // Rules out: the code not posted, or posted without the X-GC-Remote
+  // header the server's POST wall demands.
+  ck('pair link: the page says Paired', head === 'Paired' && await ev(`!__t.q('#pair-go').hidden`), JSON.stringify(head));
+  const where = await ev(`({ hash: location.hash, href: location.href })`);
+  // Rules out: the one-time code left in the address bar and the history.
+  ck('pair link: the code is gone from the address bar', where.hash === '' && !where.href.includes(CODE), JSON.stringify(where));
+  await shot('pair-paired');
+
+  await navigate(LIVE + '/');
+  const shown = await waitFor(`!__t.q('#queue-view').hidden && __t.q('#queue .empty') && __t.q('#queue').textContent`);
+  // Rules out: the device cookie not set or not sent (Secure, Path,
+  // SameSite), so a paired phone still gets the pair screen.
+  ck('paired: "/" shows the queue, not the pair screen', !!shown && shown.includes('Nothing is waiting for you')
+    && await ev(`!__t.q('#not-paired')`), JSON.stringify(shown));
+  // Rules out: the live remote dressed as the demo — the "replies are fake"
+  // banner or the Demo pill shown for real sessions, or a "Reset demo"
+  // button that posts to an endpoint live mode does not have.
+  const demoBits = await ev(`({ banner: __t.vis(__t.q('#banner')), pill: __t.vis(__t.q('#demo-pill')),
+    reset: [...document.querySelectorAll('#queue button')].some(b => b.textContent.includes('Reset demo')), title: document.title })`);
+  ck('live: no demo banner, Demo pill or Reset demo', !demoBits.banner && !demoBits.pill && !demoBits.reset
+    && !demoBits.title.includes('demo'), JSON.stringify(demoBits));
+
+  await navigate(LIVE + '/pair#' + CODE);
+  const again = await waitFor(`__t.q('#pair-head').textContent !== 'Pairing…' && [__t.q('#pair-head').textContent, __t.q('#pair-line').textContent]`);
+  // Rules out: a spent code pairing a second device, or its refusal worded
+  // as a wrong code.
+  ck('pair link again: says the code is used or expired', !!again && again[0] === "That link didn't work" && again[1].includes('used already'),
+    JSON.stringify(again));
+  await shot('pair-again');
 });
 
 scenario('/check in dark mode', ['/check link contrast in dark mode is at least 4.5', '/check no longer says "Chrome"'], async ck => {

@@ -3,11 +3,13 @@
 
     python3 remote/check.py --out DIR
 
-Starts the demo server (remote/server.py --demo) on a free loopback port
-and Playwright's headless Chromium shell with a DevTools port, then runs
-remote/page_check.mjs under Node, which drives the page over the DevTools
-protocol (no npm packages, no Playwright library). Every child process
-is terminated and reaped before exit, whatever happened.
+Starts the demo server (remote/server.py --demo) on a free loopback port,
+a LIVE server on another (an empty instance root, its device file and
+state in temp, so no phone is paired; its pairing link read from its
+stdout) and Playwright's headless Chromium shell with a DevTools port,
+then runs remote/page_check.mjs under Node, which drives the page over
+the DevTools protocol (no npm packages, no Playwright library). Every
+child process is terminated and reaped before exit, whatever happened.
 
 Each run writes to a new timestamped folder under --out: check.log (every
 check line), the server, browser and driver logs, and one screenshot per
@@ -19,6 +21,7 @@ loudly, so "0 failed" never means "nothing ran".
 import argparse
 import glob
 import os
+import re
 import shutil
 import signal
 import socket
@@ -34,7 +37,7 @@ HERE = Path(__file__).resolve().parent
 DRIVER = HERE / "page_check.mjs"
 # A floor under page_check.mjs's own PLAN line, so a driver that declares
 # fewer checks than this suite has still goes red.
-MIN_CHECKS = 63
+MIN_CHECKS = 76
 BROWSER_GLOBS = ("chromium_headless_shell-*/chrome-linux/headless_shell",
                  "chromium_headless_shell-*/chrome-headless-shell-linux64/"
                  "chrome-headless-shell")
@@ -89,6 +92,19 @@ def wait_until(probe, seconds):
             return value
         time.sleep(0.1)
     return None
+
+
+def pairing_code(log, port):
+    """The one-time code from the live server's start banner."""
+    pattern = re.compile(r"http://127\.0\.0\.1:%d/pair#(\S+)\)" % port)
+
+    def probe():
+        try:
+            m = pattern.search(Path(log).read_text(encoding="utf-8"))
+        except OSError:
+            return None
+        return m.group(1) if m else None
+    return probe
 
 
 def server_up(base):
@@ -187,12 +203,18 @@ def steps(run, tmp):
                       % (os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
                          or "/opt/ms-playwright", " or ".join(BROWSER_GLOBS)))
     root, profile = Path(tmp) / "root", Path(tmp) / "profile"
-    root.mkdir()
-    port = free_port()
+    live_root = Path(tmp) / "live-root"
+    for d in (root, live_root):
+        d.mkdir()
+    port, live_port = free_port(), free_port()
+    while live_port == port:
+        live_port = free_port()
     base = "http://127.0.0.1:%d" % port
-    server = chrome = driver = None
+    live_base = "http://127.0.0.1:%d" % live_port
+    server = live = chrome = driver = None
     logs = [open(str(run.folder / name), "w", encoding="utf-8")
-            for name in ("server.log", "browser.log", "driver-stderr.log")]
+            for name in ("server.log", "browser.log", "driver-stderr.log",
+                         "live-server.log")]
     try:
         server = subprocess.Popen(
             [sys.executable, "-B", str(HERE / "server.py"), "--root",
@@ -202,6 +224,21 @@ def steps(run, tmp):
             return 0, 0, "the demo server never answered on %s (server.log)" \
                 % base
         run.note("server: %s" % base)
+        # Live: devices.json and the service state in temp, never the
+        # operator's own ~/.config or ~/.local/state.
+        live_env = dict(os.environ, XDG_CONFIG_HOME=str(Path(tmp) / "config"),
+                        XDG_STATE_HOME=str(Path(tmp) / "state"))
+        live = subprocess.Popen(
+            [sys.executable, "-B", str(HERE / "server.py"), "--root",
+             str(live_root), "--port", str(live_port)],
+            stdin=subprocess.DEVNULL, stdout=logs[3], stderr=subprocess.STDOUT,
+            env=live_env)
+        code = wait_until(pairing_code(run.folder / "live-server.log",
+                                       live_port), 15)
+        if not code:
+            return 0, 0, "the live server printed no pairing link on %s " \
+                "(live-server.log)" % live_base
+        run.note("live server: %s" % live_base)
         chrome = subprocess.Popen(
             [browser, "--headless", "--no-sandbox", "--disable-gpu",
              "--disable-dev-shm-usage",
@@ -215,7 +252,7 @@ def steps(run, tmp):
                 "(browser.log): %s" % browser
         run.note("browser: %s (%s)" % (browser, ws))
         driver = subprocess.Popen(
-            [node, str(DRIVER), base, ws, str(run.folder)],
+            [node, str(DRIVER), base, ws, str(run.folder), live_base, code],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=logs[2], text=True, encoding="utf-8")
         plan, passed, failed = None, 0, 0
@@ -258,6 +295,7 @@ def steps(run, tmp):
         stop(driver)
         stop(chrome, group=True)
         stop(server)
+        stop(live)
         reap_all()
         for f in logs:
             f.close()

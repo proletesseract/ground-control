@@ -2725,6 +2725,10 @@ CODEX_CONFIG_VOLUME = "gc-codex-config"
 # included, is this one named volume.
 CLAUDE_HOME_IN_CONTAINER = "/home/node/.claude"
 CLAUDE_CONFIG_VOLUME = "gc-claude-config"
+# Every launched container is named this prefix + its launch id (the id
+# its event log is filed under), so remote/ can find a session's terminal
+# from its events file.
+CONTAINER_PREFIX = "gc-"
 # Each CLI's config volume — the one its sessions' transcripts live in.
 CONFIG_VOLUMES = {"claude": CLAUDE_CONFIG_VOLUME, "codex": CODEX_CONFIG_VOLUME}
 # Where the SessionStart hook reports the thread id (docker/gc-codex-session):

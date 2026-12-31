@@ -1,14 +1,14 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
-<title>Ground Control remote (demo)</title>
+<title>Ground Control remote</title>
 <link rel="stylesheet" href="/style.css">
 </head><body><main id="app">
-<p id="banner" role="note">Demo: replies are fake. Nothing reaches a session.</p>
+<p id="banner" role="note" hidden>Demo: replies are fake. Nothing reaches a session.</p>
 <p id="offline" role="status" hidden>Desktop unreachable, retrying…</p>
 <section id="queue-view" class="view">
  <header><h1 id="queue-title">Waiting for you</h1>
-  <div class="tools"><button class="pill" id="settings">Settings</button><button class="pill" id="demo-pill">Demo</button></div>
+  <div class="tools"><button class="pill" id="settings">Settings</button><button class="pill" id="demo-pill" hidden>Demo</button></div>
   <nav class="tabs" aria-label="Lists"><button class="tab" id="tab-queue" aria-pressed="true">Queue</button><button class="tab" id="tab-done" aria-pressed="false">Done</button></nav></header>
  <div class="scroll" id="queue"></div>
 </section>

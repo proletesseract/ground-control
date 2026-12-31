@@ -6648,8 +6648,12 @@ def cmd_launch(args):
                       if not args.claude_args and resume_from is None
                       else None)
 
-    def build_argv(creds_source, session_id):
-        argv = ["docker", "run", "--rm"]
+    def build_argv(creds_source, session_id, launch_id):
+        # Named for the launch id its event log is filed under, so the
+        # phone remote can find this session's terminal from its events
+        # file (D20).
+        argv = ["docker", "run", "--rm",
+                "--name", gclib.CONTAINER_PREFIX + launch_id]
         # -t only when stdin is a terminal: docker refuses -it without a
         # TTY, which would break scripted/piped launches.
         argv += ["-it"] if sys.stdin.isatty() else ["-i"]
@@ -6831,7 +6835,8 @@ def cmd_launch(args):
     # shlex.join: paths with spaces must print as the command that would
     # actually run — the argv IS the contract (D5).
     printable = shlex.join(
-        build_argv("<per-launch-creds-dir>", "<per-launch-session-id>"))
+        build_argv("<per-launch-creds-dir>", "<per-launch-session-id>",
+                   "<per-launch-id>"))
     if args.dry_run:
         if codex_login:
             print("gc launch: credential source: ChatGPT login (%s in the "
@@ -6920,7 +6925,7 @@ def cmd_launch(args):
                 print("gc launch: event log: session events are off for "
                       "this launch — %s" % e, file=sys.stderr)
                 collector = None
-        argv = build_argv(creds_dir, session_id)
+        argv = build_argv(creds_dir, session_id, launch_ev.id)
         print(shlex.join(argv))
         # The .env mask source (build_argv above): zero bytes, read-only.
         # `--mount` refuses a missing source, so it must exist before docker.
@@ -7749,14 +7754,11 @@ def cmd_ui(args):
 def cmd_remote(args):
     """Run the phone remote's server (remote/server.py) over THIS instance.
     A thin launcher like gc ui: pins --root and execs the server, which
-    holds the terminal. Host-only for the same reason gc ui is. Slice 1 of
-    GC2-phone-remote ships only --demo (fake tasks, canned replies); the
-    refusal without it is here so it is said before anything starts."""
+    holds the terminal. Host-only for the same reason gc ui is. Without
+    --demo it serves the live sessions; --host and --forget-devices are
+    the server's own (its device and host allowlist file) and pass through
+    verbatim."""
     root = require_root()
-    if not args.demo:
-        die("gc remote: only `gc remote --demo` exists so far. The real "
-            "remote (live sessions, real replies) is not built yet: it is "
-            "slice 2 of GC2-phone-remote.")
     _require_terminal(root, "the server holds the terminal until you stop "
                       "it, which would hang that session.")
     # Beside THIS gc, not under the root: the same file in an instance,
@@ -7766,9 +7768,15 @@ def cmd_remote(args):
     if not server.is_file():
         die("%s not found — this instance predates the phone remote; "
             "`gc update` brings it in." % server)
-    argv = [sys.executable, str(server), "--root", str(root), "--demo"]
+    argv = [sys.executable, str(server), "--root", str(root)]
+    if args.demo:
+        argv.append("--demo")
     if args.port is not None:
         argv += ["--port", str(args.port)]
+    if args.host is not None:
+        argv += ["--host", args.host]
+    if args.forget_devices:
+        argv.append("--forget-devices")
     sys.stdout.flush()
     os.execv(sys.executable, argv)
 
@@ -8271,11 +8279,16 @@ def main():
     s.set_defaults(fn=cmd_ui)
     s = sub.add_parser("remote")
     s.add_argument("--demo", action="store_true",
-                   help="fake tasks and canned replies (the only mode "
-                        "so far)")
+                   help="fake tasks and canned replies instead of the "
+                        "live sessions")
     s.add_argument("--port", type=int,
                    help="port on 127.0.0.1 (default 4527; `tailscale "
                         "serve` must point at the same one)")
+    s.add_argument("--host", metavar="NAME:PORT",
+                   help="add a host name the page may be reached by "
+                        "(e.g. the tailscale serve name) and exit")
+    s.add_argument("--forget-devices", action="store_true",
+                   help="unpair every paired phone and exit")
     s.set_defaults(fn=cmd_remote)
     s = sub.add_parser("update")
     s.add_argument("--finish", action="store_true",

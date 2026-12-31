@@ -3393,6 +3393,14 @@ def run(tmp):
     argv = launch_argv("baseline")
     joined = " ".join(argv)
     check("argv is docker run", argv[:2] == ["docker", "run"], joined)
+    # The container is named gc-<launch id> (D20: the phone remote finds a
+    # session's terminal by it), right after --rm; a dry run has no launch
+    # yet, so the id is a placeholder like the creds dir's. The real id is
+    # asserted against the events file in the GC2-001 launch section.
+    # Mutation: dropping the --name pair, or a prefix other than
+    # gclib.CONTAINER_PREFIX.
+    check("docker argv names the container gc-<launch id>, after --rm",
+          argv[2:5] == ["--rm", "--name", "gc-<per-launch-id>"], joined)
     # The auto-injected stage skill (review r5 blocking 3 — a shipped
     # behavior change with zero coverage): no passthrough means claude's
     # argv ends with ONE element, `/gc-<stage> <task>`, so the session
@@ -4170,9 +4178,13 @@ model = "sonnet"
           "the stage skill as a $-mention",
           "codex" in cx and "claude" not in cx[cx.index("codex") - 2:]
           and cx[-1] == "$gc-build TT-1-demo" and cx[-2] == "codex", str(cx[-4:]))
+    # cx[5:]: past docker's own `--name gc-<launch id>` (asserted here
+    # too — every launch is named, codex included).
+    check("codex: the container is named gc-<launch id> too",
+          cx[2:5] == ["--rm", "--name", "gc-<per-launch-id>"], cxj)
     check("codex: no --session-id / --name / --settings / --agents on the argv",
-          not any(f in cx for f in ("--session-id", "--name", "--settings",
-                                    "--agents")), cxj)
+          not any(f in cx[5:] for f in ("--session-id", "--name", "--settings",
+                                        "--agents")), cxj)
     _cx_mounts = set(flag_vals(cx, "--mount"))
     check("codex: the gc-codex-config volume replaces gc-claude-config",
           "type=volume,source=gc-codex-config,target=/home/node/.codex"
@@ -13459,16 +13471,25 @@ model_reasoning_effort = "high"
     check("bare gc ui passes only --root (server keeps its own defaults)",
           r.returncode == 0 and "STUB-ARGV " + json.dumps(["--root", str(uii.resolve())])
           in r.stdout, r.stdout[-400:] + r.stderr[-400:])
-    # gc remote (GC2-phone-remote slice 1): the same thin-launcher shape,
-    # but the server is found BESIDE bin/gc (so the task clone's gc can be
-    # tried from an instance root that has no remote/ yet), and only
-    # --demo exists so far.
+    # gc remote (GC2-phone-remote): the same thin-launcher shape, but the
+    # server is found BESIDE bin/gc (so the task clone's gc can be tried
+    # from an instance root that has no remote/ yet). Without --demo it
+    # serves the live sessions.
     (uii / "remote" / "server.py").write_text(
         "import json, sys\nprint('STUB-ARGV ' + json.dumps(sys.argv[1:]))\n")
     r = gc_tty(uii, "remote")
-    check("gc remote without --demo refuses and names slice 2 (the real "
-          "remote is not built)", r.returncode != 0
-          and "slice 2" in r.stderr and "STUB-ARGV" not in r.stdout,
+    # Mutation: re-adding the slice-1 refusal, or appending --demo always.
+    check("gc remote without --demo execs the live server (--root only, "
+          "no --demo)", r.returncode == 0 and "STUB-ARGV " + json.dumps(
+              ["--root", str(uii.resolve())]) in r.stdout,
+          r.stdout[-300:] + r.stderr[-300:])
+    r = gc_tty(uii, "remote", "--host", "phone.example.ts.net:443",
+               "--forget-devices")
+    # Mutation: dropping either pass-through.
+    check("gc remote passes --host NAME:PORT and --forget-devices through "
+          "verbatim", r.returncode == 0 and "STUB-ARGV " + json.dumps(
+              ["--root", str(uii.resolve()), "--host",
+               "phone.example.ts.net:443", "--forget-devices"]) in r.stdout,
           r.stdout[-300:] + r.stderr[-300:])
     r = gc(uii, "remote", "--demo")
     check("gc remote refuses without a terminal (it would hang a `!` "
@@ -13481,10 +13502,28 @@ model_reasoning_effort = "high"
           r.returncode == 0 and "STUB-ARGV " + json.dumps(
               ["--root", str(uii.resolve()), "--demo", "--port", "5999"])
           in r.stdout, r.stdout[-400:] + r.stderr[-400:])
-    r = subprocess.run([sys.executable, str(root / "remote" / "test_remote.py")],
-                       capture_output=True, text=True)
-    check("remote/test_remote.py passes (the remote's own unit tests)",
-          r.returncode == 0, (r.stdout + r.stderr)[-1500:])
+    # A timeout, so a remote test that starts a real server and blocks
+    # fails here instead of hanging the whole matrix.
+    for suite in ("test_remote.py", "test_guards.py"):
+        try:
+            r = subprocess.run([sys.executable, str(root / "remote" / suite)],
+                               capture_output=True, text=True, timeout=300)
+            ok, tail = r.returncode == 0, (r.stdout + r.stderr)[-1500:]
+        except subprocess.TimeoutExpired:
+            ok, tail = False, "timed out after 300 s"
+        check("remote/%s passes (the remote's own unit tests)" % suite,
+              ok, tail)
+    # D20: remote/keyboard.py is the ONLY path to a session's keyboard. A
+    # second module that opens the Docker socket or the attach endpoint
+    # would bypass its filter. Tests are exempt (test_guards.py drives a
+    # fake Docker); every other .py under remote/ is in the census.
+    strays = sorted(
+        p.name for p in (root / "remote").glob("*.py")
+        if p.name != "keyboard.py" and not p.name.startswith("test_")
+        and re.search(r"docker\.sock|/attach\b|DOCKER_HOST",
+                      p.read_text(encoding="utf-8")))
+    check("only remote/keyboard.py reaches the Docker socket (D20)",
+          not strays, strays)
     (uii / "ui" / "server.py").unlink()
     r = gc_tty(uii, "ui")
     check("gc ui without ui/server.py refuses and names gc update",
@@ -13501,6 +13540,14 @@ model_reasoning_effort = "high"
     _rd = (root / "README.md").read_text()
     check("README has a gc ui row", "| `gc ui" in _rd)
     check("README has a gc remote row", "| `gc remote" in _rd)
+    # D15: the question picker is denied engine-wide — a picker dialog
+    # would sit over the prompt box the phone types into. Mutation:
+    # dropping the deny entry.
+    _perm = json.loads((ENGINE / ".claude/settings.json").read_text()
+                       ).get("permissions", {})
+    check("engine settings deny AskUserQuestion (the phone types into the "
+          "prompt box)", "AskUserQuestion" in _perm.get("deny", [])
+          and _perm.get("defaultMode") == "acceptEdits", str(_perm))
 
     print("\n== GC-006: the gc-subcommand census (three buckets) ==")
     # Every subcommand registered in bin/gc's parser must be accounted
@@ -16970,7 +17017,8 @@ model_reasoning_effort = "high"
     check("patch launch injects /gc-patch <task>",
           _pv[-1:] == ["/gc-patch TT-PATCH"], str(_pv[-3:]))
     check("patch launch names the session <task>_PATCH",
-          flag_vals(_pv, "--name") == ["TT-PATCH_PATCH"], str(flag_vals(_pv, "--name")))
+          flag_vals(_pv, "--name") == ["gc-<per-launch-id>", "TT-PATCH_PATCH"],
+          str(flag_vals(_pv, "--name")))
     check("patch launch argv mounts the clone rw",
           bind_spec(pcr) in flag_vals(_pv, "--mount"), " ".join(_pv)[:300])
     check("the gc-patch skill exists for the injection to land in",
@@ -19653,6 +19701,20 @@ def run_event_log(tmp, root, gc_tty, src_repo, github, rt_round, s2_ready,
           and first[0]["session"] != first[0]["data"]["provider_session_id"]
           and _uuid.UUID(first[0]["session"]).version == 7,
           r.stderr[-400:] + str(ss)[:400])
+    # The printed docker line names the container gc-<the launch id the
+    # events file is named by> (D20). Mutation: --name from session_id
+    # (the provider id) or from a fresh new_id() instead of launch_ev.id.
+    import shlex as _shl_ev  # noqa: E402
+    _drun = next((_shl_ev.split(_l) for _l in r.stdout.splitlines()
+                  if _l.startswith("docker run ")), [])
+    _dname = (_drun[_drun.index("--name") + 1]
+              if "--name" in _drun else None)
+    check("the launched container is named gc- + the launch id, the "
+          "stem of the events file it writes",
+          bool(first) and _dname == "gc-" + first[0]["session"]
+          and (ltasks / ("EV-L1/events/%s.jsonl"
+                         % _dname[len("gc-"):])).is_file(),
+          "name=%s %s" % (_dname, str(ss)[:200]))
     if first:
         d0 = first[0]["data"]
         check("session_started carries provider, provider id, mode, image "
@@ -20539,6 +20601,23 @@ sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
           d.get("turn_key") == "u1" and d.get("partial") is False
           and d.get("text") == "the last word" and took[0] < 2.0,
           "%s %.2fs" % (str(d)[:300], took[0]))
+
+    # The running background-task count (D21), from the same turn: a count
+    # of the Stop payload's list, absent when the payload has none (the
+    # report just above). Mutation: dropping the count from turn(), or
+    # writing 0 when the key is absent.
+    got, _, _ = run_sender([("agent_turn_ended", {
+        "hook_event_name": "Stop", "transcript_path": str(tb),
+        "prompt_id": "P2", "last_assistant_message": "the last word",
+        "background_tasks": [{"id": "x"}]}, None)])
+    d_bg = got[0]["data"] if len(got) == 1 else {}
+    check("a Stop payload's background_tasks list lands as its count in "
+          "provider_data; a payload without it has no such key",
+          d_bg.get("provider_data", {}).get("background_tasks") == 1
+          and "background_tasks" not in d.get("provider_data", {"x": 0})
+          and "provider_data" in d,
+          "%s | %s" % (str(d_bg.get("provider_data")),
+                       str(d.get("provider_data"))))
 
     # Interrupt (Esc): no Stop and no stop mark; the turn ends at the user
     # record naming the cut message (F31). Mutation: end_mark without the

@@ -183,6 +183,11 @@ for them, so they wait the same way.
   the window is at the end of the turn (`context_tokens`, against
   `context_limit` and `compact_window`, the point at which auto-compaction
   starts). *Usage* is a flow: what the turn spent (`tokens`).
+- **`provider_data.background_tasks`** is how many background tasks were
+  still running when the turn stopped (the length of the Stop payload's
+  `background_tasks` list), a count only. It is absent when the payload
+  has no such list. A turn that ends with one running is not yet waiting
+  on the operator: the phone remote reads it that way.
 
 ### Everything else
 

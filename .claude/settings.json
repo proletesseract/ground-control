@@ -2,7 +2,8 @@
   "effortLevel": "high",
   "autoCompactWindow": 500000,
   "permissions": {
-    "defaultMode": "acceptEdits"
+    "defaultMode": "acceptEdits",
+    "deny": ["AskUserQuestion"]
   },
   "env": {
     "CLAUDE_CODE_DISABLE_TERMINAL_TITLE": "1"

@@ -40,8 +40,12 @@ const store = {
   },
 };
 class Unreachable extends Error {}
+class NotPaired extends Error {}
 // GET when body is undefined, else a POST the server will accept. A network
-// error, a 502-504 or a non-JSON body all mean the desktop is out of reach.
+// error, a non-JSON body, or a 502-504 without a refusal reason all mean the
+// desktop is out of reach (a 503 WITH a reason is the server saying it
+// cannot type into the session: a refusal like any other). A 401 means this
+// phone is not paired: the page says so and stops.
 async function api(path, body) {
   let res, data;
   try {
@@ -49,9 +53,21 @@ async function api(path, body) {
       method: 'POST', body: JSON.stringify(body),
       headers: { 'Content-Type': 'application/json', 'X-GC-Remote': '1' } });
   } catch { throw new Unreachable(); }
-  if (res.status >= 502 && res.status <= 504) throw new Unreachable();
+  if (res.status === 401) { showNotPaired(); throw new NotPaired(); }
   try { data = await res.json(); } catch { throw new Unreachable(); }
+  if (res.status >= 502 && res.status <= 504 && !(data && data.reason)) throw new Unreachable();
   return { status: res.status, data };
+}
+// Static files load unpaired; the API does not. One screen, no polling.
+function showNotPaired() {
+  if ($('not-paired')) return;
+  pollGen++; clearTimeout(pollTimer);
+  for (const v of document.querySelectorAll('.view')) v.hidden = true;
+  $('banner').hidden = true; $('offline').hidden = true;
+  $('app').prepend(el('section', { class: 'view', id: 'not-paired' },
+    el('header', {}, el('h1', {}, 'Pair this phone')),
+    el('div', { class: 'scroll' }, el('div', { class: 'note', role: 'status' }, el('b', {}, 'This phone is not paired yet.'),
+      el('p', {}, 'Start `gc remote` on the desktop and open the pairing link it prints, on this phone. The link works once, for 10 minutes.')))));
 }
 const minutesSince = iso => Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 60000));
 function waited(iso) {
@@ -78,6 +94,16 @@ let autoplay = store.get('autoplay') !== 'off';   // D11: on unless turned off
 const expanded = new Set();   // option rows opened, as "<turn id>:<n>"; survives re-renders
 let spokenWait = null;        // the wait whose reply autoplay has read in this visit
 
+// The demo says so on every screen (criterion 1); the live remote never
+// does. Shown only when the server's own payload says `demo: true`, so the
+// page cannot dress real sessions up as fake ones, or the reverse.
+function markDemo(data) {
+  const demo = !!(data && data.demo === true);
+  $('banner').hidden = !demo;
+  $('demo-pill').hidden = !demo;
+  document.title = demo ? 'Ground Control remote (demo)' : 'Ground Control remote';
+}
+
 async function poll() {
   const gen = pollGen;
   if (document.hidden) { pollTimer = setTimeout(poll, 1000); return; }
@@ -85,16 +111,18 @@ async function poll() {
     if (view === 'queue') {
       const r = await api('/api/queue');
       if (gen !== pollGen) return;
+      markDemo(r.data);
       renderLists(r.data);
     } else {
       const r = await api('/api/task/' + encodeURIComponent(task));
       if (gen !== pollGen) return;
       if (r.status === 404) { toast('That task is gone.'); return showQueue(); }
+      markDemo(r.data);
       renderTask(r.data);
     }
     $('offline').hidden = true;
   } catch (e) {
-    if (gen !== pollGen) return;
+    if (gen !== pollGen || e instanceof NotPaired) return;
     if (e instanceof Unreachable) $('offline').hidden = false; else console.error(e);
   }
   pollTimer = setTimeout(poll, view === 'queue' ? QUEUE_POLL_MS : TASK_POLL_MS);
@@ -135,7 +163,7 @@ function renderLists(q) {
   const waiting = q.tasks.filter(t => t.state === 'waiting'), answered = q.tasks.filter(t => t.state !== 'waiting');
   const kids = waiting.map(t => row(t, `waiting ${waited(t.since)}`));
   if (!waiting.length) kids.push(el('div', { class: 'empty' }, el('p', {}, 'Nothing is waiting for you.'),
-    el('button', { class: 'b', on: resetDemo }, 'Reset demo')));
+    ...(q.demo === true ? [el('button', { class: 'b', on: resetDemo }, 'Reset demo')] : [])));
   if (answered.length) {
     kids.push(el('h2', { class: 'sub' }, 'Not waiting on you: read, then mark done'));
     kids.push(...answered.map(t => row(t, `${STATE_WORDS[t.state] || t.state} · ${ago(t.since)}`)));
@@ -333,7 +361,7 @@ function confirmLockin(o) {
   const wait = last.wait;
   openSheet(`Lock in option ${o.n}?`, `This sends one fixed line to ${last.title}:`,
     [el('p', { class: 'mono' }, o.line)],
-    [['Lock it in', () => { closeSheet(); post({ kind: 'lockin', n: o.n, wait }); }, true], ['Back', closeSheet]]);
+    [['Lock it in', () => { closeSheet(); post({ kind: 'lockin', n: o.n, line: o.line, wait }); }, true], ['Back', closeSheet]]);
 }
 
 // One send attempt, text or lock-in, against the wait it was made for. "Try
@@ -342,7 +370,7 @@ function confirmLockin(o) {
 async function post(attempt) {
   if (!last) return;
   const forTask = task;
-  const body = attempt.kind === 'text' ? { task, wait: attempt.wait, text: attempt.text } : { task, wait: attempt.wait, option: attempt.n };
+  const body = attempt.kind === 'text' ? { task, wait: attempt.wait, text: attempt.text } : { task, wait: attempt.wait, option: attempt.n, line: attempt.line };
   hush();   // he has answered: stop reading the question out (D18)
   sending = true; updateSend();
   try {
@@ -364,12 +392,23 @@ async function post(attempt) {
       [['Try again', () => { closeSheet(); post(attempt); }, true], ['Close', closeSheet]]);
   } finally { sending = false; updateSend(); refresh(); }
 }
+// What remote/keyboard.py refuses, and why, in words (errors only, D19).
+// Nothing is cleaned: the text stays in the box for Craig to change.
+const REFUSALS = {
+  empty: 'There is nothing to send.',
+  too_long: 'Too long to send: 4000 characters at most.',
+  control_char: "It has a character that can't be typed into the session (a control or invisible character).",
+  command: "It can't start with / or !: the session would take that as a command.",
+  lockin_prefix: 'No line may start "LOCK-IN from the phone:". To lock in, use Pick this.',
+  header: 'No line may start "PHONE MESSAGE FROM THE OPERATOR:".',
+  unreachable: "The desktop can't reach the session's terminal.",
+};
 function refused(data, attempt) {
   const reason = data && data.reason, kept = attempt.kind === 'text' ? ' Your text is kept.' : ' Nothing was locked in.';
   // session_ended has no sheet: the conversation's own note says it, once.
   if (reason === 'session_ended') return;
   if (reason === 'stale_wait') openSheet('The session moved on', "It's no longer waiting for that answer (maybe you answered at the desk)." + kept, [], [['Close', closeSheet]]);
-  else if (reason === 'empty') toast('There is nothing to send.');
+  else if (REFUSALS[reason]) toast(REFUSALS[reason] + (reason === 'empty' ? '' : kept));
   else openSheet("That didn't go through", `The desktop said: ${reason || (data && data.error) || 'unknown error'}.` + kept, [], [['Close', closeSheet]]);
 }
 

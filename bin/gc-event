@@ -359,6 +359,12 @@ def turn(payload):
             "stop_hook_active", "source", "reason", "via", "error",
             "error_details") if k in payload},
     }
+    # How many background tasks were still running when the turn stopped
+    # — a count only, never the tasks: a turn that ends with one running
+    # is not waiting on the operator (D21).
+    bg = payload.get("background_tasks")
+    if isinstance(bg, list):
+        data["provider_data"]["background_tasks"] = len(bg)
     return data
 
 
