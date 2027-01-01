@@ -13491,6 +13491,14 @@ model_reasoning_effort = "high"
               ["--root", str(uii.resolve()), "--host",
                "phone.example.ts.net:443", "--forget-devices"]) in r.stdout,
           r.stdout[-300:] + r.stderr[-300:])
+    for extra in (["--host", "phone.example.ts.net:443"],
+                  ["--forget-devices"]):
+        r = gc(uii, "remote", *extra)
+        # Mutation: requiring a terminal for these too (they exit at once).
+        check("gc remote %s runs without a terminal (it exits at once)"
+              % extra[0], r.returncode == 0 and "STUB-ARGV " + json.dumps(
+                  ["--root", str(uii.resolve())] + extra) in r.stdout,
+              r.stdout[-300:] + r.stderr[-300:])
     r = gc(uii, "remote", "--demo")
     check("gc remote refuses without a terminal (it would hang a `!` "
           "line's session)", r.returncode == 1
@@ -13516,11 +13524,13 @@ model_reasoning_effort = "high"
     # D20: remote/keyboard.py is the ONLY path to a session's keyboard. A
     # second module that opens the Docker socket or the attach endpoint
     # would bypass its filter. Tests are exempt (test_guards.py drives a
-    # fake Docker); every other .py under remote/ is in the census.
+    # fake Docker); every other .py under remote/ is in the census. The
+    # docker CLI counts too (keyboard.socket_path asks it for the endpoint;
+    # a second module running `docker attach` would be a second door).
     strays = sorted(
         p.name for p in (root / "remote").glob("*.py")
         if p.name != "keyboard.py" and not p.name.startswith("test_")
-        and re.search(r"docker\.sock|/attach\b|DOCKER_HOST",
+        and re.search(r"docker\.sock|/attach\b|DOCKER_HOST|[\"']docker[\"']",
                       p.read_text(encoding="utf-8")))
     check("only remote/keyboard.py reaches the Docker socket (D20)",
           not strays, strays)

@@ -30,7 +30,17 @@ header h1{font-size:21px;line-height:1.2;flex:1;min-width:0;white-space:nowrap;o
 .deskline{text-align:left;color:var(--mut);font-size:15px;font-weight:600;min-height:48px;padding:8px 4px;border-top:1px solid var(--line);margin-top:6px}
 .turn{max-width:88%;border-radius:18px;padding:11px 14px;display:grid;gap:6px}
 .turn p{white-space:pre-wrap;overflow-wrap:anywhere}
-.turn.agent{align-self:flex-start;background:var(--card);border:1px solid var(--line);border-bottom-left-radius:6px}
+/* An agent reply's blocks (app.js blocksEl). Headings stay body-sized:
+   nothing inside a bubble may outrank the page's own titles. */
+.md{display:grid;gap:7px;min-width:0}
+.md .h{font-weight:700}
+.md .li{display:flex;gap:7px}.md .li.d1{padding-left:18px}.md .li.d2{padding-left:36px}.md .li.d3{padding-left:54px}
+.md .mk{flex:none;min-width:14px;color:var(--mut)}
+.md code{font:15px/1.4 ui-monospace,Menlo,Consolas,monospace;background:var(--soft);border-radius:5px;padding:0 4px;overflow-wrap:anywhere}
+.md pre{margin:0;overflow-x:auto;background:var(--soft);border-radius:10px;padding:8px 10px}
+.md pre code{background:none;padding:0;white-space:pre;overflow-wrap:normal}
+.md .url{color:var(--mut);overflow-wrap:anywhere}
+.turn.agent{grid-template-columns:minmax(0,1fr);align-self:flex-start;background:var(--card);border:1px solid var(--line);border-bottom-left-radius:6px}
 .turn.you{align-self:flex-end;background:var(--gos);border-bottom-right-radius:6px}
 .turn.lock{border:2px solid var(--go)}
 .turn .at{font-size:15px;color:var(--mut);display:flex;justify-content:space-between;align-items:center;gap:8px}

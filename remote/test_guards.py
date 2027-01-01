@@ -78,12 +78,13 @@ class FakeDocker:
         self.reset()
 
     def reset(self, status=200, running=True, tty=True, attach_status=101,
-              silent=False):
+              silent=False, hang_up_after_paste=False):
         self.inspect_status = status
         self.inspect_body = {"State": {"Running": running},
                              "Config": {"Tty": tty}}
         self.attach_status = attach_status
         self.silent = silent
+        self.hang_up_after_paste = hang_up_after_paste
         self.conns = 0
         self.requests = []          # (method, target, headers)
         self.attach_conns = 0
@@ -188,6 +189,8 @@ class FakeDocker:
                 if leftover:
                     self.chunks.append((time.monotonic(), leftover))
                 while True:
+                    if self.hang_up_after_paste and self.chunks:
+                        return      # the daemon drops the stream mid-type
                     chunk = conn.recv(65536)
                     if not chunk:
                         return
@@ -526,6 +529,75 @@ class TypeInto(unittest.TestCase):
                 keyboard.type_into(GOOD_NAME, keyboard.message_bytes("hi"))
         finally:
             FAKE.start()
+
+    def test_a_failure_after_the_paste_is_maybe_typed(self):
+        # Added by the orchestrator (critique r3 D-def4). Red if a socket
+        # error after the paste went out read as plain Unreachable (the
+        # caller would invite a retry and paste twice) — or if one BEFORE
+        # the attach opened read as MaybeTyped (a missing socket types
+        # nothing, and a retry is safe).
+        FAKE.reset(hang_up_after_paste=True)
+        with self.assertRaises(keyboard.MaybeTyped):
+            keyboard.type_into(GOOD_NAME, keyboard.message_bytes("hi"))
+        self.assertEqual(FAKE.stream, message_frame("hi"))
+        FAKE.stop()
+        try:
+            with self.assertRaises(keyboard.Unreachable) as cm:
+                keyboard.type_into(GOOD_NAME, keyboard.message_bytes("hi"))
+            self.assertNotIsInstance(cm.exception, keyboard.MaybeTyped)
+        finally:
+            FAKE.start()
+
+    def test_the_endpoint_is_the_docker_clis(self):
+        # Added by the orchestrator (critique r3 D-def10). Red if the
+        # endpoint fell back to /var/run/docker.sock for a tcp DOCKER_HOST
+        # or a non-default context (a send to another daemon reads as
+        # session_ended), or if the context were read from config by hand
+        # instead of asking the CLI.
+        import tempfile as _tf
+        with _tf.TemporaryDirectory() as d:
+            fake = os.path.join(d, "docker")
+            seen = os.path.join(d, "argv")
+
+            def cli(out, code=0):
+                with open(fake, "w") as f:
+                    f.write("#!/bin/sh\necho \"$@\" > %s\necho '%s'\n"
+                            "exit %d\n" % (seen, out, code))
+                os.chmod(fake, 0o755)
+            env = {"PATH": d + os.pathsep + os.environ.get("PATH", "")}
+            saved = {k: os.environ.get(k) for k in ("PATH", "DOCKER_HOST")}
+            try:
+                os.environ.update(env)
+                os.environ["DOCKER_HOST"] = "tcp://10.0.0.1:2375"
+                with self.assertRaises(keyboard.Unreachable) as cm:
+                    keyboard.socket_path()
+                self.assertIn("tcp://10.0.0.1:2375", cm.exception.detail)
+                del os.environ["DOCKER_HOST"]
+                cli("unix:///run/other/docker.sock")
+                self.assertEqual(keyboard.socket_path(),
+                                 "/run/other/docker.sock")
+                with open(seen) as f:
+                    self.assertEqual(f.read().split(),
+                                     ["context", "inspect", "--format",
+                                      "{{.Endpoints.docker.Host}}"])
+                cli("ssh://me@box")
+                with self.assertRaises(keyboard.Unreachable) as cm:
+                    keyboard.socket_path()
+                self.assertIn("ssh://me@box", cm.exception.detail)
+                cli("", code=1)
+                with self.assertRaises(keyboard.Unreachable):
+                    keyboard.socket_path()
+                os.remove(fake)
+                os.environ["PATH"] = d
+                with self.assertRaises(keyboard.Unreachable) as cm:
+                    keyboard.socket_path()
+                self.assertIn("cannot ask docker", cm.exception.detail)
+            finally:
+                for k, v in saved.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
     def test_silent_daemon_times_out(self):
         # Red if any socket op runs without a timeout: a wedged Docker

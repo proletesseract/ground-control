@@ -8,7 +8,9 @@ and it runs no `gc` command.
 
 **Status: slice 2 of GC2-phone-remote** — live sessions, real replies.
 `--demo` still serves the fake tasks from slice 1. Notifications are slice
-3; Cranny's voice and pictures slice 4.
+3; Cranny's voice and pictures slice 4. The overview — the pieces, how
+they connect, the data flows, what is real and what is planned — is
+[`docs/phone-remote.md`](../docs/phone-remote.md).
 
 ## Run it
 
@@ -133,6 +135,7 @@ on HTTPS and records four seconds from the microphone, kept on the phone.
 | `server.py` | Stdlib HTTP server: the page, and the JSON API below; Host allowlist, pairing, the POST wall |
 | `live.py` | The real backend: the event log in, typed messages out |
 | `keyboard.py` | The only path to a session's keyboard: the filter and the Docker attach |
+| `richtext.py` | A reply's Markdown read into blocks for the page, and its spoken form |
 | `auth.py` | Device pairing, the device cookie, the Host allowlist |
 | `demo.py` | The fake backend: three tasks, canned replies |
 | `page/` | The phone page: `index.html`, `app.js`, `style.css`, `check.html`, `pair.html`, `pair.js`. No build step |
@@ -176,8 +179,8 @@ backend, `"demo": false`.
 - `GET /api/task/<task>` → the entry plus `{wait, pending, turns}`.
   `pending` is `{id, status: delivered|picked_up, sent_at, late}`; `late`
   is judged on the server's clock. Each turn is `{id, from: agent|you,
-  at, text, say, options}`; `say` is the spoken form (null: speak
-  `text`); `options` is `[{n, title, byline, detail, recommended,
+  at, text, say, options}`, and an agent turn adds `blocks`; `say` is the
+  spoken form (null: speak `text`); `options` is `[{n, title, byline, detail, recommended,
   line}]`, where `byline` is one short line shown with the title,
   `detail` is shown on a tap, and `line` is the exact text a lock-in of it
   sends. Only the latest agent turn's options are live, and only while
@@ -192,6 +195,20 @@ backend, `"demo": false`.
 - A `502`, or no answer at all, means the desktop is unreachable.
 - POSTs must send `Content-Type: application/json` and `X-GC-Remote: 1`.
 - Slice 2 additions:
+  - An agent turn's `blocks` is its reply (after the `gc-phone` block is
+    stripped) read as a small Markdown subset by `richtext.py`: `{k: h|p,
+    runs}`, `{k: li, d, n, runs}` (depth 0-3, `n` like `"3."` or null for a
+    bullet), `{k: pre, text}` (a code block, or a table shown as one, with
+    `table: true`). A run is `{s, t}`, `s` one of `""`, `b`, `i`, `bi`,
+    `code`, or `{s: "a", t, u}` for a link, shown as `label (target)` and
+    never clickable. The page draws each kind with a fixed tag and every
+    string as text, so nothing in a reply becomes markup. `say` is filled
+    from the same blocks, without the symbols; a code block is read as
+    "Code shown on screen.". A reply over 20,000 characters is plain
+    paragraphs.
+  - A send that fails after typing began (the paste may be in the box) is
+    answered `200 delivered`, not `503`: a retry would paste it twice, and
+    the not-picked-up note covers it.
   - `409`/`503` refusals of a send also carry `empty`, `too_long`,
     `control_char`, `command`, `lockin_prefix`, `header` (the filter) and
     `unreachable` (the desktop could not type), always with `text`. The

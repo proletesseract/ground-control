@@ -15,6 +15,8 @@ import threading
 import time
 from datetime import datetime, timezone
 
+import richtext
+
 # How long the fake session takes, in seconds. Short enough to try on
 # the phone without waiting; long enough to see each state go by.
 PICKUP_AFTER = 1.5
@@ -187,10 +189,13 @@ def _scripts():
             "stage": "plan", "round": 1, "kind": "checkin",
             "line": "Read-back done; waiting for your go",
             "steps": [{
-                "text": "Plan r1 for the backup job. The brief asks for "
-                        "nightly backups to Cranny. My first move is a "
-                        "look at what's already backed up. Any thoughts "
-                        "before I start?",
+                # Formatted as a real reply is (richtext.py draws it).
+                "text": "## Plan r1: the backup job\n\n"
+                        "The brief asks for **nightly backups** to Cranny. "
+                        "My first moves:\n\n"
+                        "1. Look at what's already backed up.\n"
+                        "2. Read `backup.sh` and its *cron* line.\n\n"
+                        "Any thoughts before I start?",
             }],
             "done": "Thanks. Starting now.",
         },
@@ -240,9 +245,7 @@ class Demo:
             # Each option carries the exact line a lock-in of it sends, so
             # the page previews the server's bytes rather than its own copy.
             options = [dict(o, line=lockin_line(o)) for o in options]
-        t["turns"].append({"id": self._id("t"), "from": "agent",
-                           "at": _iso(at), "text": text, "say": None,
-                           "options": options})
+        t["turns"].append(agent_turn(self._id("t"), _iso(at), text, options))
         self._set_state(t, state, at)
         if state == "waiting":
             t["wait"] = self._id("w")
@@ -466,6 +469,15 @@ def _keyboard():
     one filter on what may reach a session's keyboard (D20)."""
     import keyboard
     return keyboard
+
+
+def agent_turn(tid, at, text, options):
+    """An agent turn as the page gets it, demo and live alike: the reply
+    (its `gc-phone` block already stripped) as `text`, the blocks the page
+    draws, and `say`, the same reply without its symbols (richtext.py)."""
+    bs, say = richtext.read(text)
+    return {"id": tid, "from": "agent", "at": at, "text": text,
+            "blocks": bs, "say": say, "options": options}
 
 
 def _clip(text, n=70):

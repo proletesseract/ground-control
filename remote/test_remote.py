@@ -1063,6 +1063,28 @@ class LiveBackend(unittest.TestCase):
         v = lv.task(self.slug)
         self.assertEqual((v["state"], v["pending"]), ("waiting", None))
 
+    def test_a_failure_while_typing_reads_as_delivered(self):
+        # Critique r3 D-def4. The paste may be in the session's box: red if
+        # MaybeTyped were answered like Unreachable (503 with the text
+        # echoed for a retry), which pastes a second copy behind it.
+        def half(container, payload):
+            raise keyboard.MaybeTyped("broken pipe before Enter")
+        lv = self.make(half)
+        self.la.turn("Go on?")
+        wait = lv.task(self.slug)["wait"]
+        code, body = lv.send(self.slug, wait, text="hi")
+        self.assertEqual((code, body["ok"], body["status"]),
+                         (200, True, "delivered"))
+        v = lv.task(self.slug)
+        self.assertEqual((v["state"], v["pending"]["status"]),
+                         ("sent", "delivered"))
+        # A retry finds no wait to answer.
+        self.assertEqual(lv.send(self.slug, wait, text="hi")[1]["reason"],
+                         "stale_wait")
+        # Never picked up: late, and the page says to answer at the desk.
+        self.offset = live.PICKUP_WARN_AFTER + 1
+        self.assertTrue(lv.task(self.slug)["pending"]["late"])
+
     def test_a_container_that_is_gone_is_session_ended(self):
         def gone(container, payload):
             raise keyboard.Refused("session_ended", "404")
@@ -1319,6 +1341,156 @@ class LiveBackend(unittest.TestCase):
                 del os.environ["XDG_STATE_HOME"]
             else:
                 os.environ["XDG_STATE_HOME"] = old
+
+    def test_a_live_reply_carries_its_blocks_and_spoken_form(self):
+        lv = self.make()
+        self.la.turn("## Two **ways**\n\n" + OPTS)
+        v = lv.task(self.slug)
+        t = v["turns"][-1]
+        # The gc-phone block is stripped BEFORE formatting: red if the
+        # fence reached richtext (it would show as a code block).
+        self.assertNotIn("pre", [b["k"] for b in t["blocks"]])
+        self.assertEqual(t["blocks"][0], {"k": "h", "runs": [
+            {"s": "", "t": "Two "}, {"s": "b", "t": "ways"}]})
+        self.assertEqual(t["say"], "Two ways.\nHere is the question. More "
+                                   "detail follows.")
+        self.assertEqual(len(t["options"]), 3)
+        # The queue row's line reads the spoken form: red if it showed the
+        # raw "## Two **ways**".
+        self.assertEqual(self.entry(lv)["line"], "Two ways.")
+
+
+# ---- the reply's formatting (richtext.py) ------------------------------
+
+class RichText(unittest.TestCase):
+    """The reply read for the phone. The page draws `blocks` with fixed
+    tags and text nodes only (page_check.mjs's XSS and forged-markup
+    checks); these pin what the blocks and the spoken form say."""
+
+    def setUp(self):
+        import richtext
+        self.rt = richtext
+
+    def kinds(self, text):
+        return [b["k"] for b in self.rt.blocks(text)]
+
+    def test_the_subset(self):
+        bs = self.rt.blocks("## Next\n\nRead **this** and *that*, "
+                            "`code` here.\n\n- one\n  - two\n3. three\n\n"
+                            "```py\nx = 1\n```")
+        self.assertEqual([b["k"] for b in bs], ["h", "p", "li", "li", "li",
+                                                "pre"])
+        self.assertEqual(bs[1]["runs"], [
+            {"s": "", "t": "Read "}, {"s": "b", "t": "this"},
+            {"s": "", "t": " and "}, {"s": "i", "t": "that"},
+            {"s": "", "t": ", "}, {"s": "code", "t": "code"},
+            {"s": "", "t": " here."}])
+        self.assertEqual([(b["d"], b["n"]) for b in bs[2:5]],
+                         [(0, None), (1, None), (0, "3.")])
+        self.assertEqual(bs[5]["text"], "x = 1")
+
+    def test_code_is_literal_and_wins(self):
+        # Red if code spans were parsed for emphasis or links.
+        runs = self.rt.blocks("`**not bold** [x](y)` and ``a ` b``")[0]["runs"]
+        self.assertEqual(runs[0], {"s": "code", "t": "**not bold** [x](y)"})
+        self.assertEqual(runs[-1], {"s": "code", "t": "a ` b"})
+        pre = self.rt.blocks("```\n## not a heading\n- not a list\n```")
+        self.assertEqual(pre, [{"k": "pre",
+                                "text": "## not a heading\n- not a list"}])
+
+    def test_a_link_is_text_with_its_target(self):
+        # Red if a link lost its target (the page shows it beside the
+        # label, so Craig sees where it points) or kept any markup.
+        runs = self.rt.blocks("See [the docs](javascript:void0) now")[0]["runs"]
+        self.assertIn({"s": "a", "t": "the docs", "u": "javascript:void0"},
+                      runs)
+        # A target with brackets in it is not read as a link at all (the
+        # narrow class keeps the pattern linear): it shows as typed.
+        runs = self.rt.blocks("[w](http://x/a_(b))")[0]["runs"]
+        self.assertEqual(runs, [{"s": "", "t": "[w](http://x/a_(b))"}])
+
+    def test_snake_case_and_stray_symbols_stay_literal(self):
+        runs = self.rt.blocks("my_file_name and 2 * 3 * 4 and a_b_")[0]["runs"]
+        self.assertEqual(runs, [{"s": "", "t": "my_file_name and 2 * 3 * 4 "
+                                              "and a_b_"}])
+
+    def test_html_is_text(self):
+        bs = self.rt.blocks('<img src=x onerror="alert(1)">\n\n<b>hi</b>')
+        self.assertEqual([b["runs"] for b in bs], [
+            [{"s": "", "t": '<img src=x onerror="alert(1)">'}],
+            [{"s": "", "t": "<b>hi</b>"}]])
+
+    def test_tables_quotes_and_rules(self):
+        bs = self.rt.blocks("> quoted **line**\n\n---\n\n| a | b |\n|---|---|\n"
+                            "| 1 | 2 |")
+        self.assertEqual(bs[0], {"k": "p", "runs": [
+            {"s": "", "t": "quoted "}, {"s": "b", "t": "line"}]})
+        self.assertEqual(bs[1], {"k": "pre", "table": True,
+                                 "text": "| a | b |\n|---|---|\n| 1 | 2 |"})
+        self.assertEqual(len(bs), 2)
+
+    def test_the_spoken_form_has_no_symbols(self):
+        text = ("## Heading here\n\nUse **bold**, *em*, `remote/live.py` "
+                "and [docs](http://x).\n\n- item one\n- item two\n\n"
+                "1. Postgres\n2. SQLite\n\n"
+                "> quote\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n"
+                "```\nrm -rf /\n```\n\nUnclosed **bold and `tick and # "
+                "here.")
+        say = self.rt.read(text)[1]
+        self.assertEqual(say, "Heading here.\nUse bold, em, remote/live.py "
+                              "and docs.\nitem one.\nitem two.\n"
+                              "1. Postgres.\n2. SQLite.\nquote\n"
+                              "a, b.\n1, 2.\nCode shown on screen.\n"
+                              "Unclosed bold and tick and here.")
+        for sym in "*`#|>[]":
+            self.assertNotIn(sym, say)
+        # Critique r4 R2: arithmetic and a home path are read as written.
+        self.assertEqual(self.rt.read("2 * 3 = 6 in ~/x")[1],
+                         "2 * 3 = 6 in ~/x")
+
+    def test_heading_closing_hashes(self):
+        h = lambda s: self.rt._heading(s)
+        self.assertEqual([h("Title ##"), h("Title #"), h("C# rocks"),
+                          h("a # b"), h("Title   "), h("#")],
+                         ["Title", "Title", "C# rocks", "a # b", "Title", ""])
+
+    def test_a_long_reply_is_shown_plain(self):
+        big = ("**x** " * 4000) + "\n\nend"
+        self.assertGreater(len(big), self.rt.MAX_FORMATTED)
+        bs = self.rt.blocks(big)
+        self.assertEqual([b["k"] for b in bs], ["p", "p"])
+        self.assertTrue(bs[0]["runs"][0]["t"].startswith("**x**"))
+
+    def test_every_pattern_is_linear_on_its_worst_line(self):
+        # Every pattern in the family, not only the one that worried us
+        # (playbook: a fold is held to the class; a table is tested as a
+        # table). Each input is MAX_FORMATTED long and built to make that
+        # pattern scan and fail at every start. Red if any pattern is
+        # rewritten to backtrack across the line.
+        import time as _t
+        n = self.rt.MAX_FORMATTED
+        worst = {
+            "esc": "\\" * n, "code2": ("``a` " * n)[:n],
+            "code": "`" + "a" * (n - 1), "link": "[" * n,
+            "link2": ("[a](" * n)[:n], "bi": ("***a" * n)[:n],
+            "bold": ("**a*b" * n)[:n], "bold2": ("**" + "a*b*" * n)[:n],
+            "b2": ("__a" * n)[:n], "i": ("*a " * n)[:n],
+            "i2": (" _a" * n)[:n], "heading": "#" * n,
+            "rule": "-" * (n - 1) + "x", "item": " " * (n - 3) + "1.x",
+            "table": "|" * n, "quote": ">" * n,
+            "fence": "```\n" + "`" * (n - 4),
+            "b-open": "**" + "a" * n, "i-open": "*" + "a" * n,
+            "u-open": "_" + "a" * n, "code2-open": "``" + "a" * n,
+            "stars": "*" * n, "unders": "_" * n,
+            # Critique r4 R1: a heading with a long blank run (6 s before).
+            "heading-blanks": "# a" + " " * (n - 4) + "b",
+            "heading-tabs": "# a" + "\t" * (n - 4) + "b",
+            "heading-close": "# a" + " #" * ((n - 3) // 2),
+        }
+        for name, line in worst.items():
+            t0 = _t.monotonic()
+            self.rt.read(line)
+            self.assertLess(_t.monotonic() - t0, 1.0, name)
 
 
 if __name__ == "__main__":

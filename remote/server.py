@@ -315,6 +315,14 @@ def main(argv=None):
         server = make_server(demo_mod.Demo(), args.port, store=store)
     else:
         import live as live_mod   # lazily: the demo never needs it
+        import keyboard
+        try:
+            keyboard.socket_path()
+        except keyboard.Unreachable as e:
+            # Loud, not fatal: pairing still works, and every send says
+            # the desktop is unreachable until this is fixed.
+            print("gc remote: WARNING: cannot type into sessions: %s"
+                  % e.detail, file=sys.stderr)
         pairing = auth.Pairing()
         server = make_server(live_mod.Live(root.resolve()), args.port,
                              demo=False, store=store, pairing=pairing)

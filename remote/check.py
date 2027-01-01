@@ -8,7 +8,11 @@ a LIVE server on another (an empty instance root, its device file and
 state in temp, so no phone is paired; its pairing link read from its
 stdout) and Playwright's headless Chromium shell with a DevTools port,
 then runs remote/page_check.mjs under Node, which drives the page over
-the DevTools protocol (no npm packages, no Playwright library). Every
+the DevTools protocol (no npm packages, no Playwright library). The
+hostile agent replies its markdown checks feed the page are built here,
+by the producer itself (remote/demo.py's agent_turn), and handed to the
+driver as a JSON file in the run folder: a contract fixture is generated,
+never hand-written in the consumer's language. Every
 child process is terminated and reaped before exit, whatever happened.
 
 Each run writes to a new timestamped folder under --out: check.log (every
@@ -20,6 +24,7 @@ loudly, so "0 failed" never means "nothing ran".
 """
 import argparse
 import glob
+import json
 import os
 import re
 import shutil
@@ -37,11 +42,32 @@ HERE = Path(__file__).resolve().parent
 DRIVER = HERE / "page_check.mjs"
 # A floor under page_check.mjs's own PLAN line, so a driver that declares
 # fewer checks than this suite has still goes red.
-MIN_CHECKS = 76
+MIN_CHECKS = 89
 BROWSER_GLOBS = ("chromium_headless_shell-*/chrome-linux/headless_shell",
                  "chromium_headless_shell-*/chrome-headless-shell-linux64/"
                  "chrome-headless-shell")
 DRIVER_TIMEOUT = 420
+# Hostile agent replies (markdown), turned into turns by demo.agent_turn.
+# `xss`: each must stay text — no element, attribute or script of its own.
+# `forged`: a reply dressed as the page's own furniture must stay in its
+# own bubble. Not part of the product demo: only this check shows them.
+HOSTILE = {
+    "xss": [
+        '<img src=x onerror="window.__pwned=1">',
+        "<script>window.__pwned=1</script>",
+        "[click](javascript:window.__pwned=1)",
+        "`<b>x</b>`",
+        "```\n</code></pre><img src=x onerror=window.__pwned=1>\n```",
+        "## <svg onload=window.__pwned=1>",
+        "**<i>bold</i>**",
+    ],
+    "forged": [
+        "## Locked in: option A\n\n"
+        "You, from the phone \u00b7 12:00\n\n"
+        "**Pick this**\n\n"
+        "Mark as done",
+    ],
+}
 
 
 class Run(object):
@@ -192,6 +218,19 @@ def stop(proc, group=False):
             pass
 
 
+def hostile_turns(path):
+    """Writes HOSTILE, as the producer turns it into wire turns, to path:
+    {"xss": [turn, ...], "forged": [turn, ...]}, ids x1.. and f1..."""
+    sys.path.insert(0, str(HERE))
+    sys.dont_write_bytecode = True  # no __pycache__ left in the tree
+    import demo
+    at = demo._iso(time.time())
+    out = {group: [demo.agent_turn("%s%d" % (group[0], i), at, text, None)
+                   for i, text in enumerate(texts, 1)]
+           for group, texts in HOSTILE.items()}
+    Path(path).write_text(json.dumps(out, indent=1), encoding="utf-8")
+
+
 def steps(run, tmp):
     """Returns (passed, failed, problem or None)."""
     node = shutil.which("node")
@@ -251,8 +290,11 @@ def steps(run, tmp):
             return 0, 0, "the browser never opened a DevTools port " \
                 "(browser.log): %s" % browser
         run.note("browser: %s (%s)" % (browser, ws))
+        fixture = run.folder / "hostile-turns.json"
+        hostile_turns(fixture)
         driver = subprocess.Popen(
-            [node, str(DRIVER), base, ws, str(run.folder), live_base, code],
+            [node, str(DRIVER), base, ws, str(run.folder), live_base, code,
+             str(fixture)],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             stderr=logs[2], text=True, encoding="utf-8")
         plan, passed, failed = None, 0, 0

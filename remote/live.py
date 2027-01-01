@@ -34,6 +34,7 @@ sys.path.insert(0, str(HERE.parent / "lib"))
 import demo  # noqa: E402
 import events  # noqa: E402
 import gclib  # noqa: E402
+import richtext  # noqa: E402
 
 # A delivered message no prompt has carried in this long is `late`: the
 # page then says to answer at the desk (the typed text may be sitting in
@@ -380,7 +381,7 @@ class Live:
                 "kind": ("gate" if (t["last"] or {}).get("phase") == "gate"
                          else "question"),
                 "line": (t["block"]["desk"] if t["state"] == "desk"
-                         else _first_sentence(t["text"]) if d else ""),
+                         else _first_sentence(richtext.read(t["text"])[1]) if d else ""),
                 "state": t["state"], "since": demo._iso(t["since"]),
                 "unseen": mark is not None
                 and self.svc["seen"].get(t["slug"]) != mark,
@@ -409,9 +410,8 @@ class Live:
         for e in la.turns:
             text, block = parse_block((e.get("data") or {}).get("text") or "")
             t = _turn_time(e) or 0
-            out.append((t, {"id": e.get("id"), "from": "agent",
-                            "at": demo._iso(t), "text": text, "say": None,
-                            "options": (block or {}).get("options")}))
+            out.append((t, demo.agent_turn(e.get("id"), demo._iso(t), text,
+                                           (block or {}).get("options"))))
         out.sort(key=lambda x: x[0])
         return [x[1] for x in out]
 
@@ -527,6 +527,12 @@ class Live:
                     gclib.CONTAINER_PREFIX + t["launch"].id, payload)
             except kb.Refused as e:
                 return 409, {"ok": False, "reason": e.reason, "text": text}
+            except kb.MaybeTyped:
+                # The text may be in the session's box already: recorded
+                # as delivered, so the wait reads "sent" (no second paste
+                # behind it) and, unpicked after PICKUP_WARN_AFTER, the
+                # page says to answer at the desk and keeps the text.
+                pass
             except kb.Unreachable:
                 return 503, {"ok": False, "reason": "unreachable",
                              "text": text}

@@ -23,6 +23,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import time
 import unicodedata
@@ -71,6 +72,13 @@ class Unreachable(Exception):
     def __init__(self, detail=""):
         super().__init__(detail)
         self.detail = detail
+
+
+class MaybeTyped(Unreachable):
+    """The socket failed after the attach opened: some or all of the paste,
+    perhaps not the Enter, may be sitting in the session's prompt box. The
+    caller must not invite a retry, which would paste a second copy behind
+    it (critique r3 D-def4)."""
 
 
 # ---- the filter ----------------------------------------------------------
@@ -135,11 +143,32 @@ def lockin_bytes(line):
 
 # ---- the Docker socket ------------------------------------------------------
 
-def _sock_path():
+def socket_path():
+    """The unix socket of the daemon `gc launch`'s docker CLI talks to.
+    DOCKER_HOST wins, as it does for the CLI; without it the CLI is ASKED
+    for its current context's endpoint (DOCKER_CONTEXT and the CLI's own
+    config decide it, and are left to decide it), never read by hand.
+    Anything but a local unix socket is refused: typing to another daemon
+    would read as a session that ended (critique r3 D-def10). Asked on
+    every send, so a context switch needs no restart."""
     host = os.environ.get("DOCKER_HOST", "")
-    if host.startswith("unix://"):
+    if not host:
+        try:
+            r = subprocess.run(
+                ["docker", "context", "inspect", "--format",
+                 "{{.Endpoints.docker.Host}}"],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                timeout=TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise Unreachable("cannot ask docker for its endpoint: %s" % e)
+        if r.returncode != 0:
+            raise Unreachable("docker context inspect failed: %s"
+                              % r.stderr.strip()[:200])
+        host = r.stdout.strip()
+    if host.startswith("unix://") and len(host) > len("unix://"):
         return host[len("unix://"):]
-    return "/var/run/docker.sock"
+    raise Unreachable("Docker's endpoint is %r; the remote types only "
+                      "through a local unix socket" % host[:200])
 
 
 def _connect(path):
@@ -256,12 +285,14 @@ def type_into(container, payload, *, sock=None):
     """Type `payload` (from message_bytes or lockin_bytes) into the
     container's terminal, then Enter. `sock` overrides the Docker socket
     path (tests). Raises Refused (bad_container, unfiltered,
-    session_ended, not_a_terminal) or Unreachable."""
+    session_ended, not_a_terminal) or Unreachable — MaybeTyped, a kind of
+    Unreachable, once any byte of the paste may have gone out."""
     if not isinstance(container, str) or not CONTAINER_RE.fullmatch(container):
         raise Refused("bad_container", "not a gc launch container")
     if type(payload) is not _Framed:
         raise Refused("unfiltered", "not built by message_bytes/lockin_bytes")
-    path = sock or _sock_path()
+    path = sock or socket_path()
+    typing = False
     try:
         _inspect(path, container)
         s = _connect(path)
@@ -275,10 +306,13 @@ def type_into(container, payload, *, sock=None):
                 raise Refused("session_ended", "no container %s" % container)
             if status not in (101, 200):
                 raise Unreachable("attach answered HTTP %d" % status)
+            typing = True
             s.sendall(payload)
             time.sleep(ENTER_AFTER)
             s.sendall(ENTER)
         finally:
             s.close()
     except OSError as e:   # socket.timeout is an OSError too
+        if typing:
+            raise MaybeTyped("Docker socket %s, while typing: %s" % (path, e))
         raise Unreachable("Docker socket %s: %s" % (path, e))

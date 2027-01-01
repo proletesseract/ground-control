@@ -7759,8 +7759,11 @@ def cmd_remote(args):
     the server's own (its device and host allowlist file) and pass through
     verbatim."""
     root = require_root()
-    _require_terminal(root, "the server holds the terminal until you stop "
-                      "it, which would hang that session.")
+    # --host and --forget-devices edit the server's file and exit at once:
+    # nothing holds the terminal, so a `!` line may run them.
+    if args.host is None and not args.forget_devices:
+        _require_terminal(root, "the server holds the terminal until you "
+                          "stop it, which would hang that session.")
     # Beside THIS gc, not under the root: the same file in an instance,
     # and the task clone's own server when a build tries the clone's gc
     # from the instance root (playbook build.md), as the remote is new.

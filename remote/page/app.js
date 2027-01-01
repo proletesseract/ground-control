@@ -251,6 +251,28 @@ function renderTask(v) {
   }
 }
 
+// An agent reply's blocks (remote/richtext.py): a fixed table of kinds,
+// each drawn with a fixed tag, every string a text node. The page never
+// parses agent text, so nothing in a reply becomes a tag, an attribute or
+// a link; a link's target shows as text beside its label. The reply stays
+// inside its own bubble: a heading saying "Locked in" is still the agent's.
+const RUN_TAGS = { b: 'strong', i: 'em', code: 'code' };
+function runEl(r) {
+  if (r.s === 'a') return el('span', {}, String(r.t), el('span', { class: 'url' }, ` (${r.u})`));
+  if (r.s === 'bi') return el('strong', {}, el('em', {}, String(r.t)));
+  return RUN_TAGS[r.s] ? el(RUN_TAGS[r.s], {}, String(r.t)) : String(r.t);
+}
+function blocksEl(t) {
+  if (!Array.isArray(t.blocks)) return [el('p', {}, t.text)];
+  return t.blocks.map(b => {
+    if (b.k === 'pre') return el('pre', {}, el('code', {}, String(b.text)));
+    const runs = (b.runs || []).map(runEl);
+    if (b.k === 'h') return el('p', { class: 'h' }, runs);
+    if (b.k === 'li') return el('p', { class: 'li d' + Math.min(3, b.d | 0) }, el('span', { class: 'mk' }, b.n ? String(b.n) : '•'), el('span', {}, runs));
+    return el('p', {}, runs);
+  });
+}
+
 const sortedOptions = options => [...options.filter(o => o.recommended), ...options.filter(o => !o.recommended)];
 
 function turnEl(t, live) {
@@ -260,7 +282,7 @@ function turnEl(t, live) {
       ? el('div', { class: 'turn you lock' }, el('b', {}, `Locked in: option ${t.lockin.n}`), el('p', {}, t.lockin.title), at)
       : el('div', { class: 'turn you' }, el('p', {}, t.text), at);
   }
-  const bubble = el('div', { class: 'turn agent', 'data-turn': t.id }, el('p', {}, t.text),
+  const bubble = el('div', { class: 'turn agent', 'data-turn': t.id }, el('div', { class: 'md' }, blocksEl(t)),
     el('span', { class: 'at' }, el('span', {}, clock(t.at)),
       voiceOn ? el('button', { class: 'spk', 'data-turn': t.id, on: () => speak(t, live) }, 'Listen') : null));
   if (!t.options) return bubble;
@@ -431,7 +453,9 @@ $('back').addEventListener('click', showQueue);
 const synth = window.speechSynthesis;
 let speakingId = null, speechJob = 0, following = false, scrollMark = -1;
 function parts(turn, live) {
-  const text = turn.say || turn.text;
+  // `say` may be "" (a reply that was only a rule): speak nothing, not
+  // the raw symbols (critique r4 R6).
+  const text = turn.say ?? turn.text;
   if (!live || !turn.options) return [{ text }];
   return [{ text }, ...sortedOptions(turn.options).map(o =>
     ({ n: o.n, text: `Option ${o.n}${o.recommended ? ', recommended' : ''}: ${o.title}.${o.byline ? ' ' + o.byline + '.' : ''}` }))];

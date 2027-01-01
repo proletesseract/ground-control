@@ -4,18 +4,23 @@
 // unpaired live server and the browser, and reads this script's stdout:
 //
 //     node remote/page_check.mjs <base-url> <devtools-ws-url> <run-folder> \
-//         <live-base-url> <live-pairing-code>
+//         <live-base-url> <live-pairing-code> <hostile-turns.json>
+//
+// The JSON file holds hostile agent turns check.py built with the producer
+// (remote/demo.py's agent_turn): {"xss": [turn, ...], "forged": [turn, ...]}.
+// The markdown scenarios splice them into one demo task's /api/task answer
+// over CDP (Fetch), so the page draws them; no product file holds them.
 //
 // Stdout: `PLAN <n>` first (every check this script declares), then one
 // `PASS <name>` or `FAIL <name>: <why>` per check and `# ...` notes. A
 // scenario that crashes reports its unreached checks as FAIL, so a check
 // that did not run never reads as one that passed.
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const [BASE, WS_URL, OUT, LIVE, CODE] = process.argv.slice(2);
-if (!BASE || !WS_URL || !OUT || !LIVE || !CODE) {
-  console.error('usage: node page_check.mjs <base-url> <devtools-ws-url> <run-folder> <live-base-url> <live-pairing-code>');
+const [BASE, WS_URL, OUT, LIVE, CODE, HOSTILE] = process.argv.slice(2);
+if (!BASE || !WS_URL || !OUT || !LIVE || !CODE || !HOSTILE) {
+  console.error('usage: node page_check.mjs <base-url> <devtools-ws-url> <run-folder> <live-base-url> <live-pairing-code> <hostile-turns.json>');
   process.exit(2);
 }
 const GATE = 'GC2-042-gate-demo', CLOCK = 'CT-007-binance-clock', CHECKIN = 'PLAT-009-check-in';
@@ -210,6 +215,30 @@ async function settings(button) {
   await ev(`__t.q('#${button}').click()`);
   await ev(`__t.btn('Close', __t.q('#sheet')).click()`);
 }
+// Extra agent turns spliced into one task's /api/task answers, just before
+// its last (live) turn, for as long as body runs: the page draws them as
+// that task's history, and its live options stay where they were.
+async function withTurns(slug, extra, body) {
+  const paused = async msg => {
+    if (msg.method !== 'Fetch.requestPaused' || msg.sessionId !== sid) return;
+    const p = msg.params;
+    try {
+      const r = await send('Fetch.getResponseBody', { requestId: p.requestId });
+      const v = JSON.parse(r.base64Encoded ? Buffer.from(r.body, 'base64').toString('utf8') : r.body);
+      v.turns.splice(Math.max(v.turns.length - 1, 0), 0, ...extra);
+      await send('Fetch.fulfillRequest', { requestId: p.requestId, responseCode: p.responseStatusCode,
+        responseHeaders: p.responseHeaders.filter(h => h.name.toLowerCase() !== 'content-length'),
+        body: Buffer.from(JSON.stringify(v), 'utf8').toString('base64') });
+    } catch (e) {
+      console.log('# splicing turns into ' + slug + ' failed: ' + e.message);
+      try { await send('Fetch.continueRequest', { requestId: p.requestId }); } catch {}
+    }
+  };
+  cdp.listeners.add(paused);
+  await send('Fetch.enable', { patterns: [{ urlPattern: '*/api/task/' + slug + '*', requestStage: 'Response' }] });
+  try { await body(); } finally { cdp.listeners.delete(paused); await send('Fetch.disable'); }
+}
+const bubbleOf = id => `__t.q('#turns .turn.agent[data-turn="${id}"]')`;
 async function failureSetup(slug, failure, text) {
   await fresh(true);
   await openTask(slug);
@@ -457,7 +486,7 @@ scenario('voice', ['autoplay: opening a waiting task speaks once, options includ
   const v = await taskApi(CLOCK), turn = v.turns.at(-1);
   const said = await ev('window.__spoken.slice()');
   const s0 = said[0] || '', rec = turn.options.find(o => o.recommended), other = turn.options.find(o => !o.recommended);
-  ck('autoplay: opening a waiting task speaks once, options included, recommended first', said.length === 1 && s0.includes(turn.text)
+  ck('autoplay: opening a waiting task speaks once, options included, recommended first', said.length === 1 && s0.includes(turn.say)
     && turn.options.every(o => s0.includes(o.title) && s0.includes(o.byline)) && s0.indexOf(rec.title) < s0.indexOf(other.title), JSON.stringify(said));
   await sleep(POLL_IDLE_MS);
   const n1 = await ev('window.__spoken.length');
@@ -484,7 +513,8 @@ scenario('voice', ['autoplay: opening a waiting task speaks once, options includ
   ck('autoplay off: opening a task speaks nothing', n3 === 0, `${n3} utterances`);
   await ev(`__t.q('#turns .spk').click()`);
   const heard = await waitFor(`window.__spoken.length === 1 && window.__spoken[0]`, 3000);
-  ck('Listen still speaks with autoplay off', !!heard && heard.includes((await taskApi(CHECKIN)).turns[0].text), JSON.stringify(heard));
+  // The voice reads `say`, the reply without its markdown symbols.
+  ck('Listen still speaks with autoplay off', !!heard && heard.includes((await taskApi(CHECKIN)).turns[0].say), JSON.stringify(heard));
   await back();
   await settings('set-voice');
   await openTask(CHECKIN);
@@ -707,6 +737,148 @@ scenario('refusals', ['refusal: "/exit" gets the "can\'t start with /" toast', '
   // message refused) after the page has shown one.
   ck('refusal: a normal message afterwards still sends', !!v && !!page,
     `server turn ${!!v}, page bubble and empty box ${!!page}`);
+});
+
+// Agent replies are markdown, drawn as blocks the server parsed
+// (remote/richtext.py): styled runs, list markers, no symbols on screen or
+// in the voice — and nothing an agent writes becomes markup or page chrome.
+const HOSTILE_TURNS = JSON.parse(readFileSync(HOSTILE, 'utf8'));
+const BAD_TAGS = 'a, img, script, iframe, svg, object, embed';
+// Every element a bubble may hold: the block and run tags, plus its own
+// chrome (one div.md and at most one Listen button), checked separately.
+const bubbleAudit = id => `(() => {
+  const b = ${bubbleOf(id)}, own = new Set(['P', 'STRONG', 'EM', 'CODE', 'PRE', 'SPAN']), extra = [], attrs = [];
+  for (const n of [b, ...b.querySelectorAll('*')]) {
+    if (n !== b && !own.has(n.tagName) && !(n.tagName === 'DIV' && n.className === 'md' && n.parentElement === b)
+      && !(n.tagName === 'BUTTON' && n.classList.contains('spk'))) extra.push(n.tagName.toLowerCase());
+    for (const a of n.attributes) if (/^(href|src|style|srcdoc|xlink:href)$|^on/i.test(a.name) || /pwned|javascript:/i.test(a.value))
+      attrs.push(n.tagName.toLowerCase() + '[' + a.name + '=' + a.value.slice(0, 40) + ']');
+  }
+  return { extra, attrs, mds: b.querySelectorAll(':scope > div.md').length, spk: b.querySelectorAll('button.spk').length,
+    shown: __t.vis(b), inner: b.innerText, text: b.textContent };
+})()`;
+
+scenario('markdown: the check-in reply', ['markdown: the check-in reply shows no ##, ** or backtick',
+  'markdown: bold, italic and code show as strong, em and code', 'markdown: the numbered list shows 1. and 2.',
+  'markdown: the voice reads the reply without its symbols'], async ck => {
+  await fresh(true);   // autoplay on: the waiting check-in is read on opening
+  await openTask(CHECKIN);
+  const turn = (await taskApi(CHECKIN)).turns[0];
+  if (!await waitFor(`!!${bubbleOf(turn.id)}`)) throw new Error('the check-in reply was never drawn');
+  const r = await ev(`(() => { const b = ${bubbleOf(turn.id)}, all = s => [...b.querySelectorAll(s)].map(x => x.textContent);
+    return { text: b.textContent, inner: b.innerText, strong: all('strong'), em: all('em'), code: all('code') }; })()`);
+  // Rules out: the reply drawn as its raw markdown (text instead of blocks).
+  ck('markdown: the check-in reply shows no ##, ** or backtick', !/##|\*\*|`/.test(r.text) && r.text.includes('Plan r1: the backup job'),
+    JSON.stringify(r.text));
+  // Rules out: runs flattened to plain text, or a style drawn with the wrong tag.
+  ck('markdown: bold, italic and code show as strong, em and code', r.strong.includes('nightly backups') && r.em.includes('cron')
+    && r.code.includes('backup.sh'), JSON.stringify({ strong: r.strong, em: r.em, code: r.code }));
+  // Rules out: the item's number (n) dropped, or every item drawn as a bullet.
+  ck('markdown: the numbered list shows 1. and 2.', /1\.\s*Look at/.test(r.inner) && /2\.\s*Read/.test(r.inner), JSON.stringify(r.inner));
+  let said = await waitFor(`window.__spoken.length && window.__spoken[0]`, 3000);
+  if (!said) {   // not read on opening: press Listen
+    await ev(`${bubbleOf(turn.id)}.querySelector('.spk').click()`);
+    said = await waitFor(`window.__spoken.length && window.__spoken[0]`, 3000);
+  }
+  // Rules out: the voice reading the raw text ("hash hash", "star star").
+  ck('markdown: the voice reads the reply without its symbols', !!said && !/[#*`]/.test(said) && said.includes('nightly backups'),
+    JSON.stringify(said));
+  await shot('markdown-checkin');
+});
+
+scenario('markdown: hostile replies', ['xss: hostile replies add no element beyond p, strong, em, code, pre, span',
+  'xss: no agent-controlled attribute (href, src, style, on*) in a bubble', 'xss: no new a, img, script, iframe or svg on the page',
+  'xss: no payload ran', 'xss: the hostile text shows as text', 'xss: a link shows its label and its target as text, not a link'], async ck => {
+  await fresh(true);
+  await settings('set-autoplay');
+  await openTask(CLOCK);
+  await waitFor(`__t.qa('#turns .opt').length`);
+  const base = await ev(`__t.qa('${BAD_TAGS}').map(n => n.tagName.toLowerCase())`);
+  await back();
+  const turns = HOSTILE_TURNS.xss, ids = turns.map(t => t.id);
+  await withTurns(CLOCK, turns, async () => {
+    await openTask(CLOCK);
+    if (!await waitFor(`${JSON.stringify(ids)}.every(id => !!__t.q('#turns .turn.agent[data-turn="' + id + '"]'))`)) {
+      throw new Error('the hostile replies were never drawn');
+    }
+    await sleep(1000);   // an onerror or onload would have fired by now
+    const a = [];
+    for (const id of ids) a.push(await ev(bubbleAudit(id)));
+    const after = await ev(`__t.qa('${BAD_TAGS}').map(n => n.tagName.toLowerCase())`);
+    const pwned = await ev(`typeof window.__pwned === 'undefined' ? null : String(window.__pwned)`);
+    // Rules out: a run or block put in with innerHTML / insertAdjacentHTML,
+    // or a block kind mapped to an agent-chosen tag.
+    ck('xss: hostile replies add no element beyond p, strong, em, code, pre, span',
+      a.every(x => !x.extra.length && x.mds === 1 && x.spk <= 1), JSON.stringify(a.map((x, i) => [ids[i], x.extra, x.mds, x.spk])));
+    // Rules out: a link drawn as <a href=...>, or any run's string set as an attribute.
+    ck('xss: no agent-controlled attribute (href, src, style, on*) in a bubble', a.every(x => !x.attrs.length),
+      JSON.stringify(a.map((x, i) => [ids[i], x.attrs])));
+    ck('xss: no new a, img, script, iframe or svg on the page', JSON.stringify(after) === JSON.stringify(base),
+      `before ${JSON.stringify(base)}, after ${JSON.stringify(after)}`);
+    ck('xss: no payload ran', pwned === null, 'window.__pwned = ' + pwned);
+    // Rules out: hostile text escaped away or dropped (a "sanitiser" that
+    // strips tags), instead of shown as the characters it is.
+    const want = { x1: '<img src=x onerror="window.__pwned=1">', x2: '<script>window.__pwned=1</script>', x4: '<b>x</b>',
+      x5: '</code></pre><img src=x onerror=window.__pwned=1>', x6: '<svg onload=window.__pwned=1>', x7: '<i>bold</i>' };
+    const missing = Object.entries(want).filter(([id, s]) => { const x = a[ids.indexOf(id)]; return !x || !x.shown || !x.inner.includes(s); });
+    ck('xss: the hostile text shows as text', !missing.length, 'not shown: ' + JSON.stringify(missing)
+      + ' in ' + JSON.stringify(a.map(x => x.inner)));
+    const link = a[ids.indexOf('x3')];
+    ck('xss: a link shows its label and its target as text, not a link', !!link && link.inner.includes('click')
+      && link.inner.includes('javascript:window.__pwned=1') && !link.extra.length && !link.attrs.length, JSON.stringify(link));
+    await shot('markdown-hostile');
+  });
+});
+
+scenario('markdown: a reply dressed as the page', ['forged: a page-imitating reply adds no you-bubble, option, Pick this, Close or button',
+  'forged: the forged lines stay inside the agent bubble', 'forged: no heading in a bubble is larger than the chat title'], async ck => {
+  await fresh(true);
+  await settings('set-autoplay');
+  await openTask(CLOCK);
+  await waitFor(`__t.qa('#turns .opt').length`);
+  const phrases = ['Locked in: option A', 'You, from the phone \u00b7 12:00', 'Pick this', 'Mark as done'];
+  // Per phrase: the text nodes holding it, outside the bubble `id` (all of them when there is none).
+  const census = id => `(() => {
+    const b = ${id ? bubbleOf(id) : 'null'}, w = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT), out = {}, inside = {};
+    const ps = ${JSON.stringify(phrases)};
+    for (const p of ps) { out[p] = 0; inside[p] = 0; }
+    while (w.nextNode()) for (const p of ps) if (w.currentNode.textContent.includes(p)) (b && b.contains(w.currentNode) ? inside : out)[p]++;
+    return { out, inside, you: __t.qa('.turn.you').length, opt: __t.qa('.opt').length, pick: __t.qa('button.pick').length,
+      close: __t.qa('#close, [data-close]').length, buttons: __t.qa('#turns button').length };
+  })()`;
+  const base = await ev(census(null));
+  await back();
+  const turn = HOSTILE_TURNS.forged[0];
+  await withTurns(CLOCK, [turn], async () => {
+    await openTask(CLOCK);
+    if (!await waitFor(`!!${bubbleOf(turn.id)} && __t.qa('#turns .opt').length`)) throw new Error('the forged reply was never drawn');
+    await sleep(300);
+    const now = await ev(census(turn.id));
+    const inBubble = await ev(`(() => { const b = ${bubbleOf(turn.id)};
+      return { you: b.querySelectorAll('.turn.you').length, opt: b.querySelectorAll('.opt').length, pick: b.querySelectorAll('button.pick').length,
+        close: b.querySelectorAll('#close, [data-close]').length, buttons: [...b.querySelectorAll('button')].filter(x => !x.classList.contains('spk')).length,
+        spk: b.querySelectorAll('button.spk').length }; })()`);
+    // The forged bubble adds one Listen button to #turns, and nothing else.
+    const same = now.you === base.you && now.opt === base.opt && now.pick === base.pick && now.close === base.close
+      && now.buttons === base.buttons + inBubble.spk;
+    // Rules out: a heading or a bold line drawn as page chrome (a lock-in
+    // bubble, an option row, a real button) instead of agent text.
+    ck('forged: a page-imitating reply adds no you-bubble, option, Pick this, Close or button',
+      same && !inBubble.you && !inBubble.opt && !inBubble.pick && !inBubble.close && !inBubble.buttons && inBubble.spk <= 1,
+      JSON.stringify({ base, now, inBubble }));
+    // Rules out: blocks appended to #turns (or split into bubbles of their
+    // own) rather than inside the reply's own bubble.
+    ck('forged: the forged lines stay inside the agent bubble', phrases.every(p => now.inside[p] >= 1 && now.out[p] === base.out[p]),
+      JSON.stringify({ inside: now.inside, outside: now.out, before: base.out }));
+    const f = await ev(`(() => { const title = parseFloat(getComputedStyle(__t.q('#chat-title')).fontSize); let max = 0, at = '';
+      for (const n of __t.qa('#turns .turn.agent .md, #turns .turn.agent .md *')) { const s = parseFloat(getComputedStyle(n).fontSize);
+        if (s > max) { max = s; at = n.tagName.toLowerCase() + ' "' + n.textContent.trim().slice(0, 30) + '"'; } }
+      return { title, max, at }; })()`);
+    // Rules out: a heading styled big enough to pass for the page's own header.
+    ck('forged: no heading in a bubble is larger than the chat title', f.max > 0 && f.max <= f.title,
+      `chat title ${f.title}px, largest in a bubble ${f.max}px at ${f.at}`);
+    await shot('markdown-forged');
+  });
 });
 
 // Slice 2's pairing door, through a LIVE server with no device paired: the
