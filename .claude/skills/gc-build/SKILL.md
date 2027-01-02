@@ -50,8 +50,10 @@ reviews the diff and presses every git button.
    procedure. Where there is none, that is one line in the round doc.
 6. **Check in before any work.** Play back your read of the contract in a
     few sentences — round and brief, what the plan has you building, your
-    first move — then ask the operator whether they have thoughts,
-    requirements or questions before you start, and STOP. Do not touch the
+    first move. Separate what you need from the operator before you start
+    from what you will settle yourself as you build, invite their thoughts
+    or requirements, and end on the start card (constitution, `## Rounds`
+    step 6), then STOP. Do not touch the
     work repo or write anything until they answer. Keep the playback to a few sentences,
     not a plan summary; if anything in the contract reads wrong or stale,
     this is where you say so.

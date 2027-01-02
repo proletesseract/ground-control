@@ -465,7 +465,13 @@ Skills: `/gc-plan` `/gc-spike` `/gc-build` `/gc-review` · `/gc-scoping`
 sessions) · `/gc-setup` (first-time setup) · `/gc-new-domain` `/gc-new-project` `/gc-new-task`
 (guided setup interviews) · `/gc-help` · `/handover` (a paste-ready prompt for a
 fresh session: a host session writes it to `handovers/`, a patch session
-to the task's `shared/handovers/`)
+to the task's `shared/handovers/`) · `/afk` (marks in the task's event log
+that you have stepped away; see `docs/event-log.md`)
+
+Event log: every contained Claude session writes what was said and done,
+with times and tokens, to the task's git-ignored `events/` folder.
+`bin/gc-event-report <task>` prints its per-prompt numbers. The format, the
+limits and the storage modes are in `docs/event-log.md`.
 
 Backlog UI: `gc ui` launches the browser UI over the backlog folders;
 `ui/README.md` documents it.
@@ -673,6 +679,13 @@ to name a task's branch when none is given. Absent, it is `gc/` (so a task
 `ACME-123-fix` gets the branch `gc/ACME-123-fix`); `""` means no prefix,
 the bare slug. A branch named on the command line, or in a backlog item's
 `branch:`, still wins.
+
+And an optional `"eventLogStorage"` (`"local"`, `"encrypted"` or
+`"plain"`) with `"eventLogRecipient"` (an `age` public key): where a task's
+event log is kept. Absent, it stays local only; naming a recipient turns
+on an encrypted backup that each launch commits. Every launch says in one
+line which mode is active. Setup and the decrypt command are in
+`docs/event-log.md`.
 
 And an optional `"codexUsageGuard"` (`{"script": …, "home": …}`, both
 host paths): the usage guard a Codex launch mounts into the container (see
