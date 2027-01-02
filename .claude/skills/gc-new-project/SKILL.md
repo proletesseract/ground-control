@@ -38,6 +38,13 @@ Work through these, proposing drafts from what you can verify on disk
      (any case) for a deliberately local-only project. Left absent,
      `gc push` fails loud with a paste-ready remedy and round closes
      warn: legal, but settle it in the interview.
+   - WHICH branch tasks start from → `base_branch: <name>`, only when
+     it is not the remote's default branch (a release line kept apart
+     from ongoing work, say). `gc new` cuts task branches from it and
+     `gc refresh` measures against it; a declared branch missing from
+     the remote makes `gc new` refuse. With no URL origin it names the
+     work repo checkout's own branch. A clone made before the
+     declaration keeps the base it was cut from.
    - Repos tasks READ (specs, upstream services, examples) →
      `references.yaml`, one entry each: `path`, `is` (what it contains),
      `use_when` (the trigger for reaching for it — the judgment you'd give

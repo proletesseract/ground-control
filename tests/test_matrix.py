@@ -3480,6 +3480,9 @@ def run(tmp):
         bind_spec(ref2r, ro=True),
         "type=bind,source=<per-launch-creds-dir>,target=/run/gc,readonly",
         "type=volume,source=gc-claude-config,target=/home/node/.claude",
+        # GC2-001: the event collector's socket directory, read-only.
+        "type=bind,source=<per-launch-creds-dir>/events,"
+        "target=/run/event-log,readonly",
     } | git_ro
     check("mount set is EXACTLY the fixed shape (AC1)",
           set(flag_vals(argv, "--mount")) == expected,
@@ -5793,12 +5796,13 @@ model_reasoning_effort = "high"
     _ri_calls = []
 
     def _stub_refresh(label_version, latest="9.9.9", registry_fail=False,
-                      build_rc=0, docker_on_path=True):
+                      build_rc=0, docker_on_path=True, age_label=True):
         """Wire the stubs for one _refresh_image scenario; returns the
         recorded subprocess argvs (shared _ri_calls, cleared).
         `label_version` is one label for every image, or {tag: label} —
         a tag absent from the dict is an image docker cannot find.
-        `build_rc` is one exit code for every build, or {tag: rc}."""
+        `build_rc` is one exit code for every build, or {tag: rc}.
+        `age_label`: whether the listing shows the base with gc.age."""
         del _ri_calls[:]
 
         def fake_urlopen(url, timeout=None):
@@ -5816,6 +5820,10 @@ model_reasoning_effort = "high"
                 return type("R", (), {"returncode": 0 if found else 1,
                                       "stdout": labels.get(argv[-1], "")
                                       + "\n", "stderr": ""})()
+            if argv[:2] == ["docker", "images"] and "label=gc.age" in argv:
+                return type("R", (), {"returncode": 0, "stderr": "",
+                                      "stdout": "0123456789ab\n"
+                                      if age_label else ""})()
             rc = (build_rc.get(argv[3], 0) if isinstance(build_rc, dict)
                   else build_rc)
             return type("R", (), {"returncode": rc, "stdout": "",
@@ -5870,6 +5878,29 @@ model_reasoning_effort = "high"
         check("current image: registry consulted, no rebuild",
               any(c[0] == "urlopen" for c in _ri_calls) and not _builds(),
               str(_ri_calls))
+
+        # A base built before age (D30 (3)): rebuilt at launch although its
+        # Claude Code is current, asked through the listing, never `image
+        # inspect` (G2), and nothing else is rebuilt for it. Mutation:
+        # dropping the no-age arm (no build); asking it of every image in
+        # the chain (derived images rebuilt too).
+        _stub_refresh(_fresh, age_label=False)
+        out = _refresh_quiet(ri_root, "ground-control-ui:latest")
+        _listed = [c for c in _ri_calls if c[:2] == ["docker", "images"]]
+        check("a base without the age label is rebuilt once, alone, at the "
+              "current version, and says why",
+              _built_tags() == ["ground-control:latest"]
+              and "CLAUDE_CODE_VERSION=9.9.9" in _builds()[0]
+              and "predates the event log's age (no gc.age label)" in out
+              and _listed and all(
+                  c == ["docker", "images", "-q", "--filter", "label=gc.age",
+                        "ground-control:latest"] for c in _listed),
+              str(_ri_calls) + out)
+        # Mutation: treating the base as stale whatever its label says.
+        _stub_refresh(_fresh, age_label=True)
+        out = _refresh_quiet(ri_root, "ground-control-ui:latest")
+        check("a current base with the age label is not rebuilt",
+              not _builds(), str(_ri_calls) + out)
 
         _stub_refresh("9.9.8")
         gc_cli._refresh_image(root, "ground-control:latest")
@@ -7150,9 +7181,10 @@ model_reasoning_effort = "high"
           r.returncode == 0 and "gc update" in (r.stdout + r.stderr)
           and "status unavailable" in r.stdout,
           "rc=%d %s" % (r.returncode, (r.stdout + r.stderr)[:300]))
-    # `gc update` itself must NOT be guarded — it is the fix. (The sandbox
-    # has no upstream remote, so the fetch fails; what matters is that the
-    # failure is git's, not the guard's.)
+    # `gc update` itself must NOT be guarded — it is the fix. On a tree
+    # with migrations pending it runs them FIRST, before any network
+    # (GC-V01): here, as a dry run, so the mark stays unlinked for the
+    # restore below. No release source is contacted at all.
     r = gc(root, "update", "--dry-run")
     check("gc update is not blocked by the guard",
           "UNMIGRATED" not in r.stderr, r.stderr[:300])
@@ -10124,151 +10156,1200 @@ model_reasoning_effort = "high"
     # tree to smuggle onto the task branch. The checkpoint side of the
     # status pin keeps its own mutation-framed test above.
 
-    # cmd_update's merge (F63): gpgsign with a broken key failed the
-    # merge AND stranded MERGE_HEAD, which gc's own merge preflight then
-    # refused on EVERY keystroke until a human aborted by hand; env-
-    # injected hooks fired through it. A real upstream/downstream pair
-    # (the sandbox has none): clone first, then diverge both sides so
-    # the merge MUST create a commit — a fast-forward would exercise
-    # nothing. Mutation: remove the `merge` entry from the table -> the
-    # merge dies rc!=0 with MERGE_HEAD stranded -> red.
-    updi = tmp / "gc5-upd-inst"
-    shutil.copytree(root, updi)
-    upstream = tmp / "gc5-upd-upstream"
-    sh(tmp, "git", "clone", "-q", str(updi), str(upstream))
-    (updi / "local-note.md").write_text("downstream local work\n")
-    sh(updi, "git", "add", "-A")
-    sh(updi, "git", "commit", "-q", "-m", "downstream", "--no-gpg-sign")
-    (upstream / "engine-note.md").write_text("engine change\n")
-    sh(upstream, "git", "add", "-A")
-    sh(upstream, "git", "commit", "-q", "-m", "engine", "--no-gpg-sign")
-    sh(updi, "git", "remote", "add", "upstream", str(upstream))
-    sh(updi, "git", "config", "commit.gpgsign", "true")
-    sh(updi, "git", "config", "user.signingkey", "DEADBEEFDEADBEEF")
-    sh(updi, "git", "config", "gpg.program", "/nonexistent-gc5-gpg")
-    # The OTHER direction of the signing axis (F66, r4 drycheck round
-    # 4): merge.verifySignatures=true demands a signature the unsigned
-    # upstream commits cannot have — it bricked gc update THROUGH the
-    # sign-side pin, with "resolve it" as a false remedy. Mutation:
-    # drop --no-verify-signatures from the merge entry -> this reds.
-    sh(updi, "git", "config", "merge.verifySignatures", "true")
-    # And the POLICY-refusal kind (F67, r4 drycheck round 5):
-    # merge.ff=only refuses the ordinary update merge outright — an
-    # instance always has local checkpoint commits, so this merge is
-    # never a fast-forward (this fixture is BUILT on that divergence).
-    # Mutation: drop --ff from the merge entry -> this reds.
-    sh(updi, "git", "config", "merge.ff", "only")
-    # And the FORGE direction (F68, r4 drycheck round 6):
-    # pull.twohead=ours recorded a merge containing NONE of the
-    # engine — rc 0, upstream marked merged forever, the family's
-    # first silent member. Mutation: drop --strategy=ort -> the
-    # in-HEAD assert below reds.
-    sh(updi, "git", "config", "pull.twohead", "ours")
-    # And mergeoptions (F69): last-wins members are read as if given
-    # BEFORE the argv, so our --commit/--no-squash beat them (both
-    # needed — --commit alone under a squash config is rc 128
-    # "cannot be used together"), and the ACCUMULATING `-s ours` —
-    # which re-forged F68 through the whole flag tuple — is beaten
-    # only by the injected `-c branch.main.mergeoptions=` blank (r4
-    # critique round 7: `main` is as static as the upstream/main ref
-    # the call site hardcodes). Mutations: drop --commit ->
-    # MERGE_HEAD stranded, red; drop --no-squash -> rc 128, red;
-    # drop the mergeoptions blank -> the ours-forge returns and the
-    # in-HEAD assert reds.
-    sh(updi, "git", "config", "branch.main.mergeoptions",
-       "--squash --no-commit -s ours")
-    updhooks = tmp / "gc5-upd-hooks"
-    updhooks.mkdir()
-    for hname in ("prepare-commit-msg", "post-merge"):
-        hp = updhooks / hname
-        hp.write_text("#!/bin/sh\ntouch '%s'\nexit 0\n"
-                      % (tmp / "gc5-upd-hook-fired"))
-        os.chmod(hp, 0o755)
-    r = sh(updi, sys.executable, str(updi / "bin" / "gc"), "update",
-           env={"GIT_CONFIG_COUNT": "1",
-                "GIT_CONFIG_KEY_0": "core.hooksPath",
-                "GIT_CONFIG_VALUE_0": str(updhooks)})
-    # The engine-content assert is COMMIT-side (cat-file against
-    # HEAD), not worktree-side: under a squash or ours shape the
-    # worktree file can exist while HEAD never merged (r4 drycheck
-    # round 6 #2) — and two parents proves a real merge commit, not
-    # a fast-forward or a squash.
-    check("gc update's merge survives the full hostile config "
-          "(F63/F66/F67/F68/F69): real merge commit, engine IN HEAD, "
-          "no MERGE_HEAD, hooks silent",
-          r.returncode == 0
-          and len(sh(updi, "git", "rev-list", "-1", "--parents",
-                     "HEAD").stdout.split()) == 3
-          and sh(updi, "git", "cat-file", "-e",
-                 "HEAD:engine-note.md").returncode == 0
-          and (updi / "engine-note.md").is_file()
-          and sh(updi, "git", "rev-parse", "--verify", "-q",
-                 "MERGE_HEAD").returncode != 0
-          and not (tmp / "gc5-upd-hook-fired").exists(),
-          "rc=%s out=%s err=%s" % (r.returncode, r.stdout[:150],
-                                   r.stderr[:200]))
+    print("\n== gc update: tagged releases into a detached instance (GC-V01) ==")
+    # FIXTURE SUBSTRATE. A release source is a local repo carrying
+    # annotated vX.Y.Z tags (it stands in for the public template; what it
+    # does NOT carry is GitHub's network and its tag immutability — the
+    # try-out exercises those). An instance is a STAMP: one parentless
+    # commit whose tree is a release's tree, exactly what "Use this
+    # template" produces (GC-V01 F16) — never a clone, so it shares no
+    # history with the source (D5). releaseSource points at the source.
+    def _rel_new(name):
+        rel = tmp / ("%s-rel" % name)
+        shutil.copytree(ENGINE, rel, ignore=shutil.ignore_patterns(
+            ".git", "tests", "__pycache__"))
+        sh(rel, "git", "init", "-q", "-b", "main")
+        sh(rel, "git", "add", "-A")
+        sh(rel, "git", "commit", "-q", "-m", "r0", "--no-gpg-sign")
+        sh(rel, "git", "tag", "-a", "v1.0.0", "-m", "v1.0.0", "--no-sign")
+        return rel
 
-    # gc update asks the live-bindings question BEFORE merging when the
-    # merge would land migrations (backlog: gc-update-locks-out-its-own-
-    # unbinding). The old order merged first, so lib/migrate.py's refusal
-    # fired on an already-unmigrated tree — where the dispatch guard
-    # refuses `gc bind --force`, the one command the refusal named.
-    # Mutation: move the check back below the merge -> the probe
-    # migration lands in the tree and the "not merged" assert reds.
-    lki = tmp / "oob-lock-inst"
-    shutil.copytree(root, lki)
-    lku = tmp / "oob-lock-upstream"
-    sh(tmp, "git", "clone", "-q", str(lki), str(lku))
-    (lki / "lk-local.md").write_text("downstream\n")
+    def _rel_cut(rel, tag, edits, msg=None):
+        """Commit `edits` ({path: text, or None to delete}) on rel and tag
+        it (annotated unless the name is a pre-release)."""
+        for path, text in edits.items():
+            if text is None:
+                sh(rel, "git", "rm", "-q", path)
+            else:
+                (rel / path).parent.mkdir(parents=True, exist_ok=True)
+                (rel / path).write_text(text)
+        sh(rel, "git", "add", "-A")
+        sh(rel, "git", "commit", "-q", "-m", msg or tag, "--no-gpg-sign")
+        if tag:
+            sh(rel, "git", "tag", "-a", tag, "-m", tag, "--no-sign")
+        return sh(rel, "git", "rev-parse", "HEAD").stdout.strip()
+
+    def _stamp(rel, name, tag="v1.0.0", branch="main"):
+        inst = tmp / ("%s-inst" % name)
+        inst.mkdir()
+        sh(tmp, "sh", "-c", "git -C '%s' archive %s | tar -x -C '%s'"
+           % (rel, tag, inst))
+        sh(inst, "git", "init", "-q", "-b", branch)
+        sh(inst, "git", "add", "-A")
+        sh(inst, "git", "commit", "-q", "-m", "Initial commit",
+           "--no-gpg-sign")
+        (inst / ".gc").mkdir(exist_ok=True)
+        (inst / ".gc/settings.json").write_text(
+            json.dumps({"releaseSource": str(rel)}) + "\n")
+        r = sh(inst, sys.executable, str(inst / "bin/gc"), "status", "--all")
+        assert r.returncode == 0, r.stderr
+        return inst
+
+    def _rp(repo, rev):
+        r = sh(repo, "git", "rev-parse", "-q", "--verify", rev)
+        return r.stdout.strip() if r.returncode == 0 else None
+
+    def _staged(repo):
+        return set(sh(repo, "git", "diff", "--cached", "--name-only",
+                      "HEAD").stdout.split())
+
+    def _no_source_commit_reachable(inst, rel):
+        heads = sh(rel, "git", "rev-list", "--all").stdout.split()
+        return heads and not any(
+            sh(inst, "git", "merge-base", "--is-ancestor", c,
+               "HEAD").returncode == 0 for c in heads)
+
+    rel = _rel_new("upd")
+    inst = _stamp(rel, "upd")
+    _ugc = lambda *a, **kw: sh(inst, sys.executable, str(inst / "bin/gc"),
+                               *a, **kw)
+    stamp = _rp(inst, "HEAD")
+    check("fixture: the stamp's tree IS the release's (F16), no shared "
+          "history", _rp(inst, "HEAD^{tree}") == _rp(rel, "v1.0.0^{tree}")
+          and _rp(inst, "HEAD^") is None)
+    r = _ugc("update")
+    check("a fresh stamp with nothing newer: 'already on the newest', "
+          "nothing written",
+          r.returncode == 0 and "already on the newest" in r.stdout
+          and _rp(inst, "HEAD") == stamp and _rp(inst, "MERGE_HEAD") is None,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:300]))
+    _rel_cut(rel, "v1.1.0", {"engine-note.md": "engine change\n",
+                             "README.md": (rel / "README.md").read_text()
+                             + "\nrelease 1.1 line\n"})
+    _rel_cut(rel, "v1.2.0-rc1", {"rc-only.md": "pre-release\n"})
+    # Uncommitted task work: a dirty TRACKED file the release does not
+    # touch, and an untracked one under domains/ (AC2).
+    (inst / "domains/README.md").write_text(
+        (inst / "domains/README.md").read_text() + "local dirty line\n")
+    (inst / "domains/scratch.md").write_text("untracked task work\n")
+    r = _ugc("update")
+    eng = _rp(inst, "MERGE_HEAD")
+    # AC2 (D7). Mutations: --no-ff -> --ff (a fresh stamp's tip IS the
+    # base, so the merge fast-forwards: HEAD moves -> red); --no-commit
+    # -> --commit (HEAD moves, MERGE_HEAD absent -> red).
+    check("AC2: the update stops with the release merged and NOT committed "
+          "— even on a fresh stamp whose tip is the base",
+          r.returncode == 0 and _rp(inst, "HEAD") == stamp
+          and eng is not None and "engine-note.md" in _staged(inst),
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+    # AC1. Mutations: parent the engine commit on the source's commit
+    # instead of the base (-p) -> red; use the matched commit's tree
+    # instead of the target's -> red.
+    check("AC1: the engine commit is the release's exact tree, parented "
+          "on the base",
+          eng and _rp(inst, eng + "^{tree}") == _rp(rel, "v1.1.0^{tree}")
+          and _rp(inst, eng + "^") == stamp
+          and _rp(inst, eng + "^2") is None)
+    check("AC6: a pre-release tag is never chosen",
+          "v1.1.0" in r.stdout
+          and not (inst / "rc-only.md").exists(), r.stdout[-300:])
+    check("AC2: uncommitted task work rides through the merge untouched",
+          "local dirty line" in (inst / "domains/README.md").read_text()
+          and "domains/README.md" not in _staged(inst)
+          and (inst / "domains/scratch.md").is_file()
+          and "domains/scratch.md" not in _staged(inst))
+    check("AC8: the summary prints both the gc and the plain-git forms of "
+          "finish and abort",
+          all(s in r.stdout for s in ("gc update --finish", "git commit",
+                                      "gc update --abort",
+                                      "git merge --abort")), r.stdout[-400:])
+    r = _ugc("update")
+    check("AC8: while an update is pending, a plain `gc update` only "
+          "reports it — no fetch, no migrations",
+          r.returncode == 0 and "NOT committed" in r.stdout
+          and "migrations:" not in r.stdout
+          and _rp(inst, "MERGE_HEAD") == eng,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:200]))
+    # Task work STAGED during the review (critique pass 1, refute B1):
+    # --finish would commit it under the update, and --abort (`reset
+    # --merge`) would discard it. Mutation: drop _refuse_foreign_staged
+    # from either mode -> the staged file is committed / deleted -> red.
+    sh(inst, "git", "add", "domains/scratch.md")
+    r = _ugc("update", "--finish")
+    check("AC2: --finish refuses while task work outside the release is "
+          "staged, naming it",
+          r.returncode != 0 and "domains/scratch.md" in r.stderr
+          and "not part of the v1.1.0 update" in r.stderr
+          and _rp(inst, "HEAD") == stamp and _rp(inst, "MERGE_HEAD") == eng,
+          "rc=%s %s" % (r.returncode, r.stderr[:300]))
+    r = _ugc("update", "--abort")
+    check("AC2: ...and so does --abort, which would discard it",
+          r.returncode != 0 and "domains/scratch.md" in r.stderr
+          and (inst / "domains/scratch.md").is_file()
+          and _rp(inst, "MERGE_HEAD") == eng,
+          "rc=%s %s" % (r.returncode, r.stderr[:300]))
+    sh(inst, "git", "restore", "--staged", "domains/scratch.md")
+    # A staged submodule pointer is foreign work too, even where config
+    # hides submodules from `git diff` (review r2, C1). Mutation: drop
+    # --ignore-submodules=none from _staged_now -> the gitlink is invisible
+    # -> --finish commits it under the update -> red.
+    sh(inst, "git", "config", "diff.ignoreSubmodules", "all")
+    sh(inst, "git", "update-index", "--add", "--cacheinfo",
+       "160000,%s,kit" % stamp)
+    r = _ugc("update", "--finish")
+    check("C1: --finish refuses a staged submodule pointer even under "
+          "diff.ignoreSubmodules=all",
+          r.returncode != 0 and "kit" in r.stderr
+          and "not part of the v1.1.0 update" in r.stderr
+          and _rp(inst, "HEAD") == stamp and _rp(inst, "MERGE_HEAD") == eng,
+          "rc=%s %s" % (r.returncode, r.stderr[:300]))
+    sh(inst, "git", "rm", "-q", "--cached", "kit")
+    sh(inst, "git", "config", "--unset", "diff.ignoreSubmodules")
+    r = _ugc("update", "--abort", "--dry-run")
+    check("--dry-run with --abort is refused (nothing to preview)",
+          r.returncode != 0 and _rp(inst, "MERGE_HEAD") == eng, r.stderr[:200])
+    # Mutation: drop the refusal -> the finish commits and only previews
+    # its migrations -> HEAD moves -> red.
+    r = _ugc("update", "--finish", "--dry-run")
+    check("--dry-run with --finish is refused (the commit would be real)",
+          r.returncode != 0 and "cannot preview a finish" in r.stderr
+          and _rp(inst, "HEAD") == stamp, r.stderr[:200])
+    r = _ugc("update", "--abort")
+    check("AC8: --abort restores HEAD, index and tree; task work kept",
+          r.returncode == 0 and _rp(inst, "HEAD") == stamp
+          and _rp(inst, "MERGE_HEAD") is None
+          and not (inst / "engine-note.md").exists()
+          and "local dirty line" in (inst / "domains/README.md").read_text()
+          and (inst / "domains/scratch.md").is_file(),
+          "rc=%s %s" % (r.returncode, r.stderr[:300]))
+    r = _ugc("update", "--abort")
+    check("--abort with nothing pending refuses, naming why",
+          r.returncode != 0 and "no gc update is pending" in r.stderr,
+          r.stderr[:200])
+    _ugc("update")
+    eng = _rp(inst, "MERGE_HEAD")
+    r = _ugc("update", "--finish")
+    check("AC8: --finish commits the reviewed merge: two parents, the "
+          "engine commit second, release content in HEAD",
+          r.returncode == 0 and _rp(inst, "HEAD^1") == stamp
+          and _rp(inst, "HEAD^2") == eng
+          and sh(inst, "git", "cat-file", "-e",
+                 "HEAD:engine-note.md").returncode == 0
+          and _rp(inst, "MERGE_HEAD") is None,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:300]))
+    check("AC2: the finish committed none of the task work",
+          sh(inst, "git", "cat-file", "-e",
+             "HEAD:domains/scratch.md").returncode != 0
+          and "local dirty line" not in sh(
+              inst, "git", "show", "HEAD:domains/README.md").stdout
+          and "local dirty line" in (inst / "domains/README.md").read_text())
+    # AC3 (D5). Mutation: parent the engine commit on the release commit
+    # (`-p target`) -> every source commit becomes reachable -> red.
+    check("AC3: no commit of the release source is reachable from the "
+          "instance, and nothing of it is kept (no ref, no FETCH_HEAD)",
+          _no_source_commit_reachable(inst, rel)
+          and sh(inst, "git", "for-each-ref", "--format=%(refname)"
+                 ).stdout.split() == ["refs/heads/main"]
+          and not (inst / ".git/FETCH_HEAD").exists())
+    r = _ugc("update")
+    check("AC6: after the finish, 'already on the newest' (the base is now "
+          "the engine commit, found by tree)",
+          r.returncode == 0 and "already on the newest" in r.stdout
+          and "v1.1.0" in r.stdout and _rp(inst, "MERGE_HEAD") is None,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:300]))
+    # AC5 again, on an instance updated this way, and the plain-git
+    # finish (AC8): v1.2.0 carries a migration; `git commit` finishes,
+    # and the next `gc update` runs it.
+    _mig = "lib/migrations/0099_rel_probe.py"
+    _rel_cut(rel, "v1.2.0", {
+        _mig: 'DESCRIPTION = "probe"\n\n\ndef migrate(root, report):\n'
+              '    (root / "probe-ran.txt").write_text("ran\\n")\n'})
+    prev = _rp(inst, "HEAD")
+    r = _ugc("update")
+    eng2 = _rp(inst, "MERGE_HEAD")
+    # The base is the NEWEST matching ancestor: here the finish's merge
+    # commit itself, whose tree is v1.1.0's exactly (the task work was
+    # never committed) — an equal base to the engine commit below it.
+    check("AC5: an instance updated this way finds its base with no flag "
+          "(v1.1.0's tree, from its own history)",
+          r.returncode == 0 and eng2
+          and _rp(inst, eng2 + "^") in (prev, eng)
+          and _rp(inst, eng2 + "^^{tree}") == _rp(rel, "v1.1.0^{tree}")
+          and "v1.1.0 -> v1.2.0" in r.stdout,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+    check("AC8: migrations do not run while the update is pending",
+          not (inst / "probe-ran.txt").exists())
+    sh(inst, "git", "commit", "-q", "--no-edit", "--no-gpg-sign")
+    r = _ugc("update")
+    check("AC8: finished by plain `git commit`, the next `gc update` runs "
+          "the migrations it left pending",
+          r.returncode == 0 and (inst / "probe-ran.txt").is_file()
+          and _rp(inst, "HEAD^2") == eng2 and _rp(inst, "HEAD^1") == prev,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+    # AC6: majors. v2.0.0 is newer, but the installed major is 1.
+    _rel_cut(rel, "v1.3.0", {"one-three.md": "1.3\n"})
+    _rel_cut(rel, "v2.0.0", {"two.md": "2.0\n"})
+    r = _ugc("update")
+    check("AC6: a higher major is not installed without the flag — the "
+          "newest 1.x is, and the note names --major",
+          r.returncode == 0 and _rp(inst, "MERGE_HEAD") is not None
+          and _rp(inst, "MERGE_HEAD^{tree}") == _rp(rel, "v1.3.0^{tree}")
+          and "--major" in r.stdout,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+    _ugc("update", "--finish")
+    r = _ugc("update")
+    check("AC6: on the newest 1.x, a 2.x release is still not installed",
+          r.returncode == 0 and _rp(inst, "MERGE_HEAD") is None
+          and "already on the newest release in 1.x" in r.stdout,
+          "rc=%s %s" % (r.returncode, r.stdout[-300:]))
+    r = _ugc("update", "--major")
+    check("AC6: --major crosses, per invocation",
+          r.returncode == 0
+          and _rp(inst, "MERGE_HEAD^{tree}") == _rp(rel, "v2.0.0^{tree}"),
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+    _ugc("update", "--abort")
+
+    # Pending detection keys on a gc-made engine commit, never on
+    # MERGE_HEAD alone: an operator's own merge in progress is theirs.
+    # Mutation: drop the trailer test in _pending_update -> --finish
+    # commits the operator's merge -> HEAD moves -> red.
+    sh(inst, "git", "checkout", "-q", "-b", "side")
+    (inst / "side.md").write_text("side\n")
+    sh(inst, "git", "add", "side.md")
+    sh(inst, "git", "commit", "-q", "-m", "side", "--no-gpg-sign")
+    sh(inst, "git", "checkout", "-q", "main")
+    sh(inst, "git", "merge", "-q", "--no-ff", "--no-commit", "side")
+    head = _rp(inst, "HEAD")
+    r = _ugc("update", "--finish")
+    check("an operator's own merge in progress is not taken for a pending "
+          "update (--finish refuses, HEAD unmoved)",
+          r.returncode != 0 and "no gc update is pending" in r.stderr
+          and _rp(inst, "HEAD") == head, r.stderr[:300])
+    r = _ugc("update")
+    check("...and a plain `gc update` refuses over it before changing "
+          "anything", r.returncode != 0 and _rp(inst, "HEAD") == head
+          and _rp(inst, "MERGE_HEAD") == _rp(inst, "side"), r.stderr[:300])
+    sh(inst, "git", "merge", "--abort")
+
+    # AC2 refusals: before ANY write. Mutation: move either check below
+    # the merge -> MERGE_HEAD appears -> red.
+    _rel_cut(rel, "v1.3.1", {"CLAUDE.md": (rel / "CLAUDE.md").read_text()
+                             + "\nrelease 1.3.1 line\n"})
+    (inst / "domains/staged.md").write_text("staged\n")
+    sh(inst, "git", "add", "domains/staged.md")
+    r = _ugc("update")
+    check("AC2: staged changes refuse the update before anything is written",
+          r.returncode != 0 and "the index has staged changes" in r.stderr
+          and _rp(inst, "MERGE_HEAD") is None, r.stderr[:300])
+    sh(inst, "git", "rm", "-q", "--cached", "domains/staged.md")
+    # ...including a submodule pointer that config hides from `git diff`
+    # (review r2, C1). Mutation: drop --ignore-submodules=none from the
+    # pre-merge check -> the update starts -> MERGE_HEAD appears -> red.
+    sh(inst, "git", "config", "diff.ignoreSubmodules", "all")
+    sh(inst, "git", "update-index", "--add", "--cacheinfo",
+       "160000,%s,kit" % _rp(inst, "HEAD"))
+    r = _ugc("update")
+    check("C1: a staged submodule pointer refuses the update even under "
+          "diff.ignoreSubmodules=all",
+          r.returncode != 0 and "the index has staged changes" in r.stderr
+          and _rp(inst, "MERGE_HEAD") is None, r.stderr[:300])
+    if _rp(inst, "MERGE_HEAD"):
+        _ugc("update", "--abort")
+    sh(inst, "git", "rm", "-q", "--cached", "kit")
+    sh(inst, "git", "config", "--unset", "diff.ignoreSubmodules")
+    (inst / "CLAUDE.md").write_text((inst / "CLAUDE.md").read_text()
+                                    + "uncommitted edit\n")
+    r = _ugc("update")
+    check("AC2: an uncommitted edit on a path the release changes refuses, "
+          "naming the path, before anything is written",
+          r.returncode != 0 and "CLAUDE.md" in r.stderr
+          and "uncommitted changes sit on paths" in r.stderr
+          and _rp(inst, "MERGE_HEAD") is None
+          and "uncommitted edit" in (inst / "CLAUDE.md").read_text(),
+          r.stderr[:300])
+    sh(inst, "git", "checkout", "-q", "--", "CLAUDE.md")
+    # An IGNORED file at a path the release adds (critique pass 1, refute
+    # 3): git's merge overwrites it and an abort deletes it. Mutation:
+    # drop the `-o -i` listing from the dirty set -> no refusal -> red.
+    (rel / ".gc/shipped.txt").write_text("from the release\n")
+    sh(rel, "git", "add", "-f", ".gc/shipped.txt")
+    _rel_cut(rel, "v1.3.2", {})
+    (inst / ".gc/shipped.txt").write_text("MY PRIVATE NOTES\n")
+    r = _ugc("update")
+    check("AC2: an ignored file at a path the release adds refuses the "
+          "update, naming it",
+          r.returncode != 0 and ".gc/shipped.txt" in r.stderr
+          and (inst / ".gc/shipped.txt").read_text() == "MY PRIVATE NOTES\n"
+          and _rp(inst, "MERGE_HEAD") is None, r.stderr[:300])
+    (inst / ".gc/shipped.txt").unlink()
+    r = _ugc("update", "--dry-run")
+    check("--dry-run on an update says what it would install and writes "
+          "nothing",
+          r.returncode == 0 and "dry run: would install v1.3.2" in r.stdout
+          and _rp(inst, "MERGE_HEAD") is None,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:200]))
+
+    # A shipped migration that FAILS must not lock the update path: its
+    # fix arrives in a newer release (critique pass 1, simplify B1).
+    # Mutation: exit after a failed migration, as before -> the fix
+    # release is never merged -> red.
+    relm = _rel_new("migfail")
+    instm = _stamp(relm, "migfail")
+    _gm = lambda *a: sh(instm, sys.executable, str(instm / "bin/gc"), *a)
+    _mf = "lib/migrations/0098_fails.py"
+    _rel_cut(relm, "v1.1.0", {
+        _mf: 'DESCRIPTION = "fails"\n\n\ndef migrate(root, report):\n'
+             '    raise RuntimeError("broken migration")\n'})
+    _gm("update")
+    r = _gm("update", "--finish")
+    check("fixture: the v1.1.0 migration fails at the finish",
+          r.returncode != 0 and "FAILED" in r.stderr, r.stderr[-300:])
+    r = _gm("update")
+    check("a failed migration with nothing newer: retried, rc != 0, the "
+          "lookup said so", r.returncode != 0
+          and "looking for a newer release" in r.stdout
+          and _rp(instm, "MERGE_HEAD") is None,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[-200:]))
+    _rel_cut(relm, "v1.1.1", {
+        _mf: 'DESCRIPTION = "fixed"\n\n\ndef migrate(root, report):\n'
+             '    pass\n'})
+    r = _gm("update")
+    check("...and the release carrying its fix is merged for review",
+          _rp(instm, "MERGE_HEAD") is not None
+          and "v1.1.1" in r.stdout,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[-200:]))
+    r = _gm("update", "--finish")
+    check("...whose finish migrates the instance",
+          r.returncode == 0 and "0098" in r.stdout,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[-200:]))
+
+    # A nested instance (critique pass 1, refute 9): its root is not its
+    # repository's top, so no base can be found and a merge would land at
+    # the enclosing repo's root. Mutation: drop the toplevel check -> it
+    # refuses for another reason (no base) -> the message assert reds.
+    nest = tmp / "nest-outer"
+    nest.mkdir()
+    sh(nest, "git", "init", "-q", "-b", "main")
+    shutil.copytree(ENGINE, nest / "inst", ignore=shutil.ignore_patterns(
+        ".git", "tests", "__pycache__"))
+    (nest / "inst/.gc").mkdir(exist_ok=True)
+    (nest / "inst/.gc/settings.json").write_text(
+        json.dumps({"releaseSource": str(rel)}) + "\n")
+    sh(nest, "git", "add", "-A")
+    sh(nest, "git", "commit", "-q", "-m", "outer", "--no-gpg-sign")
+    r = sh(nest / "inst", sys.executable, str(nest / "inst/bin/gc"), "update")
+    check("a nested instance (not its repository's top) is refused",
+          r.returncode != 0 and "not the top of its own git repository"
+          in r.stderr, r.stderr[:300])
+
+    # AC4 — local changes survive one update.
+    rel4 = _rel_new("upd4")
+    inst4 = _stamp(rel4, "upd4")
+    _g4 = lambda *a: sh(inst4, sys.executable, str(inst4 / "bin/gc"), *a)
+    claude = (inst4 / "CLAUDE.md").read_text()
+    readme = (inst4 / "README.md").read_text()
+    (inst4 / "CLAUDE.md").write_text("local first line\n" + claude)
+    (inst4 / "README.md").write_text(readme + "local last line\n")
+    (inst4 / "docker/instance-own.Dockerfile").write_text("FROM scratch\n")
+    sh(inst4, "git", "add", "-A")
+    sh(inst4, "git", "commit", "-q", "-m", "local edits", "--no-gpg-sign")
+    _rel_cut(rel4, "v1.1.0", {"CLAUDE.md": claude + "release last line\n",
+                              "README.md": readme + "release last line\n",
+                              "LICENSE": None})
+    r = _g4("update")
+    conflicted = set(sh(inst4, "git", "diff", "--name-only",
+                        "--diff-filter=U").stdout.split())
+    check("AC4: a non-overlapping local edit to an engine file is kept "
+          "beside the release's",
+          (inst4 / "CLAUDE.md").read_text().startswith("local first line")
+          and "release last line" in (inst4 / "CLAUDE.md").read_text()
+          and "CLAUDE.md" not in conflicted)
+    check("AC4: an overlapping edit is a conflict left for the operator "
+          "(rc 1, named), nothing committed",
+          r.returncode == 1 and conflicted == {"README.md"}
+          and "README.md" in r.stdout and _rp(inst4, "MERGE_HEAD"),
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+    check("AC4: a file the instance added inside an engine directory is "
+          "kept; a file the release deleted is deleted",
+          (inst4 / "docker/instance-own.Dockerfile").is_file()
+          and not (inst4 / "LICENSE").exists())
+    r = _g4("update", "--finish")
+    check("--finish refuses while conflicts remain, naming them",
+          r.returncode != 0 and "README.md" in r.stderr
+          and _rp(inst4, "MERGE_HEAD") is not None, r.stderr[:300])
+    (inst4 / "README.md").write_text(readme + "local last line\n"
+                                     "release last line\n")
+    sh(inst4, "git", "add", "README.md")
+    r = _g4("update", "--finish")
+    check("...and finishes once they are resolved and staged",
+          r.returncode == 0 and _rp(inst4, "MERGE_HEAD") is None
+          and _rp(inst4, "HEAD^2") is not None, r.stderr[:300])
+
+    # AC7 — the bound-sessions question is asked before anything changes
+    # (backlog: gc-update-locks-out-its-own-unbinding). The release's
+    # migration ids are read from the release TREE against the applied
+    # mark (F2: the old three-dot diff needed shared history).
+    rel7 = _rel_new("lk")
+    lki = _stamp(rel7, "lk")
+    # A real task to bind: the sandbox's domain, committed on top of the
+    # stamp as an instance's own work would be.
+    shutil.copytree(root / "domains/testdom", lki / "domains/testdom")
     sh(lki, "git", "add", "-A")
-    sh(lki, "git", "commit", "-q", "-m", "downstream", "--no-gpg-sign")
-    (lku / "lk-engine.md").write_text("engine\n")
-    sh(lku, "git", "add", "-A")
-    sh(lku, "git", "commit", "-q", "-m", "engine, no migration",
-       "--no-gpg-sign")
-    sh(lki, "git", "remote", "add", "upstream", str(lku))
-    (lki / ".gc").mkdir(exist_ok=True)
+    sh(lki, "git", "commit", "-q", "-m", "domain work", "--no-gpg-sign")
+    _lkgc = lambda *a: sh(lki, sys.executable, str(lki / "bin/gc"), *a)
     (lki / ".gc/bindings.yaml").write_text(yaml.safe_dump(
         {"sess-lk": {"task": "TT-1-demo", "stage": "build"}}))
-    _lkgc = lambda *a: sh(lki, sys.executable, str(lki / "bin/gc"), *a)
+    _rel_cut(rel7, "v1.1.0", {"lk-engine.md": "engine\n"})
     r = _lkgc("update")
-    check("bound sessions do NOT block an update that lands no migration",
-          r.returncode == 0 and (lki / "lk-engine.md").is_file(),
+    check("AC7: bound sessions do NOT block an update that lands no "
+          "migration",
+          r.returncode == 0 and "lk-engine.md" in _staged(lki),
           "rc=%s %s" % (r.returncode, r.stderr[:300]))
+    _lkgc("update", "--finish")
     _lkp = "lib/migrations/0099_lock_probe.py"
-    (lku / _lkp).write_text(
-        'DESCRIPTION = "probe"\n\n\ndef migrate(root, report):\n    pass\n')
-    sh(lku, "git", "add", "-A")
-    sh(lku, "git", "commit", "-q", "-m", "engine, with migration",
-       "--no-gpg-sign")
+    _rel_cut(rel7, "v1.2.0", {
+        _lkp: 'DESCRIPTION = "probe"\n\n\ndef migrate(root, report):\n'
+              '    pass\n'})
+    head = _rp(lki, "HEAD")
     r = _lkgc("update")
-    check("...but one that lands a migration refuses BEFORE merging, "
-          "naming the session and the keystroke that clears it",
+    # Mutation: move the AC7 check below the merge -> the probe is staged
+    # and MERGE_HEAD exists -> red.
+    check("AC7: ...one that lands a migration refuses BEFORE changing "
+          "anything, naming the session and the keystroke that clears it",
           r.returncode != 0 and "sess-lk" in r.stderr
           and "gc bind TT-1-demo build --force" in r.stderr
-          and not (lki / _lkp).exists()
-          and sh(lki, "git", "rev-parse", "--verify", "-q",
-                 "MERGE_HEAD").returncode != 0,
+          and not (lki / _lkp).exists() and _rp(lki, "MERGE_HEAD") is None
+          and _rp(lki, "HEAD") == head,
           "rc=%s %s" % (r.returncode, r.stderr[:400]))
     r = _lkgc("bind", "TT-1-demo", "build", "--force")
     check("...that keystroke still works (the tree is still migrated)",
           r.returncode == 0, r.stderr[:300])
     r = _lkgc("update")
     check("...and the update goes through once the binding is cleared",
-          r.returncode == 0 and (lki / _lkp).is_file(),
+          r.returncode == 0 and (lki / _lkp).is_file()
+          and _rp(lki, "MERGE_HEAD") is not None,
           "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:300]))
-    # A tree that is ALREADY unmigrated names the by-hand exit: the guard
-    # refuses `gc bind --force` there, so naming it repeats the old lie.
+    # A binding made while the update is pending (by hand: the guard
+    # refuses `gc bind`/`launch` on the pending tree, whose lib/ is the
+    # release's): --finish asks again, and names the by-hand exit.
+    # Mutation: drop the --finish check -> the commit lands and migrate
+    # refuses on an unmigrated tree -> HEAD moves -> red.
     (lki / ".gc/bindings.yaml").write_text(yaml.safe_dump(
         {"sess-lk2": {"task": "TT-1-demo", "stage": "build"}}))
-    (lki / ".gc/migrations.yaml").unlink()
-    r = _lkgc("update")
-    check("an already-unmigrated tree with bindings names .gc/bindings.yaml, "
-          "never the keystroke the guard would refuse",
+    head = _rp(lki, "HEAD")
+    r = _lkgc("update", "--finish")
+    check("AC7: --finish re-asks before committing, naming "
+          ".gc/bindings.yaml (the guard refuses `gc bind` on a pending "
+          "tree)",
           r.returncode != 0 and "sess-lk2" in r.stderr
           and ".gc/bindings.yaml" in r.stderr
-          and "gc bind TT-1-demo build --force" not in r.stderr,
+          and "gc bind TT-1-demo build --force" not in r.stderr
+          and _rp(lki, "HEAD") == head and _rp(lki, "MERGE_HEAD"),
           "rc=%s %s" % (r.returncode, r.stderr[:400]))
+    (lki / ".gc/bindings.yaml").write_text("{}\n")
+    r = _lkgc("update", "--finish")
+    check("...and finishes, migrating, once it is cleared",
+          r.returncode == 0 and "0099" in r.stdout
+          and _rp(lki, "MERGE_HEAD") is None,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+
+    # The update's merge and commits under the full hostile config (the
+    # F63/F66-F69 family, carried to the new call path). The instance
+    # branch is NOT `main`: the mergeoptions blank is built from the
+    # CURRENT branch (the old table entry blanked `main` only, a residual
+    # the old comment declared — F69). Each mutation is named at its pin.
+    relh = _rel_new("hostile")
+    insth = _stamp(relh, "hostile", branch="trunk")
+    (insth / "local-note.md").write_text("downstream local work\n")
+    sh(insth, "git", "add", "-A")
+    sh(insth, "git", "commit", "-q", "-m", "downstream", "--no-gpg-sign")
+    _rel_cut(relh, "v1.1.0", {"engine-note.md": "engine change\n"})
+    for k, v in (
+            # F63: signing with a broken key. Mutation: drop --no-gpg-sign
+            # from the merge or the finish's commit -> rc!=0 -> red.
+            ("commit.gpgsign", "true"),
+            ("user.signingkey", "DEADBEEFDEADBEEF"),
+            ("gpg.program", "/nonexistent-gc5-gpg"),
+            # F66: drop --no-verify-signatures -> refused -> red.
+            ("merge.verifySignatures", "true"),
+            # F67: merge.ff=only refuses a --no-ff merge unless --no-ff is
+            # on the command line, which outranks it.
+            ("merge.ff", "only"),
+            # F68: pull.twohead=ours -> a merge with none of the engine.
+            # Mutation: drop --strategy=ort -> engine-note.md not staged.
+            ("pull.twohead", "ours"),
+            # F69: the accumulating `-s ours` in mergeoptions. Mutation:
+            # blank `branch.main.mergeoptions` (the old, static spelling)
+            # instead of the current branch's -> the ours forge -> red.
+            ("branch.trunk.mergeoptions", "--squash --commit -s ours"),
+            # autostash would stash and reapply dirty work around the
+            # merge; rerere would silently stage a recorded resolution.
+            ("merge.autoStash", "true"),
+            ("rerere.enabled", "true"),
+            ("rerere.autoUpdate", "true")):
+        sh(insth, "git", "config", k, v)
+    # Every hook git has, each logging its name (and, for
+    # reference-transaction, its state and the transaction it was given).
+    # The rule (lib/gclib.py, the table's rationale; build r2 item 1):
+    # hooks are silenced where a hook could change what gets COMMITTED or
+    # silently change an outcome; elsewhere they run. The one exemption
+    # an update reaches before its finish is the release fetch: on newer
+    # git it runs reference-transaction over an EMPTY transaction (git
+    # 2.56.1 does, 2.39.5 does not — F24); it moves no ref, and a hostile
+    # hook there can only abort the fetch, loudly, before every refusal.
+    # So the checks allow exactly that line and nothing else. Each check
+    # clears the log first, so one firing cannot mask the next (F21).
+    updhooks = tmp / "gc5-upd-hooks"
+    updhooks.mkdir()
+    updlog = tmp / "gc5-upd-hooks.log"
+    for hname in ("applypatch-msg", "pre-applypatch", "post-applypatch",
+                  "pre-commit", "pre-merge-commit", "prepare-commit-msg",
+                  "commit-msg", "post-commit", "pre-rebase",
+                  "post-checkout", "post-merge", "pre-push",
+                  "reference-transaction", "pre-auto-gc", "post-rewrite",
+                  "post-index-change"):
+        hp = updhooks / hname
+        hp.write_text(
+            "#!/bin/sh\nprintf '%%s %%s [%%s]\\n' %s \"$1\" \"%s\" >> '%s'\n"
+            "exit 0\n" % (hname, "$(cat)" if hname == "reference-transaction"
+                          else "", updlog))
+        os.chmod(hp, 0o755)
+    # The same events again as CONFIG-DEFINED hooks (git >= 2.54:
+    # `hook.<name>.command` + `.event`), which `core.hooksPath=/dev/null`
+    # does not reach (F28) — env-injected like the hooksPath. They log
+    # with a `cfg:` prefix. On git < 2.54 they never run, so this leg
+    # proves the pin only on a newer git (hosted CI's 2.56.1): a
+    # knowingly-unasserted site on the container's 2.39.5.
+    cfghook = tmp / "gc5-upd-cfghook.sh"
+    cfghook.write_text(
+        "#!/bin/sh\nev=\"$1\"; shift\nin=''\n"
+        "[ \"$ev\" = reference-transaction ] && in=$(cat)\n"
+        "printf 'cfg:%%s %%s [%%s]\\n' \"$ev\" \"$1\" \"$in\" >> '%s'\n"
+        "exit 0\n" % updlog)
+    os.chmod(cfghook, 0o755)
+    _cfg = [("core.hooksPath", str(updhooks))]
+    for hname in sorted(p.name for p in updhooks.iterdir()):
+        _cfg += [("hook.gcprobe-%s.command" % hname,
+                  "%s %s" % (cfghook, hname)),
+                 ("hook.gcprobe-%s.event" % hname, hname)]
+    hostile_env = {"GIT_CONFIG_COUNT": str(len(_cfg))}
+    for _i, (_k, _v) in enumerate(_cfg):
+        hostile_env["GIT_CONFIG_KEY_%d" % _i] = _k
+        hostile_env["GIT_CONFIG_VALUE_%d" % _i] = _v
+
+    def _hooks_fired():
+        """The logged hook runs the exemption above does not cover, and
+        clears the log for the next check."""
+        lines = updlog.read_text().splitlines() if updlog.exists() else []
+        updlog.unlink(missing_ok=True)
+        return [ln for ln in lines
+                if not (ln.split("cfg:", 1)[-1].startswith(
+                    "reference-transaction ") and ln.endswith(" []"))]
+
+    _hooks_fired()
+    headh = _rp(insth, "HEAD")
+    r = sh(insth, sys.executable, str(insth / "bin/gc"), "update",
+           env=hostile_env)
+    fired = _hooks_fired()
+    # Mutation: drop the merge's -c core.hooksPath=/dev/null (in the
+    # table's merge entry) -> its ref writes run the hook -> red.
+    check("gc update's merge survives the full hostile config "
+          "(F63/F66-F69, on a branch not named main): engine staged, "
+          "nothing committed, no hook fires but the fetch's empty "
+          "reference-transaction",
+          r.returncode == 0 and _rp(insth, "HEAD") == headh
+          and _rp(insth, "MERGE_HEAD") is not None
+          and "engine-note.md" in _staged(insth) and not fired,
+          "rc=%s fired=%s out=%s err=%s" % (r.returncode, fired,
+                                            r.stdout[-200:], r.stderr[:300]))
+    r = sh(insth, sys.executable, str(insth / "bin/gc"), "update",
+           "--finish", env=hostile_env)
+    fired = _hooks_fired()
+    # Mutation: drop the commit entry's hooksPath pin -> the finish's
+    # commit runs pre-commit/commit-msg/post-commit -> red. Mutation:
+    # drop HOOKS_OFF's `hook.<event>.enabled=false` pairs -> the cfg:
+    # hooks run -> red on git >= 2.54 only (green on 2.39.5).
+    check("...and its --finish commits a real merge, engine IN HEAD, no "
+          "hook fires",
+          r.returncode == 0 and _rp(insth, "HEAD^2") is not None
+          and sh(insth, "git", "cat-file", "-e",
+                 "HEAD:engine-note.md").returncode == 0
+          and _rp(insth, "MERGE_HEAD") is None and not fired,
+          "rc=%s fired=%s out=%s err=%s" % (r.returncode, fired,
+                                            r.stdout[-200:], r.stderr[:300]))
+
+    # AC5's fallback: an instance whose tree matches no release commit.
+    relb = _rel_new("base")
+    instb = _stamp(relb, "base")
+    _gb = lambda *a: sh(instb, sys.executable, str(instb / "bin/gc"), *a)
+    # Rewrite the stamp as ONE commit whose tree matches nothing: an
+    # engine file edited before the first commit.
+    (instb / "CLAUDE.md").write_text((instb / "CLAUDE.md").read_text()
+                                     + "edited before any commit\n")
+    sh(instb, "git", "add", "-A")
+    sh(instb, "git", "commit", "-q", "--amend", "-m", "Initial commit",
+       "--no-gpg-sign")
+    _rel_cut(relb, "v1.1.0", {"engine-note.md": "engine change\n"})
+    headb = _rp(instb, "HEAD")
+    r = _gb("update")
+    check("AC5: no base found -> refuses, changes nothing, names --base "
+          "and says 'when unsure, older'",
+          r.returncode != 0 and "--base" in r.stderr and "OLDER" in r.stderr
+          and _rp(instb, "HEAD") == headb
+          and _rp(instb, "MERGE_HEAD") is None, r.stderr[:400])
+    r = _gb("update", "--base", "v9.9.9")
+    check("--base names only a real release tag",
+          r.returncode != 0 and "v1.0.0" in r.stderr
+          and _rp(instb, "HEAD") == headb, r.stderr[:300])
+    # Every refusal comes before the link commit (witness, build r1).
+    # Mutation: create the link before the AC2 checks -> HEAD moves -> red.
+    (instb / "domains/staged.md").write_text("staged\n")
+    sh(instb, "git", "add", "domains/staged.md")
+    r = _gb("update", "--base", "v1.0.0")
+    check("--base: a refusal fires BEFORE the link commit (HEAD unmoved)",
+          r.returncode != 0 and "the index has staged changes" in r.stderr
+          and _rp(instb, "HEAD") == headb, r.stderr[:300])
+    sh(instb, "git", "rm", "-q", "--cached", "domains/staged.md")
+    (instb / "engine-note.md").write_text("untracked, where the release "
+                                          "adds a file\n")
+    r = _gb("update", "--base", "v1.0.0")
+    # Mutation: move the overlap check below the link commit -> red.
+    check("--base: the dirty-overlap refusal also fires BEFORE the link "
+          "commit", r.returncode != 0
+          and "uncommitted changes sit on paths" in r.stderr
+          and _rp(instb, "HEAD") == headb, r.stderr[:300])
+    (instb / "engine-note.md").unlink()
+    r = _gb("update", "--base", "v1.0.0")
+    r = _gb("update", "--abort")
+    # Critique pass 1, refute B2: an abort left the link, and a too-new
+    # stated base then stuck. Mutation: drop the link reset in
+    # _update_abort -> HEAD stays on the link -> red.
+    check("--abort after --base removes the link commit too, so a base "
+          "can be stated again",
+          r.returncode == 0 and _rp(instb, "HEAD") == headb
+          and "link commit is removed" in r.stdout
+          and _rp(instb, "MERGE_HEAD") is None,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:200]))
+    # The link's update-ref fires reference-transaction (F18): pinned.
+    # Mutation: drop its -c core.hooksPath=/dev/null -> the hook fires.
+    _hooks_fired()
+    r = sh(instb, sys.executable, str(instb / "bin/gc"), "update", "--base",
+           "v1.0.0", env=hostile_env)
+    fired = _hooks_fired()
+    check("--base under an env-injected hooksPath: no hook fires but the "
+          "fetch's empty reference-transaction",
+          r.returncode == 0 and not fired,
+          "rc=%s fired=%s %s" % (r.returncode, fired, r.stderr[:300]))
+    link = _rp(instb, "HEAD")
+    p = _rp(instb, "HEAD^2")
+    check("AC5: --base adds one link commit: the branch's own tree, second "
+          "parent a parentless LOCAL commit of the named release's tree",
+          r.returncode == 0 and link != headb
+          and _rp(instb, "HEAD^1") == headb
+          and _rp(instb, "HEAD^{tree}") == _rp(instb, headb + "^{tree}")
+          and p and _rp(instb, p + "^") is None
+          and _rp(instb, p + "^{tree}") == _rp(relb, "v1.0.0^{tree}")
+          and p != _rp(relb, "v1.0.0^{commit}")
+          and _rp(instb, "MERGE_HEAD^") == p
+          # the plain-git abort form names the link (witness, build r1)
+          and "git reset --keep HEAD^" in r.stdout,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+    # With the merge's record gone, --abort refuses and names the plain-git
+    # form — on the --base path including the link reset (critique-refute
+    # 4). Mutation: drop the link hint -> red.
+    _brec = Path(sh(instb, "git", "rev-parse", "--git-path",
+                    "gc-update-staged").stdout.strip())
+    _brec = _brec if _brec.is_absolute() else instb / _brec
+    _bsaved = _brec.read_bytes()
+    _brec.unlink()
+    r = _gb("update", "--abort")
+    check("--abort of a --base update with the record gone names "
+          "`git merge --abort` AND the link reset",
+          r.returncode != 0 and "its record" in r.stderr
+          and "git reset --keep HEAD^" in r.stderr, r.stderr[:300])
+    _brec.write_bytes(_bsaved)
+    _gb("update", "--finish")
+    check("AC3 on the --base path too: no source commit reachable",
+          _no_source_commit_reachable(instb, relb))
+    r = _gb("update", "--base", "v1.0.0")
+    check("--base refuses once a base is found", r.returncode != 0
+          and "--base is for" in r.stderr, r.stderr[:300])
+    r = _gb("update")
+    check("...and the base is found unaided from then on",
+          r.returncode == 0 and "already on the newest" in r.stdout,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:300]))
+
+    # AC5, gc-prole's shape (D1): two roots — its own, and a PUBLIC commit
+    # merged in long ago — and that public commit precedes every tag.
+    relp = tmp / "prole-rel"
+    shutil.copytree(ENGINE, relp, ignore=shutil.ignore_patterns(
+        ".git", "tests", "__pycache__"))
+    sh(relp, "git", "init", "-q", "-b", "main")
+    sh(relp, "git", "add", "-A")
+    sh(relp, "git", "commit", "-q", "-m", "public r0", "--no-gpg-sign")
+    pub0 = _rp(relp, "HEAD")
+    instp = tmp / "prole-inst"
+    instp.mkdir()
+    sh(instp, "git", "init", "-q", "-b", "main")
+    (instp / "private.md").write_text("mine\n")
+    sh(instp, "git", "add", "-A")
+    sh(instp, "git", "commit", "-q", "-m", "own root", "--no-gpg-sign")
+    sh(instp, "git", "fetch", "-q", str(relp), "main")
+    sh(instp, "git", "merge", "-q", "--allow-unrelated-histories",
+       "--no-gpg-sign", "-m", "merge public", "FETCH_HEAD")
+    (instp / ".git/FETCH_HEAD").unlink()
+    (instp / ".gc").mkdir(exist_ok=True)
+    (instp / ".gc/settings.json").write_text(
+        json.dumps({"releaseSource": str(relp)}) + "\n")
+    sh(instp, sys.executable, str(instp / "bin/gc"), "status", "--all")
+    (instp / "domains/work.md").write_text("task work\n")
+    sh(instp, "git", "add", "-A")
+    sh(instp, "git", "commit", "-q", "-m", "task work", "--no-gpg-sign")
+    _rel_cut(relp, "v1.0.0", {"engine-note.md": "first release\n"})
+    r = sh(instp, sys.executable, str(instp / "bin/gc"), "update")
+    check("AC5: gc-prole's shape (two roots, a public ancestor before every "
+          "tag) finds its base with no flag: 'no tagged release' -> v1.0.0",
+          r.returncode == 0 and "no tagged release -> v1.0.0" in r.stdout
+          and _rp(instp, "MERGE_HEAD^") == pub0,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+
+    # The release source: a setting, read loudly.
+    r = sh(instp, sys.executable, "-c",
+           "import sys; sys.path.insert(0, 'lib'); import gclib; "
+           "print(gclib.release_source('/nonexistent-root'))")
+    check("releaseSource unset -> the public template, by https URL",
+          r.stdout.strip() == "https://github.com/proletesseract/"
+          "ground-control.git", r.stdout + r.stderr)
+    sh(instp, sys.executable, str(instp / "bin/gc"), "update", "--abort")
+    (instp / ".gc/settings.json").write_text('{"releaseSource": 7}\n')
+    r = sh(instp, sys.executable, str(instp / "bin/gc"), "update")
+    check("a non-string releaseSource refuses, naming the key",
+          r.returncode != 0 and "releaseSource" in r.stderr, r.stderr[:300])
+    (instp / ".gc/settings.json").write_text(
+        '{"releaseSource": "--upload-pack=false"}\n')
+    r = sh(instp, sys.executable, str(instp / "bin/gc"), "update")
+    # Mutation: drop the leading-dash test in release_source -> ls-remote
+    # fails instead, with a different message -> red.
+    check("a releaseSource that would read as an option is refused",
+          r.returncode != 0 and "must be a git URL or path" in r.stderr,
+          r.stderr[:300])
+    (instp / ".gc/settings.json").write_text(
+        json.dumps({"releaseSource": str(tmp / "no-such-source")}) + "\n")
+    r = sh(instp, sys.executable, str(instp / "bin/gc"), "update")
+    check("an unreachable source refuses, naming it, changing nothing",
+          r.returncode != 0 and "cannot list release tags" in r.stderr
+          and "no-such-source" in r.stderr
+          and _rp(instp, "MERGE_HEAD") is None, r.stderr[:300])
+
+    # ---- build r2: the review r1 rework items, one fixture each ----
+
+    # Item 2 (F22, D15): a release that renames a directory the instance
+    # added a file to. git's directory-rename detection moves that file
+    # with it, staging paths OUTSIDE the release's own change set; gc's
+    # --finish and --abort subtract what the merge STAGED. Mutation: make
+    # _refuse_foreign_staged subtract base->engine again (the r1 set) ->
+    # both modes refuse kit/mine.md, toolkit/mine.md -> red.
+    relr = _rel_new("dirren")
+    _rel_cut(relr, "v1.0.1", {"kit/a.md": "a\n", "kit/b.md": "b\n"})
+    instr = _stamp(relr, "dirren", tag="v1.0.1")
+    _gr = lambda *a: sh(instr, sys.executable, str(instr / "bin/gc"), *a)
+    (instr / "kit/mine.md").write_text("instance's own file\n")
+    sh(instr, "git", "add", "kit/mine.md")
+    sh(instr, "git", "commit", "-q", "-m", "mine", "--no-gpg-sign")
+    headr = _rp(instr, "HEAD")
+    sh(relr, "git", "mv", "kit", "toolkit")
+    _rel_cut(relr, "v1.1.0", {})
+    rec = Path(sh(instr, "git", "rev-parse", "--git-path",
+                  "gc-update-staged").stdout.strip())
+    rec = rec if rec.is_absolute() else instr / rec
+    _gr("update")
+    r = _gr("update", "--abort")
+    # Mutation: drop the record's unlink in _update_abort -> red.
+    check("item 2: after a directory-rename merge, gc update --abort "
+          "restores (HEAD, tree, the instance's kit/mine.md), spending the "
+          "record",
+          r.returncode == 0 and _rp(instr, "HEAD") == headr
+          and _rp(instr, "MERGE_HEAD") is None
+          and (instr / "kit/mine.md").is_file()
+          and not (instr / "toolkit").exists() and not rec.exists(),
+          "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:300]))
+    _gr("update")
+    sh(instr, "git", "add", "-A")
+    r = _gr("update", "--finish")
+    # Mutation: drop the record's unlink in _update_finish -> red.
+    check("item 2: ...and --finish commits once the operator resolves the "
+          "move (toolkit/mine.md in HEAD), spending the record",
+          r.returncode == 0 and _rp(instr, "HEAD^2") is not None
+          and sh(instr, "git", "cat-file", "-e",
+                 "HEAD:toolkit/mine.md").returncode == 0
+          and _rp(instr, "MERGE_HEAD") is None and not rec.exists(),
+          "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:300]))
+    # The record is the only source of the set: without it gc will not
+    # guess. Mutation: fall back to any set when the record is missing ->
+    # the finish goes ahead -> red.
+    _rel_cut(relr, "v1.2.0", {"toolkit/c.md": "c\n"})
+    _gr("update")
+    rec.unlink()
+    headr = _rp(instr, "HEAD")
+    r = _gr("update", "--finish")
+    check("item 2: with the merge's record gone, --finish refuses and names "
+          "the plain-git form",
+          r.returncode != 0 and "its record" in r.stderr
+          and "`git commit`, then `gc update`" in r.stderr
+          and _rp(instr, "HEAD") == headr, r.stderr[:300])
+    sh(instr, "git", "merge", "--abort")
+    # A record left by a plain-`git commit` finish belongs to THAT update.
+    # If the next update cannot write its own (read-only here), the stale
+    # one must not be read as its set. Mutation: drop the engine-sha key
+    # check -> the stale names are subtracted, and the refusal is the
+    # foreign-paths one instead -> red.
+    _gr("update")
+    sh(instr, "git", "commit", "-q", "--no-edit", "--no-gpg-sign")
+    _rel_cut(relr, "v1.3.0", {"toolkit/d.md": "d\n"})
+    os.chmod(rec, 0o444)
+    r = _gr("update")
+    noted = "could not record what the merge staged" in r.stdout
+    r = _gr("update", "--finish")
+    check("item 2: a stale record (another update's) is refused, not read",
+          noted and r.returncode != 0 and "belongs to another update" in
+          r.stderr and _rp(instr, "MERGE_HEAD") is not None, r.stderr[:300])
+    sh(instr, "git", "merge", "--abort")
+    os.chmod(rec, 0o644)
+    rec.unlink()
+    # An UNMERGED path the update did not stage — a stash applied during
+    # the review — is the operator's: --finish names it as foreign (the
+    # remedy `git restore --staged` works on it, probed), not as one of
+    # the update's conflicts. Mutation: run the conflicts check before the
+    # foreign check -> "still has conflicts" -> red.
+    (instr / "domains/notes.md").write_text("one\n")
+    sh(instr, "git", "add", "domains/notes.md")
+    sh(instr, "git", "commit", "-q", "-m", "notes", "--no-gpg-sign")
+    (instr / "domains/notes.md").write_text("stashed\n")
+    sh(instr, "git", "stash", "-q")
+    (instr / "domains/notes.md").write_text("two\n")
+    sh(instr, "git", "commit", "-q", "-am", "notes 2", "--no-gpg-sign")
+    _gr("update")
+    sh(instr, "git", "stash", "apply")
+    r = _gr("update", "--finish")
+    check("item 2: an unmerged path the update did not stage is refused as "
+          "foreign, not as the update's conflict",
+          r.returncode != 0 and "not part of the v1.3.0 update" in r.stderr
+          and "domains/notes.md" in r.stderr
+          and "still has conflicts" not in r.stderr, r.stderr[:300])
+    sh(instr, "git", "merge", "--abort")
+
+    # Item 3 (F23, D14): the base is the match whose RELEASE commit is
+    # latest by the release history's ancestry. An instance with task work
+    # finishes v1.1.0, then merges, as the SECOND parent, a side commit
+    # carrying the stamp's tree; topological order reaches that side
+    # commit first. Mutation: take the first match again (drop the
+    # --independent selection) -> "v1.0.0 -> v1.1.0" is offered -> red.
+    relt = _rel_new("topo")
+    instt = _stamp(relt, "topo")
+    _gt = lambda *a: sh(instt, sys.executable, str(instt / "bin/gc"), *a)
+    stampt = _rp(instt, "HEAD")
+    (instt / "domains/work.md").write_text("task work\n")
+    sh(instt, "git", "add", "domains/work.md")
+    sh(instt, "git", "commit", "-q", "-m", "task work", "--no-gpg-sign")
+    _rel_cut(relt, "v1.1.0", {"engine-note.md": "engine change\n"})
+    _gt("update")
+    # D15's sibling (critique-statespace 3): paths the merge staged and
+    # the operator then UNSTAGED. Mutation: drop the tree/index agreement
+    # check in _update_finish -> the finish commits a merge with none of
+    # the release, and v1.1.0 counts as installed -> red.
+    sh(instt, "git", "restore", "--staged", ".")
+    headt = _rp(instt, "HEAD")
+    r = _gt("update", "--finish")
+    check("--finish refuses when paths the update staged were unstaged "
+          "since, naming them and both remedies",
+          r.returncode != 0 and "engine-note.md" in r.stderr
+          and "differ between the tree and the index" in r.stderr
+          and "git add <file>" in r.stderr
+          and _rp(instt, "HEAD") == headt, r.stderr[:300])
+    sh(instt, "git", "add", "-A")
+    _gt("update", "--finish")
+    side = sh(instt, "git", "commit-tree", "--no-gpg-sign",
+              stampt + "^{tree}", "-p", stampt, "-m",
+              "side").stdout.strip()
+    sh(instt, "git", "merge", "-q", "--no-ff", "--no-gpg-sign", "-m",
+       "merge side", side)
+    r = _gt("update")
+    check("item 3: a merged side branch carrying an older release's tree "
+          "does not become the base: 'already on the newest (v1.1.0)'",
+          r.returncode == 0 and "already on the newest" in r.stdout
+          and "(v1.1.0)" in r.stdout and _rp(instt, "HEAD^2") == side
+          and _rp(instt, "MERGE_HEAD") is None,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+
+    # Item 3's tie-break: matched release commits on SEPARATE lines. A
+    # 1.x instance installs v1.0.1 from release/1.x (cut from v1.0.0),
+    # then crosses to v2.0.0 on main, which never took that fix: neither
+    # matched release commit contains the other. The instance's newest
+    # matching commit wins — the line it last installed from. Mutation:
+    # take the LAST tip match instead of the first -> v1.0.1 is read as
+    # installed -> "already on the newest release in 1.x (v1.0.1)" -> red.
+    rell = _rel_new("lines")
+    instl = _stamp(rell, "lines")
+    _gl = lambda *a: sh(instl, sys.executable, str(instl / "bin/gc"), *a)
+    sh(rell, "git", "checkout", "-q", "-b", "release/1.x", "v1.0.0")
+    _rel_cut(rell, "v1.0.1", {"fix-1x.md": "a 1.x fix\n"})
+    sh(rell, "git", "checkout", "-q", "main")
+    _gl("update")
+    _gl("update", "--finish")
+    _rel_cut(rell, "v2.0.0", {"two.md": "2.0\n"})
+    _gl("update", "--major")
+    _gl("update", "--finish")
+    r = _gl("update", "--major")
+    check("fixture: v1.0.1 and v2.0.0 sit on separate lines",
+          sh(rell, "git", "merge-base", "--is-ancestor", "v1.0.1",
+             "v2.0.0").returncode == 1)
+    check("item 3: with matches on separate lines, the line the instance "
+          "last installed from wins: 'already on the newest (v2.0.0)'",
+          r.returncode == 0 and "already on the newest" in r.stdout
+          and "(v2.0.0)" in r.stdout and _rp(instl, "MERGE_HEAD") is None,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+
+    # Item 4 (C3, C4): everything the merge can overwrite or delete is in
+    # the refusal set — at a changed path, or a parent or child of one —
+    # and each refusal is gc's OWN message, before any write. One release
+    # carries all three shapes; each leg plants one, alone.
+    reld = _rel_new("dirty2")
+    instd = _stamp(reld, "dirty2")
+    _gd = lambda *a: sh(instd, sys.executable, str(instd / "bin/gc"), *a)
+    (reld / ".gc").mkdir(exist_ok=True)
+    (reld / ".gc/notes").write_text("a release FILE where the instance "
+                                    "has an ignored directory\n")
+    (reld / ".gc/cache").mkdir()
+    (reld / ".gc/cache/x.md").write_text("a release DIRECTORY where the "
+                                         "instance has an ignored file\n")
+    (reld / ".gc/nested").mkdir()
+    (reld / ".gc/nested/x.md").write_text("a release file inside a "
+                                          "directory where the instance "
+                                          "keeps an ignored nested repo\n")
+    sh(reld, "git", "add", "-f", ".gc/notes", ".gc/cache/x.md",
+       ".gc/nested/x.md")
+    _rel_cut(reld, "v1.1.0", {"CLAUDE.md": (reld / "CLAUDE.md").read_text()
+                              + "\nrelease 1.1 line\n"})
+    # Mutation: drop the "a changed path is an ancestor of d" leg -> git's
+    # merge deletes .gc/notes/private.md silently -> red.
+    (instd / ".gc/notes").mkdir()
+    (instd / ".gc/notes/private.md").write_text("MY NOTES\n")
+    r = _gd("update")
+    check("item 4: an ignored DIRECTORY where the release adds a file "
+          "refuses, in gc's words, data intact",
+          r.returncode != 0 and ".gc/notes/private.md (ignored)" in r.stderr
+          and "parent or child paths" in r.stderr
+          and (instd / ".gc/notes/private.md").read_text() == "MY NOTES\n"
+          and _rp(instd, "MERGE_HEAD") is None, r.stderr[:400])
+    shutil.rmtree(instd / ".gc/notes")
+    # Mutation: drop the "d is a parent of a changed path" leg -> red.
+    (instd / ".gc/cache").write_text("MY CACHE\n")
+    r = _gd("update")
+    check("item 4: an ignored FILE where the release adds a directory "
+          "refuses, in gc's words, data intact",
+          r.returncode != 0 and ".gc/cache (ignored)" in r.stderr
+          and (instd / ".gc/cache").read_text() == "MY CACHE\n"
+          and _rp(instd, "MERGE_HEAD") is None, r.stderr[:400])
+    (instd / ".gc/cache").unlink()
+    # Mutation: drop the `ls-files -v` assume-unchanged leg -> the merge
+    # overwrites the hidden edit and gc says nothing -> red.
+    sh(instd, "git", "update-index", "--assume-unchanged", "CLAUDE.md")
+    (instd / "CLAUDE.md").write_text((instd / "CLAUDE.md").read_text()
+                                     + "hidden edit\n")
+    r = _gd("update")
+    check("item 4: an assume-unchanged edit on a path the release changes "
+          "refuses, in gc's words, naming the way to show it to git",
+          r.returncode != 0 and "CLAUDE.md (assume-unchanged)" in r.stderr
+          and "--no-assume-unchanged" in r.stderr
+          and "hidden edit" in (instd / "CLAUDE.md").read_text()
+          and _rp(instd, "MERGE_HEAD") is None, r.stderr[:400])
+    sh(instd, "git", "update-index", "--no-assume-unchanged", "CLAUDE.md")
+    sh(instd, "git", "checkout", "-q", "--", "CLAUDE.md")
+    # ...and an assume-unchanged edit on a path the release does NOT
+    # touch: a merge git refuses part-way resets the tree and loses it
+    # (F29). Mutation: filter assume-unchanged entries by path again ->
+    # no refusal -> red.
+    sh(instd, "git", "update-index", "--assume-unchanged",
+       "domains/README.md")
+    (instd / "domains/README.md").write_text(
+        (instd / "domains/README.md").read_text() + "hidden edit\n")
+    r = _gd("update")
+    check("item 4: an assume-unchanged edit OFF the release's paths also "
+          "refuses (critique-refute 2)",
+          r.returncode != 0
+          and "domains/README.md (assume-unchanged)" in r.stderr
+          and _rp(instd, "MERGE_HEAD") is None, r.stderr[:400])
+    sh(instd, "git", "update-index", "--no-assume-unchanged",
+       "domains/README.md")
+    sh(instd, "git", "checkout", "-q", "--", "domains/README.md")
+    # An IGNORED nested repository: ls-files lists it as `.gc/nested/`,
+    # and the release adds `.gc/nested/x.md` into it (critique-statespace
+    # 2). Mutation: drop the rstrip("/") -> the merge overwrites the
+    # nested repo's file silently -> red.
+    sh(instd, "git", "init", "-q", ".gc/nested")
+    (instd / ".gc/nested/x.md").write_text("NESTED REPO'S OWN FILE\n")
+    r = _gd("update")
+    check("item 4: an ignored nested repo where the release adds a file "
+          "refuses, its file intact",
+          r.returncode != 0 and ".gc/nested (ignored)" in r.stderr
+          and (instd / ".gc/nested/x.md").read_text()
+          == "NESTED REPO'S OWN FILE\n"
+          and _rp(instd, "MERGE_HEAD") is None, r.stderr[:400])
+    shutil.rmtree(instd / ".gc/nested")
+    r = _gd("update", "--dry-run")
+    check("item 4: with nothing planted the same release is offered",
+          r.returncode == 0 and "would install v1.1.0" in r.stdout,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-200:], r.stderr[:300]))
+
+    # Item 5(a) (m10): a SUCCESSFUL run of pending migrations stops there,
+    # even with a newer release on offer — a newer engine never merges
+    # over an unmigrated tree. Mutation: drop the stop on success -> the
+    # run goes on and merges v1.1.0 -> MERGE_HEAD -> red.
+    relm = _rel_new("pendmig")
+    instm = _stamp(relm, "pendmig")
+    (instm / "lib/migrations/0099_local_probe.py").write_text(
+        'DESCRIPTION = "probe"\n\n\ndef migrate(root, report):\n'
+        '    (root / "local-probe-ran.txt").write_text("ran\\n")\n')
+    sh(instm, "git", "add", "-A")
+    sh(instm, "git", "commit", "-q", "-m", "local migration", "--no-gpg-sign")
+    _rel_cut(relm, "v1.1.0", {"engine-note.md": "engine change\n"})
+    r = sh(instm, sys.executable, str(instm / "bin/gc"), "update")
+    check("item 5(a): pending migrations run first and the run STOPS, "
+          "although a newer release exists",
+          r.returncode == 0 and (instm / "local-probe-ran.txt").is_file()
+          and "Run `gc update` again" in r.stdout
+          and _rp(instm, "MERGE_HEAD") is None,
+          "rc=%s %s %s" % (r.returncode, r.stdout[-300:], r.stderr[:300]))
+
+    # Item 6 (C5): MERGE_HEAD naming a commit the repository does not
+    # have (an engine commit pruned while pending). Both modes say so,
+    # without claiming it was gc's, and name the recovery. Mutation: drop
+    # the _missing_merge_head arm -> "no gc update is pending" -> red.
+    (instm / ".git/MERGE_HEAD").write_text("12" * 20 + "\n")
+    for _mode in ("--finish", "--abort"):
+        r = sh(instm, sys.executable, str(instm / "bin/gc"), "update", _mode)
+        check("item 6: %s over a MERGE_HEAD whose commit is missing names "
+              "the case and `git merge --abort`" % _mode,
+              r.returncode != 0 and "is missing from this repository" in
+              r.stderr and "gc cannot tell" in r.stderr
+              and "git merge --abort" in r.stderr, r.stderr[:300])
+    r = sh(instm, "git", "merge", "--abort")
+    check("item 6: ...and `git merge --abort` recovers",
+          r.returncode == 0 and _rp(instm, "MERGE_HEAD") is None
+          and not (instm / ".git/MERGE_HEAD").exists(), r.stderr[:300])
+
+    print("\n== base_branch: a project's declared task base (GC-V01 AC9) ==")
+    # Its own instance copy and its own source + bare "github", so the
+    # extra branches and projects reach no other fixture.
+    bbi = tmp / "bb-inst"
+    shutil.copytree(root, bbi)
+    bbsrc = tmp / "bb-src"
+    bbsrc.mkdir()
+    sh(bbsrc, "git", "init", "-q", "-b", "main")
+    (bbsrc / "main.go").write_text("package main\n")
+    sh(bbsrc, "git", "add", "-A")
+    sh(bbsrc, "git", "commit", "-q", "-m", "init", "--no-gpg-sign")
+    bbgh = tmp / "bb-github.git"
+    sh(tmp, "git", "init", "-q", "--bare", "-b", "main", str(bbgh))
+    sh(bbsrc, "git", "remote", "add", "origin", str(bbgh))
+    sh(bbsrc, "git", "push", "-q", "origin", "main")
+    bbadv = tmp / "bb-advance"
+    sh(tmp, "git", "clone", "-q", str(bbgh), str(bbadv))
+    sh(bbadv, "git", "checkout", "-q", "-b", "release/1.x")
+    (bbadv / "rel.go").write_text("package rel\n")
+    sh(bbadv, "git", "add", "-A")
+    sh(bbadv, "git", "commit", "-q", "-m", "release line", "--no-gpg-sign")
+    sh(bbadv, "git", "push", "-q", "origin", "release/1.x")
+    rel_tip = sh(bbgh, "git", "rev-parse", "release/1.x").stdout.strip()
+    main_tip = sh(bbgh, "git", "rev-parse", "main").stdout.strip()
+
+    def _bbproj(name, decl, source=bbsrc):
+        pd = bbi / "domains/testdom/projects" / name
+        pd.mkdir(parents=True)
+        (pd / "project.md").write_text(
+            "---\nwork_repo: %s\npush_home: none\n%s---\n# %s\n"
+            % (source, decl, name))
+
+    _bbproj("bbproj", "base_branch: release/1.x\n")
+    r = gc(bbi, "new", "bbproj", "BB-1")
+    bbclone = tmp / "bb-src-BB-1"
+    # Mutation: drop `default = base_branch` -> the cut comes from main ->
+    # the rel.go assert reds.
+    check("gc new cuts the task branch from the declared base_branch, not "
+          "the remote's default",
+          r.returncode == 0
+          and sh(bbclone, "git", "rev-parse", "HEAD").stdout.strip()
+          == rel_tip and (bbclone / "rel.go").is_file()
+          and sh(bbclone, "git", "symbolic-ref",
+                 "refs/remotes/origin/HEAD").stdout.strip()
+          == "refs/remotes/origin/release/1.x",
+          "rc=%s %s" % (r.returncode, (r.stdout + r.stderr)[-300:]))
+    (bbadv / "rel2.go").write_text("package rel\n")
+    sh(bbadv, "git", "add", "-A")
+    sh(bbadv, "git", "commit", "-q", "-m", "release line 2", "--no-gpg-sign")
+    sh(bbadv, "git", "push", "-q", "origin", "release/1.x")
+    r = gc(bbi, "refresh", "BB-1")
+    # Mutation: restore the rsplit("/") in _refresh_base -> it fetches
+    # refs/heads/1.x, which does not exist -> red.
+    check("gc refresh measures against a base branch whose name has a "
+          "slash (release/1.x, never 1.x)",
+          r.returncode == 0 and "behind origin/release/1.x by 1" in r.stdout,
+          "rc=%s %s" % (r.returncode, (r.stdout + r.stderr)[-300:]))
+    _bbproj("bbabsent", "base_branch: no-such-branch\n")
+    r = gc(bbi, "new", "bbabsent", "BB-2")
+    # Item 5(b) (m11): the ls-remote PRE-CHECK's own message. Mutation:
+    # drop the `if not has:` arm -> the fetch-failure arm refuses instead,
+    # with "fetching the declared base branch" -> red.
+    check("a declared base_branch absent from the remote: gc new dies "
+          "naming it, creating nothing (no fallback)",
+          r.returncode != 0 and "no-such-branch" in r.stderr
+          and "has no such branch. Push it" in r.stderr
+          and not (bbi / "domains/testdom/projects/bbabsent/tasks/BB-2"
+                   ).exists() and not (tmp / "bb-src-BB-2").exists(),
+          "rc=%s %s" % (r.returncode, r.stderr[-300:]))
+    _bbproj("bbbad", "base_branch: bad..name\n")
+    r = gc(bbi, "new", "bbbad", "BB-3")
+    check("a base_branch git would not accept as a branch name is refused",
+          r.returncode != 0 and "not a valid branch name" in r.stderr,
+          "rc=%s %s" % (r.returncode, r.stderr[-300:]))
+    # No URL origin: the declared base is the work repo checkout's own
+    # branch (the meaning AC9 left to build, documented in the accessor).
+    bbloc = tmp / "bb-local"
+    bbloc.mkdir()
+    sh(bbloc, "git", "init", "-q", "-b", "main")
+    (bbloc / "a.go").write_text("package a\n")
+    sh(bbloc, "git", "add", "-A")
+    sh(bbloc, "git", "commit", "-q", "-m", "init", "--no-gpg-sign")
+    sh(bbloc, "git", "checkout", "-q", "-b", "stable")
+    (bbloc / "stable.go").write_text("package a\n")
+    sh(bbloc, "git", "add", "-A")
+    sh(bbloc, "git", "commit", "-q", "-m", "stable", "--no-gpg-sign")
+    stable_tip = sh(bbloc, "git", "rev-parse", "HEAD").stdout.strip()
+    sh(bbloc, "git", "checkout", "-q", "main")
+    _bbproj("bblocal", "base_branch: stable\n", source=bbloc)
+    r = gc(bbi, "new", "bblocal", "BB-4")
+    check("with no URL origin, base_branch names the work repo's own "
+          "branch",
+          r.returncode == 0 and sh(tmp / "bb-local-BB-4", "git", "rev-parse",
+                                   "HEAD").stdout.strip() == stable_tip,
+          "rc=%s %s" % (r.returncode, (r.stdout + r.stderr)[-300:]))
+    _bbproj("bblocalabsent", "base_branch: nope\n", source=bbloc)
+    r = gc(bbi, "new", "bblocalabsent", "BB-5")
+    check("...and dies, leaving nothing behind, when that branch is absent",
+          r.returncode != 0 and "nope" in r.stderr
+          and not (tmp / "bb-local-BB-5").exists(),
+          "rc=%s %s" % (r.returncode, r.stderr[-300:]))
+    check("fixture: main and release/1.x differ", main_tip != rel_tip)
 
     # archive-tag (F64 — found BY the census below): tag.gpgSign=true
     # silently promotes the lightweight tag to a signed annotated one
@@ -10376,7 +11457,7 @@ model_reasoning_effort = "high"
     # member arrive un-ratified — the never-blanket caution's only
     # enforcement — without a red; r4 simplify critique #1).
     _T4 = _g5._GIT_SUBCOMMAND_DEFAULTS
-    check("the table is EXACTLY the six ratified entries "
+    check("the table is EXACTLY the seven ratified entries "
           "(equality, not subset)",
           _T4 == {"status": ((), ("--untracked-files=normal",)),
                   # --template= (GC-006 review r2): the flag spelling
@@ -10385,17 +11466,38 @@ model_reasoning_effort = "high"
                   # provisioned clone (fixture: TT-TMPLDIR).
                   "clone": ((), ("--origin", "origin", "--no-local",
                                  "--template=")),
-                  "commit": (("-c", "core.hooksPath=/dev/null"),
-                             ("--no-gpg-sign",)),
-                  "merge": (("-c", "core.hooksPath=/dev/null",
-                             "-c", "branch.main.mergeoptions="),
+                  # HOOKS_OFF: hooksPath AND config-defined hooks
+                  # (GC-V01 F28), pinned by its own check below.
+                  "commit": (_g5.HOOKS_OFF, ("--no-gpg-sign",)),
+                  "merge": (_g5.HOOKS_OFF
+                            + ("-c", "branch.main.mergeoptions="),
                             ("--no-gpg-sign", "--no-verify-signatures",
                              "--ff", "--strategy=ort", "--commit",
                              "--no-squash")),
                   "tag": ((), ("--no-sign",)),
                   "push": ((), ("--signed=false", "--no-follow-tags",
-                                "--recurse-submodules=no"))},
+                                "--recurse-submodules=no")),
+                  # update-ref: gc update's --base link (GC-V01 F18).
+                  "update-ref": (_g5.HOOKS_OFF, ())},
           repr(_T4))
+    # HOOKS_OFF: hooksPath, then `hook.<event>.enabled=false` for EVERY
+    # event githooks(5) documents at git 2.56.1 (the family, not the
+    # members a call is known to fire — GC-V01 F28).
+    check("HOOKS_OFF silences hooksPath and every documented hook event",
+          _g5.HOOKS_OFF == ("-c", "core.hooksPath=/dev/null") + tuple(
+              t for e in (
+                  "applypatch-msg", "pre-applypatch", "post-applypatch",
+                  "pre-commit", "pre-merge-commit", "prepare-commit-msg",
+                  "commit-msg", "post-commit", "pre-rebase",
+                  "post-checkout", "post-merge", "pre-push", "pre-receive",
+                  "update", "proc-receive", "post-receive", "post-update",
+                  "reference-transaction", "push-to-checkout",
+                  "pre-auto-gc", "post-rewrite", "sendemail-validate",
+                  "fsmonitor-watchman", "p4-changelist",
+                  "p4-prepare-changelist", "p4-post-changelist",
+                  "p4-pre-submit", "post-index-change")
+              for t in ("-c", "hook.%s.enabled=false" % e)),
+          repr(_g5.HOOKS_OFF))
 
     # The routing walk, pinned on inputs. The census below calls the
     # SAME function, so walk and census cannot silently diverge (r4
@@ -10464,14 +11566,35 @@ model_reasoning_effort = "high"
                 "subcommand; the load-bearing site flag --no-renames "
                 "(F45/F47) is pinned by its own fixtures, not here",
         "fetch": "ref transfer, no commit created; reference-"
-                 "transaction fires (F65). TWO sites, different "
-                 "truths: cmd_update's instance fetch is check=True "
-                 "— a hostile hook abort dies LOUDLY; cmd_new's "
+                 "transaction fires (F65) when a ref moves. TWO "
+                 "kinds of site: cmd_update's release fetch moves NO "
+                 "ref (--no-write-fetch-head, by URL, no refspec "
+                 "destination — GC-V01 F19) and is check=False with "
+                 "a loud die on failure; newer git (2.56.1, F24) "
+                 "still runs reference-transaction there over an "
+                 "EMPTY transaction — exempt by the table's rule: no "
+                 "ref moves, and a hostile hook can only abort the "
+                 "fetch, loudly, before every refusal; cmd_new's "
                  "PROVISIONING fetch into the seconds-old clone is "
                  "check=False with timeout=60 by design (offline "
                  "hosts fall back to cutting from clone HEAD, with "
                  "the provenance printed — GC-006 D3). Declared "
                  "residual, raised at the r4 gate",
+        "check-ref-format": "pure syntax check of a ref name "
+                            "(project_base_branch asks git whether "
+                            "base_branch is a valid branch); reads no "
+                            "config, touches no repo state",
+        "merge-base": "read-only commit-graph query (cmd_update's "
+                      "--independent picks the latest matched release "
+                      "commit, GC-V01 D14); no ref, index or worktree "
+                      "write, no hook, no signing",
+        "ls-tree": "read-only tree listing (cmd_update reads the "
+                   "release tree's lib/migrations/ ids); no ref, index "
+                   "or worktree write, no hook, no signing",
+        "commit-tree": "creates a commit OBJECT only — moves no ref, "
+                       "fires no hook, and ignores commit.gpgSign "
+                       "(probed, GC-V01 F18); every site passes "
+                       "--no-gpg-sign anyway",
         "checkout": "the task-branch cut in the fresh CLONE (GC-006 "
                     "provisioning): reference-transaction fires and "
                     "a hostile hook ABORTS it rc 128 (F65) — "
@@ -10580,12 +11703,16 @@ model_reasoning_effort = "high"
                            "--no-commit", "--squash"),
                  "tag": ("--sign", "--local-user"),
                  "push": ("--signed", "--follow-tags",
-                          "--recurse-submodules")}
+                          "--recurse-submodules"),
+                 # update-ref: only pre-subcommand `-c` pins (HOOKS_OFF,
+                 # GC-V01 F28) — no flag a site could override.
+                 "update-ref": ()}
     # push: "" — every default the table injects for push is a LONG
     # option (--signed=false, --no-follow-tags, ...), so there is no short
     # letter for a site to bundle into a collision (GC-006 fast-follow 3).
     _OVR_LETTERS = {"status": "u", "clone": "ols", "commit": "S",
-                    "merge": "Ss", "tag": "su", "push": ""}
+                    "merge": "Ss", "tag": "su", "push": "",
+                    "update-ref": ""}
     check("the override detector covers exactly the table's members",
           set(_OVR_PREF) == set(_OVR_LETTERS) == set(_T4),
           "pref=%r letters=%r table=%r"
@@ -12482,6 +13609,15 @@ model_reasoning_effort = "high"
             "the same flag in the archived witness rationale, moved out of "
             "the constitution 2026-10-01 so stage sessions load the "
             "procedure and not the F54/F59/F61 measurements behind it",
+        ("README.md", "--cached"):
+            "git diff flag the Updates section names: how the operator "
+            "reviews the release gc update leaves staged, uncommitted",
+        ("docs/releasing.md", "--no-ff"):
+            "git merge flag the release note names: how gc update "
+            "applies a release, never fast-forwarded",
+        ("docs/releasing.md", "--no-commit"):
+            "git merge flag the release note names: gc update leaves "
+            "the release merged and uncommitted for review",
         ("README.md", "--api-key"):
             "vLLM server flag named as an example bearer-token source in "
             "the per-mode credentials section, not a gc flag",
@@ -12517,6 +13653,29 @@ model_reasoning_effort = "high"
         (".claude/skills/gc-review/SKILL.md", "--first-parent"):
             "git log flag in the re-review recipe: separates the task's "
             "own commits from a `gc refresh --merge`",
+        ("docs/event-log.md", "--decrypt"):
+            "age CLI flag in the command that decrypts an event-log backup",
+        ("docs/event-log.md", "--encrypt"):
+            "age CLI flag in the encrypt command the launcher runs (D30)",
+        ("docs/event-log.md", "--recipient"):
+            "age CLI flag in the encrypt command the launcher runs (D30)",
+        ("docs/event-log.md", "--rm"):
+            "docker run flag in the image's age commands (D30, D31)",
+        ("docs/event-log.md", "--network"):
+            "docker run flag in the image's age commands (D30, D31)",
+        ("docs/event-log.md", "--pull"):
+            "docker run flag in the image's age commands (D30, D31)",
+        ("docs/event-log.md", "--entrypoint"):
+            "docker run flag in the image's age commands (D30, D31)",
+        ("docs/event-log.md", "--user"):
+            "docker run flag in the image's keygen and decrypt commands "
+            "(D30, G6; review r2 S2)",
+        ("docs/event-log.md", "--mount"):
+            "docker run flag in the image's keygen and decrypt commands "
+            "(D30, G6; review r2 S2)",
+        ("docs/event-log.md", "--log-driver"):
+            "docker run flag in the image's encrypt and decrypt commands "
+            "(D33, review r2 X2)",
     }
     _reg_flags = set()
     for _n in _a4.walk(_a4.parse((root / "bin" / "gc").read_text())):
@@ -12750,9 +13909,21 @@ model_reasoning_effort = "high"
     # NOTE: this proves REACHABILITY, not ordering — a preflight moved
     # below the writes would still pass; the merge-preflight placement
     # test above is the ordering check.
+    # One reasoned exemption, by what stops the harm there (not by what
+    # stands in front of it): gc launch commits only the encrypted event-log
+    # backups it just wrote (GC2-001), after the session — a preflight that
+    # dies there would cut off the launch's after-session lines. Its commit
+    # is gc_commit(strict=False), which refuses the in-progress states
+    # itself (require_no_merge) and returns, and is pathspec-scoped to the
+    # backup files, so a parked keystroke's files are never swept; the next
+    # keystroke's preflight recovers the parked one. The commit's scope is
+    # pinned by the backup checks in run_event_log (its commit names only
+    # event-backups/ files); strict=False is held by reading, not a test.
+    _PREFLIGHT_EXEMPT = {"cmd_launch"}
     unguarded = [c for c in sorted(_fn_calls) if c.startswith("cmd_")
                  and "gc_commit" in _reach(c)
-                 and "_mutation_preflight" not in _reach(c)]
+                 and "_mutation_preflight" not in _reach(c)
+                 and c not in _PREFLIGHT_EXEMPT]
     check("every gc_commit-reaching command runs the mutation preflight",
           not unguarded, str(unguarded))
     # cmd_update is the documented own-merge exemption — pinned as
@@ -17946,6 +19117,3194 @@ model_reasoning_effort = "high"
               and "first write is the exception" not in _st.lower())
         check("%s ends with the gc create keystroke" % _sn,
               "gc create" in _st)
+
+    run_event_log(tmp, root, gc_tty, src_repo, github, rt_round, s2_ready,
+                  s2_dirty)
+
+
+def run_event_log(tmp, root, gc_tty, src_repo, github, rt_round, s2_ready,
+                  s2_dirty):
+    """GC2-001 slice 1: the declared event table, the writer, the reader,
+    and the host events from the `gc` keystrokes (criteria 2 host half, 7,
+    8 host types, 13). Each check names the production change it rules
+    out ("Mutation:")."""
+    print("\n== GC2-001: event log — table, writer, reader ==")
+    import importlib
+    import uuid as _uuid
+    import yaml
+    sys.path.insert(0, str(root / "lib"))
+    import events as ev  # noqa: E402
+    ev = importlib.reload(ev)
+
+    # --- a scratch git repo for writer-level checks ---
+    wr = tmp / "ev-writer"
+    (wr / "domains/d/projects/p/tasks/W-1").mkdir(parents=True)
+    sh(wr, "git", "init", "-q", "-b", "main")
+    wtask = wr / "domains/d/projects/p/tasks/W-1"
+
+    def _refusal(fn):
+        try:
+            fn()
+        except ev.EventError as e:
+            return str(e)
+        return None
+
+    # Mutation: deleting `_require_ignored` (or treating a non-zero
+    # check-ignore as ignored) writes the file -> red.
+    msg = _refusal(lambda: ev.emit(wr, wtask, "transition",
+                                   {"kind": "round_opened"},
+                                   actor="keystroke", stage="plan", round=1))
+    check("the writer refuses a path git would not ignore, by name",
+          msg is not None and "not git-ignored" in msg
+          and not (wtask / "events/host.jsonl").exists(), str(msg))
+    (wr / ".gitignore").write_text(
+        "domains/*/projects/*/tasks/*/events/\n")
+    e1 = ev.emit(wr, wtask, "transition", {"kind": "round_opened"},
+                 actor="keystroke", stage="plan", round=1)
+    check("with the engine's ignore line the same event is written",
+          (wtask / "events/host.jsonl").is_file()
+          and json.loads((wtask / "events/host.jsonl").read_text())["id"]
+          == e1["id"])
+    # A tracked file is not ignored even under the rule: its next change
+    # would be committed. Mutation: `check-ignore --no-index` -> red.
+    (wtask / "events/tracked-0001.jsonl").write_text("")
+    sh(wr, "git", "add", "-f", "domains/d/projects/p/tasks/W-1/events/tracked-0001.jsonl")
+    msg = _refusal(lambda: ev.emit(wr, wtask, "session_started",
+                                   dict.fromkeys(ev.EVENT_TYPES["session_started"]["data"]),
+                                   actor="keystroke", session="tracked-0001"))
+    check("the writer refuses a TRACKED file under the ignored directory",
+          msg is not None and "not git-ignored" in msg, str(msg))
+    # Asked again, refused again. Mutation: caching a path before git
+    # answered (the second ask would pass the cache).
+    msg = _refusal(lambda: ev.emit(wr, wtask, "session_started",
+                                   dict.fromkeys(ev.EVENT_TYPES["session_started"]["data"]),
+                                   actor="keystroke", session="tracked-0001"))
+    check("a refused path is refused again, never cached as allowed",
+          msg is not None and "not git-ignored" in msg, str(msg))
+
+    # Table refusals, each by its own message. Mutation: dropping the
+    # matching branch of `_validate`.
+    for label, call, needle in (
+        ("an undeclared type", lambda: ev.emit(
+            wr, wtask, "made_up", {}, actor="keystroke"), "undeclared event type"),
+        ("an undeclared transition kind", lambda: ev.emit(
+            wr, wtask, "transition", {"kind": "stage_changed"},
+            actor="keystroke"), "undeclared transition kind"),
+        ("an actor the type does not allow", lambda: ev.emit(
+            wr, wtask, "session_started",
+            dict.fromkeys(ev.EVENT_TYPES["session_started"]["data"]),
+            actor="agent", session="abcdefgh-1"), "may not be emitted by actor"),
+        ("missing required data", lambda: ev.emit(
+            wr, wtask, "transition", {"kind": "round_closed", "verdict": "approve"},
+            actor="keystroke"), "missing required data: route, bar"),
+        ("a session event without a safe launch id", lambda: ev.emit(
+            wr, wtask, "session_ended",
+            dict.fromkeys(ev.EVENT_TYPES["session_ended"]["data"]),
+            actor="keystroke", session="../../x"), "safe as a file name"),
+        ("a host event carrying a session", lambda: ev.emit(
+            wr, wtask, "transition", {"kind": "round_opened"},
+            actor="keystroke", session="abcdefgh-1"), "carries no session"),
+        ("data that is not an object", lambda: ev.emit(
+            wr, wtask, "transition", ["kind"], actor="keystroke"),
+            "data must be an object"),
+        ("data that is not JSON", lambda: ev.emit(
+            wr, wtask, "transition", {"kind": "round_opened", "x": {1, 2}},
+            actor="keystroke"), "not JSON-serialisable")):
+        msg = _refusal(call)
+        check("emit refuses %s" % label, msg is not None and needle in msg,
+              str(msg))
+
+    # Additive only: a second write appends and leaves the first line's
+    # bytes as they were. Mutation: O_APPEND -> O_TRUNC in `_append_line`.
+    before = (wtask / "events/host.jsonl").read_bytes()
+    ev.emit(wr, wtask, "transition", {"kind": "task_closed", "outcome": None},
+            actor="keystroke")
+    after = (wtask / "events/host.jsonl").read_bytes()
+    check("a second event appends; the first line is untouched",
+          after.startswith(before) and after.count(b"\n") == 2)
+    seen_flags = []
+    _real_open = ev.os.open
+
+    def _spy(path, flags, *a):
+        seen_flags.append(flags)
+        return _real_open(path, flags, *a)
+    ev.os.open = _spy
+    try:
+        ev.emit(wr, wtask, "transition", {"kind": "round_opened"},
+                actor="keystroke")
+    finally:
+        ev.os.open = _real_open
+    _src = (root / "lib/events.py").read_text()
+    # The module's writing `os.open`s are exactly two: the event writer
+    # (`_append_line`) and the backup's temp file in `.gc/` (`backup_launch`,
+    # O_EXCL), which is never an event file.
+    import ast as _ast0
+    _wopens = sorted(
+        _fn.name for _fn in _ast0.walk(_ast0.parse(_src))
+        if isinstance(_fn, _ast0.FunctionDef)
+        for _c in _ast0.walk(_fn)
+        if isinstance(_c, _ast0.Call) and _ast0.unparse(_c.func) == "os.open"
+        and re.search(r"O_WRONLY|O_RDWR", _ast0.unparse(_c)))
+    # `os.fdopen` is not matched by the mode test: it only wraps a
+    # descriptor whose flags the `os.open` census above already checks.
+    # Mutation: any write path that truncates, a second opener that writes
+    # ("w"/"r+" mode, or another writing os.open) -> red.
+    check("the writer opens only for append (O_APPEND, O_NOFOLLOW, never "
+          "O_TRUNC), and the module's only other writing open is the "
+          "backup's temp file",
+          len(seen_flags) == 1 and seen_flags[0] & os.O_APPEND
+          and seen_flags[0] & os.O_NOFOLLOW and not seen_flags[0] & os.O_TRUNC
+          and "O_TRUNC" not in _src
+          and not re.search(r"""(?<!fd)open\([^)]*["'](w|a|r\+|x)""", _src)
+          and _wopens == ["_append_line", "backup_launch"],
+          "%s %s" % (seen_flags, _wopens))
+    # A planted link is refused, never written through. Mutation: drop
+    # O_NOFOLLOW.
+    outside = tmp / "ev-outside.txt"
+    outside.write_text("keep\n")
+    (wtask / "events/linked.jsonl").symlink_to(outside)
+    msg = _refusal(lambda: ev.emit(
+        wr, wtask, "session_ended",
+        dict.fromkeys(ev.EVENT_TYPES["session_ended"]["data"]),
+        actor="keystroke", session="linked"))
+    check("a symlinked event file is refused and its target untouched",
+          msg is not None and outside.read_text() == "keep\n", str(msg))
+    # The reader skips a link and says so. Mutation: dropping the
+    # is_symlink skip in load_events (the target's line is then read).
+    outside.write_text(json.dumps({"id": "0", "type": "x"}) + "\n")
+    lerrs = []
+    lgot = ev.load_events(wtask, errors=lerrs)
+    check("load_events skips a symlinked event file and reports it",
+          all(g["id"] != "0" for g in lgot)
+          and ("linked.jsonl", 0, "not a regular file") in lerrs, str(lerrs))
+    (wtask / "events/linked.jsonl").unlink()
+    # A symlinked events DIRECTORY is refused too. Mutation: dropping the
+    # `d.is_symlink()` refusal in emit.
+    ltask = wr / "domains/d/projects/p/tasks/W-2"
+    ltask.mkdir()
+    (tmp / "ev-elsewhere").mkdir()
+    (ltask / "events").symlink_to(tmp / "ev-elsewhere")
+    msg = _refusal(lambda: ev.emit(wr, ltask, "transition",
+                                   {"kind": "round_opened"}, actor="keystroke"))
+    check("a symlinked events directory is refused, nothing written there",
+          msg is not None and "symlink" in msg
+          and not list((tmp / "ev-elsewhere").iterdir()), str(msg))
+
+    # Every type's actors come from the one actor vocabulary. Mutation: a
+    # type naming an actor ACTORS does not hold.
+    check("every declared type's actors are in ACTORS",
+          all(set(t["actors"]) <= set(ev.ACTORS)
+              for t in ev.EVENT_TYPES.values()))
+
+    # A FIFO planted at an event file's name is refused, never waited on.
+    # Mutation: dropping O_NONBLOCK (the open blocks for a reader).
+    import threading as _th
+    os.mkfifo(wtask / "events/fifo-0001.jsonl")
+    fifo_out = []
+    _t = _th.Thread(target=lambda: fifo_out.append(_refusal(lambda: ev.emit(
+        wr, wtask, "session_ended",
+        dict.fromkeys(ev.EVENT_TYPES["session_ended"]["data"]),
+        actor="keystroke", session="fifo-0001")) or "written"), daemon=True)
+    _t.start()
+    _t.join(10)
+    check("a FIFO at an event file's name is refused without blocking",
+          not _t.is_alive() and fifo_out and fifo_out[0] != "written",
+          str(fifo_out) if fifo_out else "still blocked after 10s")
+    if not _t.is_alive():
+        (wtask / "events/fifo-0001.jsonl").unlink()
+
+    # ids: UUIDv7, strictly increasing within a process.
+    ids = [ev.new_id() for _ in range(2000)]
+    check("event ids are UUIDv7, unique and strictly increasing as strings",
+          ids == sorted(ids) and len(set(ids)) == len(ids)
+          and all(_uuid.UUID(i).version == 7 for i in ids[:5]))
+
+    # The reader: every file, in id order; a bad line is skipped and
+    # reported. Mutation: dropping the sort, or reading host.jsonl only.
+    sess = "01a2a000-0000-7000-8000-000000000001"
+    ev.emit(wr, wtask, "session_started",
+            dict.fromkeys(ev.EVENT_TYPES["session_started"]["data"]),
+            actor="keystroke", session=sess)
+    with open(wtask / "events/host.jsonl", "a") as fh:
+        fh.write("{not json\n[1, 2]\n")
+    errs = []
+    got = ev.load_events(wtask, errors=errs)
+    check("load_events reads every file of the task in id order and "
+          "reports a malformed line",
+          len(got) == 4 and [g["id"] for g in got] == sorted(g["id"] for g in got)
+          and {g["type"] for g in got} == {"transition", "session_started"}
+          # Mutation: dropping the "not an event object" skip (a list then
+          # reaches the sort and raises).
+          and len(errs) == 2 and errs[1][2] == "not an event object",
+          "%d %r" % (len(got), errs))
+
+    # Build r4: within a file the reader keeps the append order. Two
+    # keystrokes are two processes, and an id is strictly increasing only
+    # within one, so a wall clock that steps back between them gives the
+    # second keystroke's events the smaller ids (r3's "missing" reopen
+    # events under load). Simulated: `_last_id` reset as a new process
+    # would have it, the clock 0.5 s back. A session event written between
+    # the first keystroke's two events must land between them. Mutation:
+    # sorting the whole list by id (the reopen's pair comes first);
+    # concatenating the files by name (the session event first) or by their
+    # first id (the session event last).
+    import time as _clock
+    w2 = wr / "domains/d/projects/p/tasks/W-ORDER"
+    w2.mkdir()
+
+    def _tr(kind, **kw):
+        ev.emit(wr, w2, "transition", dict(kind=kind, **kw),
+                actor="keystroke", stage="build", round=3)
+    _tr("round_closed", verdict="rework", route=None, bar="solid")
+    ev.emit(wr, w2, "session_started",
+            dict.fromkeys(ev.EVENT_TYPES["session_started"]["data"]),
+            actor="keystroke", session=sess)
+    _tr("round_opened")
+    _real_ns, _saved_last = _clock.time_ns, ev._last_id
+    ev._last_id = 0
+    _clock.time_ns = lambda: _real_ns() - 500_000_000
+    try:
+        _tr("reopened", to_stage="plan", reason="r")
+        _tr("round_opened")
+    finally:
+        _clock.time_ns = _real_ns
+        ev._last_id = max(ev._last_id, _saved_last)
+    got = [g["data"].get("kind", g["type"]) for g in ev.load_events(w2)]
+    check("load_events keeps each file's append order across a backward "
+          "clock step, and interleaves files by id",
+          got == ["round_closed", "session_started", "round_opened",
+                  "reopened", "round_opened"], str(got))
+
+    # emit_quietly: one stderr line, no exception. Mutation: re-raising.
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        r_q = ev.emit_quietly(wr, wtask, "made_up", {}, actor="keystroke")
+    check("emit_quietly turns a refusal into one stderr line",
+          r_q is None and buf.getvalue().count("\n") == 1
+          and "not recorded" in buf.getvalue(), buf.getvalue())
+
+    print("\n== GC2-001: host events from the keystrokes ==")
+    tasks = root / "domains/testdom/projects/testproj/tasks"
+
+    def host_events(slug):
+        return [e for e in ev.load_events(tasks / slug)
+                if e["type"] == "transition"]
+
+    def kinds(slug):
+        return [(e["data"]["kind"], e["stage"], e["round"])
+                for e in host_events(slug)]
+
+    # Mutation for every row below: deleting that keystroke's
+    # `_transition(...)` call (or its kind) in bin/gc.
+    slug = "TT-EV-1"
+    r = gc(root, "new", "testproj", slug)
+    # Mutation: dropping either call in cmd_new (D16 added task_created).
+    check("gc new writes task_created then round_opened for plan r1, as "
+          "a keystroke",
+          r.returncode == 0 and kinds(slug) == [("task_created", "plan", 1),
+                                                ("round_opened", "plan", 1)]
+          and host_events(slug)[0]["data"] == {
+              "kind": "task_created", "lane": "routed", "bar": "solid",
+              "from_backlog": None}
+          and host_events(slug)[0]["actor"] == "keystroke"
+          and host_events(slug)[0]["session"] is None
+          and host_events(slug)[0]["phase"] is None, str(host_events(slug)[:2]))
+    # A grant takes effect at the next launch, so it is logged (D16).
+    # Mutation: dropping the call in cmd_add_reference.
+    _ref = tmp / "ev-ref-repo"
+    _ref.mkdir()
+    sh(_ref, "git", "init", "-q")
+    r = gc(root, "add-reference", slug, str(_ref))
+    check("gc add-reference writes reference_added with the path",
+          r.returncode == 0 and kinds(slug)[-1] == ("reference_added", "plan", 1)
+          and host_events(slug)[-1]["data"]["path"] == str(_ref.resolve()),
+          r.stderr[-300:] + str(host_events(slug)[-1:]))
+    rt_round(slug, "01-plan")
+    r = gc(root, "round", "close", slug, "--verdict", "approve",
+           "--route", "build", "--bar", "ship")
+    last2 = host_events(slug)[-2:]
+    check("an approve writes round_closed (verdict, route, bar) then "
+          "round_opened in the next stage",
+          r.returncode == 0 and kinds(slug)[-2:] == [
+              ("round_closed", "plan", 1), ("round_opened", "build", 1)]
+          and last2[0]["data"] == {"kind": "round_closed", "verdict": "approve",
+                                   "route": "build", "bar": "ship"},
+          r.stderr[-300:] + str(kinds(slug)))
+    s2_ready(slug, "03-build", 1)
+    s2_dirty(slug, 1)
+    r = gc(root, "round", "close", slug, "--verdict", "next")
+    check("--verdict next writes round_closed (next) and round_opened r2",
+          r.returncode == 0 and kinds(slug)[-2:] == [
+              ("round_closed", "build", 1), ("round_opened", "build", 2)]
+          and host_events(slug)[-2]["data"]["verdict"] == "next",
+          r.stderr[-300:] + str(kinds(slug)))
+    s2_ready(slug, "03-build", 2)
+    r = gc(root, "round", "close", slug, "--verdict", "rework")
+    check("--verdict rework writes round_closed (rework) and round_opened r3",
+          r.returncode == 0 and kinds(slug)[-2:] == [
+              ("round_closed", "build", 2), ("round_opened", "build", 3)]
+          and host_events(slug)[-2]["data"]["verdict"] == "rework"
+          # Mutation: bar=None on the rework/next branch.
+          and host_events(slug)[-2]["data"]["bar"] == "ship",
+          r.stderr[-300:] + str(kinds(slug)))
+    r = gc(root, "reopen", "plan", slug, "--reason", "re-plan it")
+    # Mutation: stamping reopened with the destination (it would then
+    # duplicate the round_opened beside it).
+    check("gc reopen writes reopened (from build r3, to plan) and "
+          "round_opened",
+          r.returncode == 0 and kinds(slug)[-2:] == [
+              ("reopened", "build", 3), ("round_opened", "plan", 2)]
+          and host_events(slug)[-2]["data"] == {
+              "kind": "reopened", "to_stage": "plan", "reason": "re-plan it"},
+          r.stderr[-300:] + str(host_events(slug)[-2:]))
+    r = gc(root, "override", "plan", slug, "--reason", "skip it")
+    check("an override that advances writes overridden, then round_opened",
+          r.returncode == 0 and kinds(slug)[-2:] == [
+              ("overridden", "plan", 2), ("round_opened", "spike", 1)]
+          and host_events(slug)[-2]["data"] == {
+              "kind": "overridden", "gate": "plan", "reason": "skip it"},
+          r.stderr[-300:] + str(kinds(slug)))
+    r = gc(root, "override", "review", slug, "--reason", "close it")
+    check("an override past the last gate writes overridden, then "
+          "task_closed",
+          r.returncode == 0 and kinds(slug)[-2:] == [
+              ("overridden", "spike", 1), ("task_closed", "spike", 1)]
+          and host_events(slug)[-1]["data"]["closed_by"] == "override",
+          r.stderr[-300:] + str(kinds(slug)))
+
+    # The last gate's approve closes the task. Mutation: the approve
+    # branch's task_closed arm.
+    slug2 = "TT-EV-2"
+    gc(root, "new", "testproj", slug2)
+    rt_round(slug2, "01-plan")
+    gc(root, "round", "close", slug2, "--verdict", "approve", "--route", "build")
+    s2_ready(slug2, "03-build", 1)
+    s2_dirty(slug2, 1)
+    gc(root, "round", "close", slug2, "--verdict", "approve")
+    # An override of a gate already behind the task changes no stage:
+    # exactly one event. Mutation: dropping `elif state["stage"] !=
+    # was_stage` (a round_opened for a round that did not open).
+    n_before = len(host_events(slug2))
+    r = gc(root, "override", "plan", slug2, "--reason", "re-stamp")
+    check("an override that does not advance writes overridden only",
+          r.returncode == 0 and len(host_events(slug2)) == n_before + 1
+          and kinds(slug2)[-1] == ("overridden", "review", 1),
+          r.stderr[-300:] + str(kinds(slug2)[-3:]))
+    rd = s2_ready(slug2, "04-review", 1)
+    (rd / "handoff.md").write_text(
+        "## Handoff\n\nThe review passed; nothing is carried forward from "
+        "this fixture round.\n\n## Try-out\n\nNot applicable, because "
+        "the fixture has nothing to run.\n\n## Retro\n\nNone.\n")
+    r = gc(root, "round", "close", slug2, "--verdict", "approve")
+    check("approving the last gate writes round_closed then task_closed",
+          r.returncode == 0 and kinds(slug2)[-2:] == [
+              ("round_closed", "review", 1), ("task_closed", "review", 1)]
+          and host_events(slug2)[-1]["data"]["closed_by"] == "approve",
+          r.stdout[-300:] + r.stderr[-300:] + str(kinds(slug2)))
+
+    # A patch task: no round, so gc new writes nothing; gc done closes it.
+    slug3 = "TT-EV-P"
+    gc(root, "new", "testproj", slug3, "--patch")
+    r = gc(root, "done", slug3)
+    # Mutation: task_created only when the task has a round.
+    check("a patch task's log starts at task_created; gc done writes "
+          "task_closed (outcome patched)",
+          r.returncode == 0 and kinds(slug3) == [
+              ("task_created", "patch", None), ("task_closed", "patch", None)]
+          and host_events(slug3)[0]["data"]["lane"] == "patch"
+          and host_events(slug3)[1]["data"] == {
+              "kind": "task_closed", "outcome": "patched", "closed_by": "done"},
+          r.stderr[-300:] + str(kinds(slug3)))
+
+    # task_created records the backlog item a task came from, and the
+    # bar it started at. Mutation: from_backlog=None in cmd_new.
+    (tasks.parent / "backlog").mkdir(exist_ok=True)
+    (tasks.parent / "backlog" / "ev-sized-item.md").write_text(
+        "---\nbar: hardened\n---\nAn item the log should name.\n")
+    r = gc(root, "new", "testproj", "TT-EV-B", "--from-backlog", "ev-sized-item")
+    hb = host_events("TT-EV-B")
+    check("task_created names the backlog item and the starting bar",
+          r.returncode == 0 and hb and hb[0]["data"]["from_backlog"]
+          == "ev-sized-item" and hb[0]["data"]["bar"] == "hardened",
+          r.stderr[-300:] + str(hb[:1]))
+
+    # Local by default: nothing under events/ is ever staged or committed.
+    # Mutation: dropping the engine's .gitignore line (the writer then
+    # refuses, and the events above are missing -> the rows above red too).
+    check("the engine's .gitignore carries the events line",
+          "domains/*/projects/*/tasks/*/events/"
+          in (ENGINE / ".gitignore").read_text().splitlines())
+    st_out = sh(root, "git", "status", "--porcelain", "--ignored",
+                "--", "domains").stdout
+    tracked = sh(root, "git", "ls-files", "--", "domains").stdout
+    check("event files exist, are ignored, and none is tracked",
+          "/events/" not in tracked and "!! domains/testdom/projects/testproj/"
+          "tasks/%s/events/" % slug in st_out, st_out[-400:])
+
+    # No container path can write the events directory, at any stage.
+    import gclib as _gl_ev  # noqa: E402
+    evd = (tasks / slug2 / "events").resolve()
+    rw_over = []
+    for stg in ("plan", "spike", "build", "review", "patch"):
+        st_ev = dict(yaml.safe_load((tasks / slug2 / "state.yaml").read_text()),
+                     stage=stg, round=None if stg == "patch" else 1)
+        for path, mode in _gl_ev.container_mounts(root, tasks / slug2, st_ev,
+                                                  warn=lambda *_: None):
+            pr = Path(path).resolve()
+            if mode != "ro" and (pr == evd or pr in evd.parents
+                                 or evd in pr.parents):
+                rw_over.append((stg, str(pr), mode))
+    # Mutation: a rw mount of the task directory (or of events/ itself).
+    check("container_mounts gives the events directory no writable entry "
+          "at any stage", not rw_over, str(rw_over))
+
+    # Criterion 13: a logging failure never changes the keystroke. An
+    # `events` FILE where the directory goes makes every write fail.
+    slug4 = "TT-EV-F"
+    gc(root, "new", "testproj", slug4)
+    shutil.rmtree(tasks / slug4 / "events")
+    (tasks / slug4 / "events").write_text("not a directory\n")
+    rt_round(slug4, "01-plan")
+    r = gc(root, "round", "close", slug4, "--verdict", "approve",
+           "--route", "build")
+    st4 = yaml.safe_load((tasks / slug4 / "state.yaml").read_text())
+    # Mutation: emit instead of emit_quietly in _transition (a traceback,
+    # rc 1) -> red.
+    check("a failed event write prints one line and the close still "
+          "succeeds",
+          r.returncode == 0 and st4["stage"] == "build"
+          and r.stderr.count("gc: event log: transition not recorded") == 2
+          and "Traceback" not in r.stderr, r.stderr[-500:])
+
+    print("\n== GC2-001: launch writes session_started / session_ended ==")
+    evdom = root / "domains/evdom"
+    evproj = evdom / "projects/evproj"
+    evproj.mkdir(parents=True)
+    (evdom / "domain.md").write_text("# evdom\n")
+    (evdom / ".env").write_text(
+        "CLAUDE_CODE_OAUTH_TOKEN=sk-ant-oat01-" + "e" * 60 + "\n")
+    (evproj / "project.md").write_text(
+        "---\nwork_repo: %s\npush_home: %s\n---\n# evproj\n" % (src_repo, github))
+    stub = tmp / "ev-stub-bin"
+    stub.mkdir()
+    (stub / "docker").write_text(
+        "#!/bin/sh\ncase \"$*\" in *claude-code-version*) echo 2.1.358;; "
+        "esac\n[ \"$1\" = run ] && exit \"${GC_EV_STUB_RC:-0}\"\nexit 0\n")
+    (stub / "docker").chmod(0o755)
+    lenv = {"PATH": "%s:%s" % (stub, os.environ.get("PATH", "")),
+            "GC_DISABLE_TEMP_ZONES": "1"}
+    # Pinned: earlier sections leave the sandbox's launchMode on bedrock.
+    lmode = ("--mode", "subscription")
+    ltasks = evproj / "tasks"
+    gc(root, "new", "evproj", "EV-L1")
+    # An instance that took a release carries the Gc-Release trailer.
+    sh(root, "git", "commit", "-q", "--allow-empty", "--no-gpg-sign", "-m",
+       "gc update: release v9.8.7\n\nGc-Release: v9.8.7\n")
+
+    def sessions(slug):
+        out = {}
+        for e in ev.load_events(ltasks / slug):
+            if e["type"] in ("session_started", "session_ended"):
+                out.setdefault(e["session"], []).append(e)
+        return out
+
+    r = gc_tty(root, "launch", "EV-L1", "plan", *lmode, env=lenv)
+    ss = sessions("EV-L1")
+    first = list(ss.values())[0] if len(ss) == 1 else []
+    # Mutation: deleting `launch_ev.started`/`.ended`, or naming the file
+    # by the provider id (the session field then equals provider id).
+    check("a launch writes session_started then session_ended in one file "
+          "named by a gc launch id, not the provider's id",
+          r.returncode == 0 and len(first) == 2
+          and [e["type"] for e in first] == ["session_started", "session_ended"]
+          and (ltasks / ("EV-L1/events/%s.jsonl" % first[0]["session"])).is_file()
+          and first[0]["session"] != first[0]["data"]["provider_session_id"]
+          and _uuid.UUID(first[0]["session"]).version == 7,
+          r.stderr[-400:] + str(ss)[:400])
+    if first:
+        d0 = first[0]["data"]
+        check("session_started carries provider, provider id, mode, image "
+              "and engine; stage/round/phase as at launch",
+              d0["provider"] == "claude" and d0["provider_session_id"]
+              and d0["resumed_provider_session_id"] is None and d0["mode"] == "subscription"
+              and d0["image"] and set(d0["engine"]) == {"release", "commit"}
+              # Mutation: _installed_release returning None.
+              and d0["engine"]["release"] == "v9.8.7"
+              and len(d0["engine"]["commit"] or "") == 40
+              and first[0]["stage"] == "plan" and first[0]["round"] == 1
+              and first[0]["phase"] == "pre-gate"
+              and first[0]["actor"] == "keystroke", str(first[0]))
+        check("session_ended carries the exit code and a duration",
+              first[1]["data"]["exit_code"] == 0
+              and isinstance(first[1]["data"]["duration_s"], (int, float)),
+              str(first[1]))
+        # A resume is a new launch: a new file, the old provider id as
+        # resumed_from. Mutation: passing resumed_from=None.
+        r = gc_tty(root, "launch", "EV-L1", "plan", "--resume", *lmode, env=lenv)
+        ss = sessions("EV-L1")
+        new = [v for k, v in ss.items() if k != first[0]["session"]]
+        check("a resumed launch gets its own file and records what it "
+              "resumed from",
+              r.returncode == 0 and len(new) == 1
+              and new[0][0]["data"]["resumed_provider_session_id"]
+              == d0["provider_session_id"], r.stderr[-300:] + str(new)[:300])
+    # Phase is a fact read at launch: gate once gate.md exists. Mutation:
+    # a constant phase.
+    (ltasks / "EV-L1/stages/01-plan/rounds/r1/gate.md").write_text("# gate\n")
+    before_ids = set(sessions("EV-L1"))
+    r = gc_tty(root, "launch", "EV-L1", "plan", "--new", *lmode, env=lenv)
+    gnew = [v for k, v in sessions("EV-L1").items() if k not in before_ids]
+    check("a launch into a round whose gate is open stamps phase gate",
+          r.returncode == 0 and len(gnew) == 1
+          and gnew[0][0]["phase"] == "gate", r.stderr[-300:] + str(gnew)[:300])
+    gc(root, "new", "evproj", "EV-LP", "--patch")
+    r = gc_tty(root, "launch", "EV-LP", "patch", *lmode,
+               env=dict(lenv, GC_EV_STUB_RC="3"))
+    pss = list(sessions("EV-LP").values())
+    # Mutation: exit_code=0 (or proc.returncode read before the wait).
+    check("a patch launch stamps phase patch and no round, and records the "
+          "container's exit code",
+          r.returncode == 3 and len(pss) == 1 and pss[0][0]["phase"] == "patch"
+          and pss[0][0]["round"] is None and pss[0][0]["stage"] == "patch"
+          and pss[0][1]["data"]["exit_code"] == 3,
+          "rc=%s %s %s" % (r.returncode, r.stderr[-300:], str(pss)[:300]))
+    # A patch launch on a CLOSED task: state still holds the last round
+    # number, which is not this session's. Mutation: dropping the
+    # `state.get("stage") == stage` guard in _LaunchEvents.
+    gc(root, "new", "evproj", "EV-LC")
+    gc(root, "override", "review", "EV-LC", "--reason", "close it")
+    r = gc_tty(root, "launch", "EV-LC", "patch", *lmode, env=lenv)
+    css = list(sessions("EV-LC").values())
+    check("a patch launch on a closed task stamps no round",
+          r.returncode == 0 and len(css) == 1 and css[0][0]["round"] is None
+          and css[0][0]["stage"] == "patch",
+          r.stderr[-300:] + str(css)[:300])
+    # Criterion 13 at launch: an unwritable events path never stops it.
+    gc(root, "new", "evproj", "EV-LF")
+    shutil.rmtree(ltasks / "EV-LF/events")
+    (ltasks / "EV-LF/events").write_text("not a directory\n")
+    r = gc_tty(root, "launch", "EV-LF", "plan", *lmode, env=lenv)
+    # Mutation: LaunchEvents.emit letting the EventError escape. The
+    # failures go to the launch log, and one line says so once the TUI has
+    # handed the terminal back (it owns the terminal while it runs).
+    lf_log = (root / ".gc/launches.log").read_text()
+    check("a launch whose events cannot be written still runs and exits 0, "
+          "and says once how many were lost",
+          r.returncode == 0
+          and r.stderr.count("event log: 2 event(s) not recorded this "
+                             "launch") == 1
+          and "Traceback" not in r.stderr
+          and "session_started not recorded" in lf_log
+          and "session_ended not recorded" in lf_log, r.stderr[-500:])
+
+    print("\n== GC2-001: the collector and the session events ==")
+    # A docker stub that plays the container: on `run` it finds the mount
+    # whose target is the socket directory, points the sender at the HOST
+    # side of it (GC_EVENT_SOCKET, the sender's test override of its fixed
+    # in-container path), and runs the real bin/gc-event for each scripted
+    # hook payload in $GC_EV_SCRIPT, in order — only when the socket is
+    # there, as the settings.json guard does. So a check here drives the
+    # launcher's real collector through the real sender.
+    estub = tmp / "ev-stub-sender"
+    estub.mkdir()
+    (estub / "docker").write_text(r'''#!/usr/bin/env python3
+import base64, hashlib, json, os, subprocess, sys, time
+a = sys.argv[1:]
+
+
+def age_out(data):
+    # Shaped as age's output for this input (C2SP age spec, `### Payload`),
+    # with a digest of the input inside: the header closed by its
+    # `--- <mac>` line, then 16 + n + 16 per 64 KiB chunk (at least one).
+    d = hashlib.sha256(data).digest()
+    plen = 16 + len(data) + 16 * max(1, -(-len(data) // 65536))
+    return (b"age-encryption.org/v1\n-> stub\n--- "
+            + base64.b64encode(d).rstrip(b"=") + b"\n"
+            + d + b"\0" * (plen - len(d)))
+
+
+def age_log(rec):
+    if os.environ.get("GC_AGE_LOG"):
+        with open(os.environ["GC_AGE_LOG"], "a") as f:
+            f.write(json.dumps(rec) + "\n")
+
+
+# The base image's age label, as the listing answers it (GC_STUB_AGE_LABEL
+# "0": a base built before age).
+if a[:1] == ["images"]:
+    if any(x == "label=gc.age" for x in a):
+        if os.environ.get("GC_STUB_AGE_LABEL", "1") == "1":
+            print("0123456789ab")
+    sys.exit(0)
+if a[:1] == ["rm"]:
+    age_log({"argv": a})
+    if os.environ.get("GC_AGE_MODE") == "wedged":
+        time.sleep(30)  # a daemon that answers nothing hangs the rm too
+    sys.exit(0)
+# `docker run ... --entrypoint age <image> --encrypt ...`: plays age in the
+# image. Logs its argv and stdin; GC_AGE_MODE "ok" writes a ciphertext
+# stand-in (`age_out`: age's shape for this input) to stdout; "short" and
+# "long" write it one byte cut or one byte added; "fail" writes nothing
+# and exits 1; "partial" writes it THEN exits 3; "plain" exits 0 echoing
+# its input (not ciphertext); "hang" sleeps; "wedged" sleeps on the run
+# AND on the `rm` (a failed daemon fails every call).
+if a[:1] == ["run"] and "--entrypoint" in a \
+        and a[a.index("--entrypoint") + 1] == "age":
+    data = sys.stdin.buffer.read()
+    age_log({"argv": a, "stdin": data.hex()})
+    mode = os.environ.get("GC_AGE_MODE", "ok")
+    if mode in ("hang", "wedged"):
+        time.sleep(30)
+    if mode == "fail":
+        sys.stderr.write("age: stub failure\n")
+        sys.exit(1)
+    out = data if mode == "plain" else age_out(data)
+    out = {"short": out[:-1], "long": out + b"\0"}.get(mode, out)
+    if os.environ.get("GC_AGE_LOG"):  # what it wrote, beside the call log
+        with open(os.environ["GC_AGE_LOG"] + ".out", "a") as f:
+            f.write(out.hex() + "\n")
+    sys.stdout.buffer.write(out)
+    sys.exit(3 if mode == "partial" else 0)
+if "inspect" in a:
+    if any("claude-code-version" in x for x in a):
+        print("2.1.358")
+    sys.exit(0)
+if not a or a[0] != "run":
+    sys.exit(0)
+src = None
+for i, x in enumerate(a):
+    if x == "--mount" and "target=%s," % os.environ["GC_EV_SOCKDIR"] in a[i + 1] + ",":
+        src = [p[7:] for p in a[i + 1].split(",") if p.startswith("source=")][0]
+host_sock = os.path.join(src, os.environ["GC_EV_SOCKNAME"]) if src else None
+state = os.path.join(src, "state") if src else None
+rec = {"mount": src, "socket": bool(host_sock and os.path.exists(host_sock)),
+       "state": open(state).read().strip()
+       if state and os.path.exists(state) else None,
+       "readonly": any(
+    x.startswith("type=bind,source=%s,target=" % src) and x.endswith(",readonly")
+    for x in a) if src else None}
+open(os.environ["GC_EV_ARGV"], "w").write(json.dumps(rec))
+script = os.environ.get("GC_EV_SCRIPT")
+if script and rec["socket"]:
+    for etype, payload, pause in json.load(open(script)):
+        if pause:
+            open(pause, "w").write("# gate\n")
+        subprocess.run([os.environ["GC_EV_SENDER"], etype],
+                       input=json.dumps(payload), text=True,
+                       env=dict(os.environ, GC_EVENT_SOCKET=host_sock))
+sys.exit(int(os.environ.get("GC_EV_STUB_RC", "0")))
+''')
+    (estub / "docker").chmod(0o755)
+    argv_rec = tmp / "ev-argv.json"
+    senv = dict(lenv, PATH="%s:%s" % (estub, os.environ.get("PATH", "")),
+                GC_EV_SOCKDIR=ev.SOCKET_DIR_IN_CONTAINER,
+                GC_EV_SOCKNAME=ev.SOCKET_NAME,
+                CLAUDE_CODE_AUTO_COMPACT_WINDOW="150000",
+                GC_EV_ARGV=str(argv_rec),
+                GC_EV_SENDER=str(root / "bin" / "gc-event"))
+
+    def transcript(path, recs):
+        path.write_text("".join(json.dumps(r) + "\n" for r in recs))
+        return str(path)
+
+    def asst(mid, text=None, usage=None, model="claude-test", effort="high",
+             tool=False):
+        content = ([{"type": "text", "text": text}] if text else []) \
+            + ([{"type": "tool_use", "id": "tu", "name": "Bash",
+                 "input": {}}] if tool else [])
+        return {"type": "assistant", "effort": effort, "version": "9.9.9",
+                "message": {"id": mid, "model": model, "content": content,
+                            "usage": usage or {"input_tokens": 1,
+                                               "output_tokens": 1}}}
+
+    def user(text):
+        return {"type": "user", "promptId": "p-" + text[:4],
+                "origin": {"kind": "human"}, "message": {"content": text}}
+
+    def session_events(slug):
+        out = {}
+        for e in ev.load_events(ltasks / slug):
+            if e.get("session"):
+                out.setdefault(e["session"], []).append(e)
+        return out
+
+    gc(root, "new", "evproj", "EV-S1")
+    rd_s1 = ltasks / "EV-S1/stages/01-plan/rounds/r1"
+    main_t = tmp / "ev-main.jsonl"
+    sub_t = tmp / "ev-sub.jsonl"
+    transcript(sub_t, [
+        {"type": "user", "message": {"content": "brief"}},
+        asst("sm1", "looking", {"input_tokens": 7, "output_tokens": 2}),
+        asst("sm1", None, {"input_tokens": 7, "output_tokens": 2}, tool=True),
+        asst("sm2", "REPORT: done", {"input_tokens": 9, "output_tokens": 4}),
+    ])
+    transcript(main_t, [
+        # An earlier compaction: the compaction event reads its counts.
+        {"type": "system", "subtype": "compact_boundary",
+         "compactMetadata": {"preTokens": 900, "postTokens": 50,
+                             "trigger": "auto"}},
+        {"type": "user", "isCompactSummary": True, "promptId": "pc",
+         "message": {"content": "the summary"}},
+        user("why is the sky blue"),
+        asst("m1", "Looking into it.", {"input_tokens": 10,
+                                        "output_tokens": 5,
+                                        "cache_read_input_tokens": 100}),
+        # Same request id on a second line (a tool_use block): counted once.
+        asst("m1", None, {"input_tokens": 10, "output_tokens": 5,
+                          "cache_read_input_tokens": 100}, tool=True),
+        # A skill loaded mid-turn: its expansion is an isMeta user record,
+        # part of the turn (F24).
+        {"type": "user", "isMeta": True, "message": {"content": [
+            {"type": "text", "text": "Base directory for this skill"}]}},
+        {"type": "user", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "tu", "content": "x"}]}},
+        {"type": "attachment", "attachment": {
+            "type": "queued_command", "prompt": "also check the sea",
+            "origin": {"kind": "human"}}},
+        # The same message once delivered into the running turn (F24): part
+        # of this turn, never the start of a new one, and recorded once.
+        {"type": "user", "promptSource": "queued", "origin": {"kind": "human"},
+         "message": {"content": "also check the sea"}},
+        asst("m2", "Rayleigh scattering.", {"input_tokens": 20,
+                                            "output_tokens": 7,
+                                            "cache_creation_input_tokens": 3},
+             effort="max"),
+        # The turn's end mark, already written when the sender reads (F28).
+        {"type": "system", "subtype": "stop_hook_summary"},
+        {"type": "system", "subtype": "turn_duration"},
+    ])
+    sid = "11111111-2222-3333-4444-555555555555"
+    script = [
+        ["prompt_submitted", {"session_id": sid, "prompt": "/gc-plan EV-S1",
+                              "prompt_id": "p0"}, None],
+        ["prompt_submitted", {"session_id": sid, "prompt": "why is the sky "
+                              "blue sk-ant-api03-" + "k" * 30,
+                              "prompt_id": "p1"}, None],
+        ["tool_called", {"session_id": sid, "tool_name": "Bash",
+                         "tool_input": {"command": "secret-ish"},
+                         "tool_response": {"stdout": "x" * 50},
+                         "tool_use_id": "tu"}, None],
+        ["tool_called", {"session_id": sid, "tool_name": "Read",
+                         "hook_event_name": "PostToolUseFailure",
+                         "tool_input": {}, "error": "nope", "agent_id": "ag1",
+                         "tool_use_id": "tu2"}, None],
+        ["subagent_started", {"session_id": sid, "agent_id": "ag1",
+                              "agent_type": "explorer"}, None],
+        ["subagent_ended", {"session_id": sid, "agent_id": "ag1",
+                            "agent_type": "explorer",
+                            "agent_transcript_path": str(sub_t)}, None],
+        ["prompt_submitted", {"session_id": sid, "prompt":
+                              "<task-notification>done</task-notification>"},
+         None],
+        ["agent_turn_ended", {"session_id": sid, "hook_event_name": "Stop",
+                              "transcript_path": str(main_t),
+                              "cwd": str(root), "context_window": {
+                                  "context_window_size": 200000}}, None],
+        # The gate opens mid-session: later events read phase fresh.
+        ["notification", {"session_id": sid, "message": "waiting",
+                          "notification_type": "idle_prompt"},
+         str(rd_s1 / "gate.md")],
+        ["prompt_submitted", {"session_id": sid, "prompt": "/afk"}, None],
+        ["context_compacted", {"session_id": sid, "transcript_path":
+                               str(main_t), "trigger": "manual",
+                               "prompt_id": "pc"}, None],
+        ["prompt_submitted", {"session_id": sid, "prompt": "ok go"}, None],
+    ]
+    (tmp / "ev-script.json").write_text(json.dumps(script))
+    r = gc_tty(root, "launch", "EV-S1", "plan", *lmode,
+               env=dict(senv, GC_EV_SCRIPT=str(tmp / "ev-script.json")))
+    s1 = list(session_events("EV-S1").values())
+    s1 = s1[0] if len(s1) == 1 else []
+    types = [e["type"] for e in s1]
+    by = {}
+    for e in s1:
+        by.setdefault(e["type"], []).append(e)
+    # Mutation: no Collector (or no socket mount / env) in cmd_launch.
+    check("a launch's hooks reach its own event file through the collector, "
+          "between session_started and session_ended",
+          r.returncode == 0 and types[:1] == ["session_started"]
+          and types[-1:] == ["session_ended"]
+          and len(types) == len(script) + 2, r.stderr[-400:] + str(types))
+    # Mutation: printing the no-reach line on every launch.
+    check("a launch whose hooks reached the socket says nothing about it",
+          "no session event reached the log" not in r.stderr, r.stderr[-300:])
+    check("every session type arrives through the real sender",
+          set(ev.SENDER_TYPES) <= set(types),
+          "missing: %s" % sorted(set(ev.SENDER_TYPES) - set(types)))
+    ro = json.loads(argv_rec.read_text()) if argv_rec.exists() else {}
+    # Mutation: readonly=False on the socket mount.
+    check("the socket directory is mounted read-only, with the socket in it",
+          ro.get("readonly") is True and ro.get("socket") is True, str(ro))
+    if s1 and len(types) == len(script) + 2:
+        sess = [e for e in s1 if e["type"] in ev.SENDER_TYPES]
+        # Mutation: stamping session from the payload's session_id.
+        check("session events carry the launch id, the launch's stage and "
+              "round, and the provider's id in data",
+              all(e["session"] == s1[0]["session"] and e["stage"] == "plan"
+                  and e["round"] == 1
+                  and e["data"]["provider_session_id"] == sid for e in sess),
+              str(sess[0])[:300])
+        check("prompts are actor prompt_hook, everything else from the "
+              "session is actor agent",
+              all(e["actor"] == ("prompt_hook" if e["type"] ==
+                                 "prompt_submitted" else "agent")
+                  for e in sess), str([(e["type"], e["actor"]) for e in sess]))
+        p = by["prompt_submitted"]
+        # Mutation: counting every prompt / dropping one exclusion.
+        check("the reply count skips the launcher's opening prompt, a "
+              "machine-fired prompt and /afk, and counts the rest",
+              [e["data"]["replies"] for e in p] == [0, 1, 1, 1, 2]
+              and [e["data"]["counted"] for e in p]
+              == [False, True, False, False, True]
+              and p[0]["data"]["launcher_opening"] is True
+              and p[2]["data"]["machine_fired"] is True
+              and p[3]["data"]["command"] == "afk"
+              and p[0]["data"]["command"] == "gc-plan"
+              # Mutation: the sender dropping provider_data (D13).
+              and p[1]["data"]["provider_data"]["prompt_id"] == "p1",
+              str([e["data"] for e in p])[:600])
+        check("every session event carries the reply count as it stood",
+              [e["data"]["replies"] for e in sess]
+              == [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2],
+              str([e["data"]["replies"] for e in sess]))
+        # Mutation: deleting the scrub() call in Collector.handle.
+        check("a key in a prompt is redacted before it is written",
+              "sk-ant-" not in (ltasks / ("EV-S1/events/%s.jsonl"
+                                           % s1[0]["session"])).read_text()
+              and "[REDACTED:anthropic-key]" in p[1]["data"]["text"]
+              and p[1]["data"].get("redactions") == {"anthropic-key": 1},
+              p[1]["data"]["text"])
+        t = by["agent_turn_ended"][0]["data"]
+        # Mutation: taking only the last text block; treating the queued
+        # or the isMeta user record as a prompt (the turn would start after
+        # it); recording the queued message once per record.
+        check("an agent turn carries ALL the text it showed since the prompt, "
+              "and the message queued mid-turn, once",
+              t["text"] == "Looking into it.\n\nRayleigh scattering."
+              and t["partial"] is False and t["ended_by"] == "stop"
+              and t["queued"] == [{"text": "also check the sea",
+                                   "origin": "human"}], str(t)[:500])
+        # Mutation: summing every transcript line's usage (m1 twice).
+        check("an agent turn's tokens count each model request once",
+              t["tokens"] == {"input_tokens": 30, "output_tokens": 12,
+                              "cache_read_input_tokens": 100,
+                              "cache_creation_input_tokens": 3,
+                              "requests": 2}, str(t["tokens"]))
+        check("an agent turn carries model, effort and harness version from "
+              "the transcript, and the context in use at its end",
+              t["model"] == "claude-test" and t["effort"] == "max"
+              and t["harness_version"] == "9.9.9"
+              and t["context_tokens"] == 23
+              # Mutation: nulling either in gc-event's turn() (the window
+              # comes through gc-ctx-guard's effective_window, F13).
+              and t["context_limit"] == 200000
+              and t["compact_window"] == 150000, str(t)[:500])
+        tc = by["tool_called"]
+        check("a tool call is one line: name, ok, result size, never content",
+              tc[0]["data"]["tool"] == "Bash" and tc[0]["data"]["ok"] is True
+              and tc[0]["data"]["result_bytes"] == len(json.dumps(
+                  {"stdout": "x" * 50}))
+              and "secret-ish" not in json.dumps(tc)
+              and tc[1]["data"]["ok"] is False
+              and tc[1]["data"]["agent_id"] == "ag1", str(tc)[:400])
+        sa = by["subagent_ended"][0]["data"]
+        check("a sub-agent's end carries role, duration, its final report and "
+              "its token total",
+              by["subagent_started"][0]["data"]["role"] == "explorer"
+              and sa["role"] == "explorer" and sa["text"] == "REPORT: done"
+              and isinstance(sa["duration_s"], (int, float))
+              and sa["tokens"]["requests"] == 2
+              and sa["tokens"]["input_tokens"] == 16, str(sa))
+        # Mutation: phase computed once at launch.
+        check("phase is read for each event: pre-gate, then gate once gate.md "
+              "exists",
+              by["agent_turn_ended"][0]["phase"] == "pre-gate"
+              and by["notification"][0]["phase"] == "gate"
+              and s1[-1]["phase"] == "gate",
+              str([(e["type"], e["phase"]) for e in s1]))
+        check("session_started records the image's build-time harness version",
+              s1[0]["data"]["image_harness_version"] == "2.1.358",
+              str(s1[0]["data"]))
+        # Mutation: pre/post tokens not read from the compact_boundary.
+        check("the compaction event carries its trigger, its token counts "
+              "and an owner field",
+              by["context_compacted"][0]["data"]["trigger"] == "manual"
+              and by["context_compacted"][0]["data"]["pre_tokens"] == 900
+              and by["context_compacted"][0]["data"]["post_tokens"] == 50
+              and by["context_compacted"][0]["data"]["agent_id"] is None
+              and by["notification"][0]["data"]["kind"] == "idle_prompt",
+              str(by["context_compacted"][0]["data"]))
+
+    # A resumed launch passes no opening prompt: the same text is then the
+    # operator's, and counts. Mutation: opening_prompt set on a resume.
+    (tmp / "ev-script2.json").write_text(json.dumps([
+        ["prompt_submitted", {"session_id": "x", "prompt": "/gc-plan EV-S1"},
+         None]]))
+    before = set(session_events("EV-S1"))
+    r = gc_tty(root, "launch", "EV-S1", "plan", "--resume", *lmode,
+               env=dict(senv, GC_EV_SCRIPT=str(tmp / "ev-script2.json")))
+    rs = [v for k, v in session_events("EV-S1").items() if k not in before]
+    rp = [e for e in (rs[0] if len(rs) == 1 else [])
+          if e["type"] == "prompt_submitted"]
+    check("on a resumed launch no prompt is the launcher's opening one",
+          r.returncode == 0 and len(rp) == 1
+          and rp[0]["data"]["launcher_opening"] is False
+          and rp[0]["data"]["replies"] == 1, r.stderr[-300:] + str(rp)[:300])
+
+    # F17: the host pre-creates round.md on a rework; phase still pre-gate.
+    gc(root, "new", "evproj", "EV-S2")
+    rd_s2 = ltasks / "EV-S2/stages/01-plan/rounds/r1"
+    (rd_s2 / "round.md").write_text("# plan — round 1\n\nWork.\n")
+    (rd_s2 / "handoff.md").write_text(
+        "## Handoff\n\nRedo the options with the operator's two new "
+        "constraints, then bring the plan back to the gate.\n")
+    rw = gc(root, "round", "close", "EV-S2", "--verdict", "rework", "--note",
+            "again")
+    (tmp / "ev-script3.json").write_text(json.dumps([
+        ["prompt_submitted", {"session_id": "y", "prompt": "hi"}, None]]))
+    r = gc_tty(root, "launch", "EV-S2", "plan", *lmode,
+               env=dict(senv, GC_EV_SCRIPT=str(tmp / "ev-script3.json")))
+    s2e = [e for v in session_events("EV-S2").values() for e in v
+           if e["type"] == "prompt_submitted"]
+    check("a reworked round whose round.md the host made first stamps "
+          "pre-gate (F17)",
+          rw.returncode == 0
+          and (ltasks / "EV-S2/stages/01-plan/rounds/r2/round.md").is_file()
+          and r.returncode == 0 and len(s2e) == 1 and s2e[0]["round"] == 2
+          and s2e[0]["phase"] == "pre-gate",
+          rw.stderr[-300:] + r.stderr[-300:] + str(s2e)[:300])
+
+    # Criterion 13: a socket that cannot be opened switches session events
+    # off with one line, before the TUI; the launch still runs, and the
+    # hooks are not told a socket exists. A TMPDIR too long for a Unix
+    # socket path provokes it.
+    longtmp = tmp / ("t" * 90)
+    longtmp.mkdir()
+    gc(root, "new", "evproj", "EV-S3")
+    r = gc_tty(root, "launch", "EV-S3", "plan", *lmode,
+               env=dict(senv, TMPDIR=str(longtmp),
+                        GC_EV_SCRIPT=str(tmp / "ev-script3.json")))
+    ro3 = json.loads(argv_rec.read_text())
+    s3 = [e["type"] for v in session_events("EV-S3").values() for e in v]
+    # Mutation: letting Collector.start's EventError escape (traceback).
+    check("a collector that cannot start turns session events off with one "
+          "line and the launch still runs",
+          r.returncode == 0 and "Traceback" not in r.stderr
+          and r.stderr.count("session events are off for this launch") == 1
+          and ro3.get("socket") is False
+          and s3 == ["session_started", "session_ended"],
+          r.stderr[-500:] + str(ro3) + str(s3))
+
+    # The collector, driven directly: the envelope and the count are the
+    # host's, never the sender's; a type a session may not send is refused.
+    import socket as _socket
+    import tempfile as _tf
+    ctask = ltasks / "EV-S1"
+    cst = yaml.safe_load((ctask / "state.yaml").read_text())
+    clog = tmp / "ev-collector.log"
+    le = ev.LaunchEvents(root, ctask, cst, "plan", "claude", log=clog)
+    cdir = Path(_tf.mkdtemp(prefix="gcev-"))
+    col = ev.Collector(le, cdir)
+    col.start()
+
+    def raw_send(obj):
+        s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        s.connect(str(cdir / ev.SOCKET_NAME))
+        s.sendall(obj if isinstance(obj, bytes) else json.dumps(obj).encode())
+        s.close()
+
+    raw_send({"type": "notification", "data": {
+        "provider_session_id": "z", "kind": "k", "message": "m",
+        "replies": 99}, "stage": "review", "session": "forged-0001"})
+    # A pasted path is not a slash command. Mutation: unanchored _SLASH.
+    check("a prompt starting with a path names no slash command",
+          ev._command("/home/craig/x is broken") is None
+          and ev._command("/afk") == "afk"
+          and ev._command("/gc-plan T-1") == "gc-plan")
+    raw_send({"type": "transition", "data": {"kind": "round_opened"}})
+    # Complete, so only the sender-type gate can refuse it.
+    raw_send({"type": "session_ended", "data": dict.fromkeys(
+        ev.EVENT_TYPES["session_ended"]["data"], 1)})
+    raw_send({"type": "made_up", "data": {}})
+    raw_send(b"not json")
+    raw_send({"type": "prompt_submitted", "data": {
+        "provider_session_id": "z", "text": "y" * (ev.MAX_TEXT + 10)}})
+    import time as _time
+    _time.sleep(0.5)
+    col.stop()
+    mine = session_events("EV-S1").get(le.id, [])
+    logtxt = clog.read_text() if clog.exists() else ""
+    # Mutation: honouring data.replies / a top-level stage or session.
+    check("the collector stamps the envelope and the reply count itself, "
+          "whatever the sender says",
+          len(mine) == 2 and mine[0]["data"]["replies"] == 0
+          and mine[0]["stage"] == "plan" and mine[0]["session"] == le.id,
+          str(mine)[:400])
+    # Mutation: SENDER_TYPES = every declared type.
+    check("a session cannot send a host type, an undeclared type or a "
+          "broken line; each refusal is a line in the launch log",
+          [e["type"] for e in mine] == ["notification", "prompt_submitted"]
+          and logtxt.count("not recorded") == 4
+          and logtxt.count("its type is not one a session may send") == 3
+          and le.failures == 4, logtxt[-600:])
+    if len(mine) == 2:
+        pd = mine[1]["data"]
+        # Mutation: dropping the MAX_TEXT cut.
+        check("an over-long text is cut and the cut recorded",
+              len(pd["text"]) == ev.MAX_TEXT
+              and pd.get("truncated") == {"text": ev.MAX_TEXT + 10},
+              str(pd.get("truncated")))
+
+    # `redactions` and `truncated` say what the HOST did, so a sender's own
+    # never reach the log (review r1, A4); and a refusal's line in the
+    # launch log names its kind and size, never what was sent (A5, the
+    # docs' "error messages only, never event text"). Mutation: dropping
+    # either pop in `Collector.handle`; logging a refusal's `str(err)` (the
+    # old `%r` of the type) or any error's text in place of `_refusal`.
+    le8 = ev.LaunchEvents(root, ctask, cst, "plan", "claude", log=clog)
+    cdir8 = Path(_tf.mkdtemp(prefix="gcev-"))
+    col8 = ev.Collector(le8, cdir8)
+    col8.start()
+    _mark = "MARK-" + "q7" * 20
+
+    def raw_send8(obj):
+        s8 = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        s8.connect(str(cdir8 / ev.SOCKET_NAME))
+        s8.sendall(json.dumps(obj).encode())
+        s8.close()
+
+    raw_send8({"type": "notification", "data": {
+        "provider_session_id": "z", "kind": "k", "message": "plain",
+        "redactions": {"aws-key": 9}, "truncated": {"message": 1}}})
+    raw_send8({"type": _mark, "data": {}})
+    raw_send8({"type": "notification", "data": _mark})
+    _time.sleep(0.5)
+    col8.stop()
+    got8 = session_events("EV-S1").get(le8.id, [])
+    log8 = "".join(l for l in clog.read_text().splitlines(True)
+                   if le8.id in l)
+    check("a sender's own redactions and truncated never reach the log",
+          len(got8) == 1 and "redactions" not in got8[0]["data"]
+          and "truncated" not in got8[0]["data"], str(got8)[:400])
+    check("a refused message's launch-log line names its kind and size, "
+          "never its content",
+          _mark not in log8 and log8.count("not recorded") == 2
+          and re.search(r"its type is not one a session may send "
+                        r"\(\d+ bytes\)", log8)
+          and re.search(r"ValueError \(\d+ bytes\)", log8), log8[-600:])
+
+    # The prompt flags, directly. Mutation: INJECTED.search (a prompt that
+    # merely quotes the wrapper is the operator's); the opening prompt
+    # matched every time (only the first is the launcher's).
+    le5 = ev.LaunchEvents(root, ctask, cst, "plan", "claude", log=clog,
+                          opening_prompt="/gc-plan EV-S1")
+    col5 = ev.Collector(le5, Path(_tf.mkdtemp(prefix="gcev-")))
+    for txt in ("/gc-plan EV-S1", "/gc-plan EV-S1",
+                "see this: <task-notification>x</task-notification>"):
+        col5.handle(json.dumps({"type": "prompt_submitted", "data": {
+            "provider_session_id": "z", "text": txt}}).encode())
+    p5 = [e["data"] for e in session_events("EV-S1").get(le5.id, [])]
+    check("only the first opening prompt is the launcher's, and a prompt "
+          "that merely quotes the machine wrapper is counted",
+          [(d["launcher_opening"], d["machine_fired"], d["counted"])
+           for d in p5] == [(True, False, False), (False, False, True),
+                            (False, False, True)], str(p5)[:400])
+
+    # Usage across turn events: a request id already counted in this
+    # launch is never counted again. Mutation: sum_usage without the
+    # launch's seen-set (the second turn would count "a" again: 5).
+    le2 = ev.LaunchEvents(root, ctask, cst, "plan", "claude", log=clog)
+    col2 = ev.Collector(le2, Path(_tf.mkdtemp(prefix="gcev-")))
+    u = lambda n: {"input_tokens": n, "output_tokens": 0}  # noqa: E731
+    col2.handle(json.dumps({"type": "agent_turn_ended", "data": dict(
+        dict.fromkeys(ev.EVENT_TYPES["agent_turn_ended"]["data"]),
+        usage_by_message={"a": u(1)})}).encode())
+    col2.handle(json.dumps({"type": "agent_turn_ended", "data": dict(
+        dict.fromkeys(ev.EVENT_TYPES["agent_turn_ended"]["data"]),
+        usage_by_message={"a": u(1), "c": u(4)})}).encode())
+    tk = [e["data"]["tokens"]["input_tokens"]
+          for e in session_events("EV-S1").get(le2.id, [])]
+    check("each request's tokens are counted once across a launch's turns",
+          tk == [1, 4], str(tk))
+
+    # The sender never prints and never fails: no socket, a dead socket.
+    snd = str(root / "bin" / "gc-event")
+    # r1: the fixed in-container path, absent here.
+    r1 = sh(root, snd, "prompt_submitted", stdin='{"prompt":"x"}')
+    r2 = sh(root, snd, "prompt_submitted", stdin='{"prompt":"x"}',
+            env={"GC_EVENT_SOCKET": str(tmp / "no-such.sock")})
+    r3 = sh(root, snd, "agent_turn_ended", stdin="{not json",
+            env={"GC_EVENT_SOCKET": str(tmp / "no-such.sock")})
+    check("the sender prints nothing and exits 0 without a socket, with a "
+          "dead one, and on a broken payload",
+          all(x.returncode == 0 and not x.stdout and not x.stderr
+              for x in (r1, r2, r3)), str([(x.returncode, x.stdout,
+                                            x.stderr[-200:]) for x in (r1, r2, r3)]))
+
+    # Criterion 1 when the turn's end mark never reaches the transcript
+    # within the wait (TURN_WAIT): the hook's copy is kept beside what the
+    # transcript held, and the turn is partial. Model and effort come from
+    # the payload (F30). Mutation: no hook_final; partial not set; model
+    # read only from the transcript (here its last record has none).
+    pt = tmp / "ev-partial.jsonl"
+    # The assistant record carries no model and no version; the prompt
+    # record carries the version (F24). Mutation: harness_version read
+    # only from the last assistant record.
+    transcript(pt, [dict(user("q"), version="8.8.8"),
+                    {k: v for k, v in asst("p1", "first part").items()
+                     if k != "version"} | {"message": {
+                         "id": "p1", "content": [{"type": "text",
+                                                  "text": "first part"}]}}])
+    le3 = ev.LaunchEvents(root, ctask, cst, "plan", "claude", log=clog)
+    cdir3 = Path(_tf.mkdtemp(prefix="gcev-"))
+    col3 = ev.Collector(le3, cdir3)
+    col3.start()
+    sh(root, snd, "agent_turn_ended", stdin=json.dumps({
+        "session_id": "s", "transcript_path": str(pt),
+        "hook_event_name": "Stop",
+        "last_assistant_message": "the unflushed end",
+        "model": "claude-from-payload", "effort": "xhigh"}),
+       env={"GC_EVENT_SOCKET": str(cdir3 / ev.SOCKET_NAME)})
+    col3.stop()
+    pe = [e["data"] for e in session_events("EV-S1").get(le3.id, [])]
+    check("a last message the transcript does not hold yet: partial, the "
+          "transcript's text and the hook's copy side by side; model and "
+          "effort from the payload",
+          len(pe) == 1 and pe[0]["text"] == "first part"
+          and pe[0]["hook_final"] == "the unflushed end"
+          and pe[0]["partial"] is True and pe[0]["ended_by"] == "stop"
+          and pe[0]["model"] == "claude-from-payload"
+          and pe[0]["effort"] == "xhigh"
+          and pe[0]["harness_version"] == "8.8.8", str(pe)[:400])
+
+    # Criterion 13: a socket no hook reached is said once after the
+    # session. Mutation: dropping the connections==0 line.
+    gc(root, "new", "evproj", "EV-S4")
+    r = gc_tty(root, "launch", "EV-S4", "plan", *lmode, env=senv)
+    check("a launch whose socket no hook reached says so once",
+          r.returncode == 0
+          and r.stderr.count("no session event reached the log") == 1,
+          r.stderr[-400:])
+
+    # A contained session can READ every event file (the instance mount)
+    # and flock(2) needs only a readable fd: a held lock must never hang a
+    # keystroke or the launcher. Mutation: a blocking LOCK_EX.
+    held = ltasks / "EV-S4/events/host.jsonl"
+    holder = subprocess.Popen(
+        [sys.executable, "-c",
+         "import fcntl, os, sys, time\n"
+         "fd = os.open(sys.argv[1], os.O_RDONLY)\n"
+         "fcntl.flock(fd, fcntl.LOCK_EX)\n"
+         "print('locked', flush=True)\ntime.sleep(60)\n", str(held)],
+        stdout=subprocess.PIPE, text=True)
+    try:
+        holder.stdout.readline()
+        t0 = _time.monotonic()
+        msg = _refusal(lambda: ev.emit(root, ltasks / "EV-S4", "transition",
+                                       {"kind": "round_opened"},
+                                       actor="keystroke"))
+        waited = _time.monotonic() - t0
+        rc = gc(root, "override", "plan", "EV-S4", "--reason", "lock test")
+    finally:
+        holder.kill()
+        holder.wait()
+    check("a lock held through a read-only fd makes the write give up, "
+          "bounded, and the keystroke still succeeds",
+          msg is not None and "stayed locked" in msg
+          and waited < ev.LOCK_WAIT + 2
+          and rc.returncode == 0 and "stayed locked" in rc.stderr,
+          "%s %.1fs rc=%s %s" % (msg, waited, rc.returncode, rc.stderr[-300:]))
+
+    # The collector's own limits, on a fresh instance so the counts above
+    # stand.
+    le4 = ev.LaunchEvents(root, ctask, cst, "plan", "claude", log=clog)
+    cdir4 = Path(_tf.mkdtemp(prefix="gcev-"))
+    col4 = ev.Collector(le4, cdir4)
+    col4.start()
+
+    def raw_send4(obj, hold=False):
+        s4 = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+        s4.connect(str(cdir4 / ev.SOCKET_NAME))
+        try:
+            s4.sendall(obj if isinstance(obj, bytes)
+                       else json.dumps(obj).encode())
+        except OSError:
+            pass
+        if hold:
+            return s4
+        s4.close()
+
+    note = {"type": "notification", "data": {
+        "provider_session_id": "z", "kind": "k", "message": "after"}}
+    # A sender that trickles a byte every half second never trips a
+    # per-recv timeout; only a total deadline frees the one reader thread.
+    # Mutation: a per-recv timeout without CONN_DEADLINE.
+    import threading as _thr
+    slow = raw_send4(b"{", hold=True)
+
+    def _trickle():
+        for _ in range(int((ev.CONN_DEADLINE + 4) / 0.5)):
+            _time.sleep(0.5)
+            try:
+                slow.sendall(b" ")
+            except OSError:
+                return
+    tr = _thr.Thread(target=_trickle, daemon=True)
+    tr.start()
+    t0 = _time.monotonic()
+    raw_send4(note)
+    got = []
+    while _time.monotonic() - t0 < ev.CONN_DEADLINE + 3 and not got:
+        _time.sleep(0.2)
+        got = list(session_events("EV-S1").get(le4.id, []))
+    slow.close()
+    tr.join(5)
+    check("a trickling sender is dropped at the deadline and the next event "
+          "still lands",
+          len(got) == 1 and got[0]["data"]["message"] == "after",
+          str(got)[:200])
+    # Mutation: no MAX_MESSAGE check (the whole message is read).
+    raw_send4(json.dumps({"type": "notification", "data": {
+        "provider_session_id": "z", "kind": "k",
+        "message": "m" * (ev.MAX_MESSAGE + 10)}}).encode())
+    # Fails closed: no key pattern, nothing written. Mutation: writing the
+    # text unredacted when the guard's pattern is missing.
+    saved = ev._scripts.get("gc-secret-guard")
+    ev._scripts["gc-secret-guard"] = None
+    try:
+        raw_send4({"type": "prompt_submitted", "data": {
+            "provider_session_id": "z",
+            "text": "sk-ant-api03-" + "q" * 30}})
+        col4.stop()  # drains what is queued, while the pattern is missing
+    finally:
+        ev._scripts["gc-secret-guard"] = saved
+    got4 = session_events("EV-S1").get(le4.id, [])
+    log4 = clog.read_text()
+    check("an over-size message is dropped, by name",
+          len(got4) == 1 and "message over %d bytes" % ev.MAX_MESSAGE
+          in log4, log4[-400:])
+    check("without the guard's key pattern nothing is written",
+          len(got4) == 1 and "could not be loaded" in log4
+          and "qqqqqqqqqq" not in (ltasks / ("EV-S1/events/%s.jsonl"
+                                              % le4.id)).read_text(),
+          log4[-400:])
+
+    # Where a turn starts is the harness's own end-of-turn records, not a
+    # guess from the user record that follows (F24): a sub-agent's
+    # hand-back (isMeta) and a message queued while the agent worked can
+    # each OPEN a turn. Mutation: starting turns at "prompt-like" user
+    # records (the earlier is_prompt) — both Stops below would re-send the
+    # closed turn's text.
+    def closed_then(opener, reply):
+        return [user("first question"),
+                asst("c1", "closed turn text", {"input_tokens": 50,
+                                                "output_tokens": 5}),
+                {"type": "system", "subtype": "stop_hook_summary"},
+                {"type": "system", "subtype": "turn_duration"},
+                opener,
+                asst("c2", reply, {"input_tokens": 7, "output_tokens": 1}),
+                {"type": "system", "subtype": "stop_hook_summary"},
+                {"type": "system", "subtype": "turn_duration"}]
+    handback = {"type": "user", "isMeta": True, "origin": {"kind": "peer"},
+                "message": {"content": "<agent-message from=\"x\">done"}}
+    queued_open = {"type": "user", "promptSource": "queued",
+                   "origin": {"kind": "human"},
+                   "message": {"content": "typed while you worked"}}
+    le6 = ev.LaunchEvents(root, ctask, cst, "plan", "claude", log=clog)
+    cdir6 = Path(_tf.mkdtemp(prefix="gcev-"))
+    col6 = ev.Collector(le6, cdir6)
+    col6.start()
+    for i, (opener, reply) in enumerate(((handback, "after the hand-back"),
+                                         (queued_open, "after the queued"))):
+        tp = transcript(tmp / ("ev-open%d.jsonl" % i),
+                        closed_then(opener, reply))
+        sh(root, snd, "agent_turn_ended", stdin=json.dumps({
+            "session_id": "s", "transcript_path": tp,
+            "hook_event_name": "Stop"}),
+           env={"GC_EVENT_SOCKET": str(cdir6 / ev.SOCKET_NAME)})
+    col6.stop()
+    t6 = [e["data"] for e in session_events("EV-S1").get(le6.id, [])]
+    check("a turn opened by a hand-back or a queued message carries only "
+          "its own text, tokens and queued message",
+          len(t6) == 2
+          and [d["text"] for d in t6] == ["after the hand-back",
+                                          "after the queued"]
+          and t6[0]["tokens"]["input_tokens"] == 7
+          and t6[0]["queued"] == []
+          and t6[1]["queued"] == [{"text": "typed while you worked",
+                                   "origin": "human"}],
+          str(t6)[:500])
+
+    # --- slice 3: a turn is read once its end mark is in (F28, F31) ---
+    # Each record gets a uuid, as the harness's do: the turn key is the
+    # uuid of the turn's first user or assistant record.
+    def uid(rec, u):
+        return dict(rec, uuid=u)
+
+    STOP_MARKS = [{"type": "system", "subtype": "stop_hook_summary"},
+                  {"type": "system", "subtype": "turn_duration"}]
+
+    def run_sender(steps, session="s"):
+        """Run the real sender for each (type, payload, before) step against
+        a fresh collector; `before` runs first (or is a (delay, fn) pair
+        run on a timer while the sender waits). Returns the written events'
+        data, each step's stdout, and each step's wall time."""
+        lex = ev.LaunchEvents(root, ctask, cst, "plan", "claude", log=clog)
+        cdx = Path(_tf.mkdtemp(prefix="gcev-"))
+        colx = ev.Collector(lex, cdx)
+        colx.start()
+        outs, times = [], []
+        for etype, payload, before in steps:
+            timer = None
+            if isinstance(before, tuple):
+                timer = _thr.Timer(before[0], before[1])
+                timer.start()
+            elif before is not None:
+                before()
+            t0 = _time.monotonic()
+            rr = sh(root, snd, etype, stdin=json.dumps(
+                dict({"session_id": session}, **payload)),
+                env={"GC_EVENT_SOCKET": str(cdx / ev.SOCKET_NAME)})
+            times.append(_time.monotonic() - t0)
+            outs.append(rr.stdout)
+            if timer is not None:
+                timer.join()
+        colx.stop()
+        return ([e for e in session_events("EV-S1").get(lex.id, [])],
+                outs, times)
+
+    def append(path, recs):
+        def go():
+            with open(path, "a") as fh:
+                fh.write("".join(json.dumps(r) + "\n" for r in recs))
+        return go
+
+    closed = [uid(user("earlier"), "u0"),
+              uid(asst("e1", "earlier answer"), "a0")] + STOP_MARKS
+    final_rec = uid(asst("f2", "the last word", {"input_tokens": 40,
+                                                 "output_tokens": 9}), "a2")
+
+    # The end mark arrives while the background Stop hook waits: the turn is
+    # complete, its last request counted in it. Mutation: no wait loop in
+    # turn() (the read would stop at the first look: partial, no f2).
+    tw = tmp / "ev-wait.jsonl"
+    transcript(tw, closed + [uid(dict(user("go on"), promptId="P2"), "u1"),
+                             uid(asst("f1", "working", tool=True), "a1")])
+    got, _, took = run_sender([("agent_turn_ended", {
+        "hook_event_name": "Stop", "transcript_path": str(tw),
+        "prompt_id": "P2", "last_assistant_message": "the last word"},
+        (0.4, append(tw, [final_rec] + STOP_MARKS)))])
+    d = got[0]["data"] if len(got) == 1 else {}
+    check("a background Stop waits for the turn's end mark, then sends the "
+          "whole turn: complete, with its own last request",
+          d.get("partial") is False and d.get("ended_by") == "stop"
+          and d.get("text") == "working\n\nthe last word"
+          and d.get("hook_final") == "the last word"
+          and d.get("tokens", {}).get("requests") == 2
+          and d.get("tokens", {}).get("output_tokens") == 10
+          and d.get("turn_key") == "u1" and 0.3 < took[0] < 2.5,
+          "%s %.2fs" % (str(d)[:400], took[0]))
+
+    # The end mark already in AND the next turn already begun (its prompt
+    # follows at once): the prompt id says which turn is this one.
+    # Mutation: open_turn_start without the prompt-id test (the records
+    # after the last mark would read as this turn, still open: a wait to
+    # the bound, then the NEXT turn's prompt sent as partial).
+    tb = tmp / "ev-beat.jsonl"
+    transcript(tb, closed + [uid(dict(user("go on"), promptId="P2"), "u1"),
+                             final_rec] + STOP_MARKS
+               + [uid(dict(user("next one"), promptId="P3"), "u3")])
+    got, _, took = run_sender([("agent_turn_ended", {
+        "hook_event_name": "Stop", "transcript_path": str(tb),
+        "prompt_id": "P2", "last_assistant_message": "the last word"},
+        None)])
+    d = got[0]["data"] if len(got) == 1 else {}
+    check("when the end mark beat the read and the next prompt follows it, "
+          "the payload's prompt id picks this turn, at once",
+          d.get("turn_key") == "u1" and d.get("partial") is False
+          and d.get("text") == "the last word" and took[0] < 2.0,
+          "%s %.2fs" % (str(d)[:300], took[0]))
+
+    # Interrupt (Esc): no Stop and no stop mark; the turn ends at the user
+    # record naming the cut message (F31). Mutation: end_mark without the
+    # interruptedMessageId arm (the turn would wait out and go partial).
+    ti = tmp / "ev-int.jsonl"
+    transcript(ti, closed + [uid(dict(user("write a lot"), promptId="P4"),
+                                 "u4")])
+    got, _, _ = run_sender([("agent_turn_ended", {
+        "hook_event_name": "Interrupt", "transcript_path": str(ti),
+        "prompt_id": "P4", "source": "user", "reason": "stop",
+        "via": "terminal"},
+        (0.3, append(ti, [uid(dict(asst("i1", "1. Paris, the"),
+                                   isAbortedMidStream=True), "a4"),
+                          uid({"type": "user", "interruptedMessageId": "i1",
+                               "message": {"content": [{
+                                   "type": "text", "text":
+                                   "[Request interrupted by user]"}]}},
+                              "u5")])))])
+    d = got[0]["data"] if len(got) == 1 else {}
+    check("an interrupted turn is recorded as ended by interrupt: its cut "
+          "text, its tokens, the interrupt's source in provider_data",
+          d.get("ended_by") == "interrupt" and d.get("partial") is False
+          and d.get("text") == "1. Paris, the" and d.get("hook_final") is None
+          and d.get("tokens", {}).get("requests") == 1
+          and d.get("provider_data", {}).get("source") == "user",
+          str(d)[:400])
+
+    # StopFailure: the turn ends at the harness's API-error record, which
+    # is shown text but not a model request. Mutation: usage_by_message
+    # counting isApiErrorMessage records (requests would be 2).
+    tf_ = tmp / "ev-fail.jsonl"
+    err = uid(dict(asst("e-uuid", "API Error: output limit",
+                        {"input_tokens": 0, "output_tokens": 0}),
+                   isApiErrorMessage=True), "a6")
+    transcript(tf_, closed + [uid(dict(user("long please"), promptId="P6"),
+                                  "u6"),
+                              uid(asst("r1", None, tool=True), "a5")])
+    got, _, _ = run_sender([("agent_turn_ended", {
+        "hook_event_name": "StopFailure", "transcript_path": str(tf_),
+        "prompt_id": "P6", "error": "max_output_tokens",
+        "last_assistant_message": "API Error: output limit"},
+        (0.3, append(tf_, [err])))])
+    d = got[0]["data"] if len(got) == 1 else {}
+    check("a turn an API error ended: ended_by api_error, the error type in "
+          "provider_data, the error record not counted as a request",
+          d.get("ended_by") == "api_error" and d.get("partial") is False
+          and d.get("text") == "API Error: output limit"
+          and d.get("tokens", {}).get("requests") == 1
+          and d.get("provider_data", {}).get("error") == "max_output_tokens",
+          str(d)[:400])
+
+    # SessionEnd is the backstop for the launch's last turn (F29): the same
+    # key as the Stop's report, so the collector writes the turn once.
+    # Mutation: no turn_key dedup in _on_agent_turn_ended (two events).
+    tsx = tmp / "ev-end.jsonl"
+    transcript(tsx, closed + [uid(dict(user("go on"), promptId="P2"), "u1"),
+                              final_rec] + STOP_MARKS)
+    got, _, took = run_sender([
+        ("agent_turn_ended", {"hook_event_name": "Stop",
+                              "transcript_path": str(tsx), "prompt_id": "P2",
+                              "last_assistant_message": "the last word"},
+         None),
+        ("agent_turn_ended", {"hook_event_name": "SessionEnd",
+                              "transcript_path": str(tsx),
+                              "reason": "prompt_input_exit"}, None)])
+    check("SessionEnd's backstop for a turn already reported is dropped: "
+          "one event per turn",
+          len(got) == 1 and got[0]["data"]["turn_key"] == "u1",
+          str([e["data"].get("turn_key") for e in got]))
+    # ...and when the Stop never got through (killed at exit), the backstop
+    # IS the record, sent without waiting. Mutation: the backstop waiting
+    # for an end mark (TURN_WAIT on every exit), or returning None.
+    got, _, took = run_sender([
+        ("agent_turn_ended", {"hook_event_name": "SessionEnd",
+                              "transcript_path": str(tsx),
+                              "reason": "prompt_input_exit"}, None)])
+    d = got[0]["data"] if len(got) == 1 else {}
+    check("a last turn whose own hook never reported is sent by SessionEnd, "
+          "complete, ended_by read from its end mark",
+          d.get("turn_key") == "u1" and d.get("ended_by") == "stop"
+          and d.get("partial") is False and d.get("text") == "the last word"
+          and took[0] < 2.0, "%s %.2fs" % (str(d)[:300], took[0]))
+    # A turn the exit cut off (no end mark) is sent as such; an empty
+    # transcript sends nothing. Mutation: the `backstop and not any(_chat)`
+    # return removed (an empty event); ended_by from the hook name.
+    tcut = tmp / "ev-cut.jsonl"
+    transcript(tcut, closed + [uid(user("half done"), "u7"),
+                               uid(asst("h1", "half", tool=True), "a7")])
+    tnone = tmp / "ev-none.jsonl"
+    transcript(tnone, [{"type": "system", "subtype": "local_command"}])
+    got, _, took = run_sender([
+        ("agent_turn_ended", {"hook_event_name": "SessionEnd",
+                              "transcript_path": str(tcut)}, None),
+        ("agent_turn_ended", {"hook_event_name": "SessionEnd",
+                              "transcript_path": str(tnone)}, None)])
+    d = got[0]["data"] if got else {}
+    check("a turn the exit cut off is sent as ended_by session_end, partial; "
+          "a transcript with no turn sends nothing",
+          len(got) == 1 and d.get("ended_by") == "session_end"
+          and d.get("partial") is True and d.get("text") == "half"
+          and max(took) < 2.0, "%s %s" % (str(d)[:300], took))
+    # The same key from another provider session is another turn.
+    # Mutation: keying the dedup by turn_key alone.
+    got, _, _ = run_sender([
+        ("agent_turn_ended", {"hook_event_name": "SessionEnd",
+                              "transcript_path": str(tsx)}, None),
+        ("agent_turn_ended", {"hook_event_name": "SessionEnd",
+                              "transcript_path": str(tsx),
+                              "session_id": "other-session"}, None)])
+    check("the turn key is per provider session",
+          len(got) == 2, str([e["data"].get("provider_session_id")
+                              for e in got]))
+
+    # A turn whose end mark never came (an interrupt during a tool call can
+    # leave none) is reported partial; the next turn's report then carries
+    # the same key, and must still be written — pointing back to it, with
+    # only its own new requests counted (refute r3, finding 1).
+    # Mutation: _on_agent_turn_ended dropping any seen key (the second
+    # turn would vanish), or not passing refs.
+    # An end mark stamped just ahead of now: a turn that ended before the
+    # collector started is an earlier launch's and is dropped (below).
+    soon = _time.strftime("%Y-%m-%dT%H:%M:%S.000Z",
+                          _time.gmtime(_time.time() + 60))
+    tn = tmp / "ev-nomark.jsonl"
+    transcript(tn, closed + [uid(dict(user("run it"), promptId="P2"), "u2"),
+                             uid(asst("n1", "running", tool=True), "a2")])
+    got, _, _ = run_sender([
+        ("agent_turn_ended", {"hook_event_name": "Interrupt",
+                              "transcript_path": str(tn), "prompt_id": "P2",
+                              "source": "user"}, None),
+        ("agent_turn_ended", {"hook_event_name": "Stop",
+                              "transcript_path": str(tn), "prompt_id": "P3",
+                              "last_assistant_message": "next answer"},
+         append(tn, [uid(dict(user("and now"), promptId="P3"), "u3"),
+                     uid(asst("n2", "next answer"), "a3"),
+                     dict(STOP_MARKS[0], timestamp=soon),
+                     dict(STOP_MARKS[1], timestamp=soon)]))])
+    check("a turn written partial does not swallow the next report with its "
+          "key: both written, the second refs the first, no request twice",
+          len(got) == 2 and got[0]["data"]["partial"] is True
+          and got[1]["data"]["partial"] is False
+          and got[0]["data"]["turn_key"] == got[1]["data"]["turn_key"] == "u2"
+          and got[1]["refs"] == [got[0]["id"]]
+          and got[0]["data"]["tokens"]["requests"] == 1
+          and got[1]["data"]["tokens"]["requests"] == 1
+          # Mutation: ended_at not taken from the end mark.
+          and got[1]["data"]["ended_at"] == soon
+          and got[0]["data"]["ended_at"] is None,
+          str([(e["data"].get("turn_key"), e["data"].get("partial"),
+                e["refs"]) for e in got]))
+
+    # A resumed conversation that exits before a turn of its own: the
+    # backstop finds the earlier launch's last turn, which ended before this
+    # launch began, and it is not written again here (build r3 divergence
+    # consult). Mutation: dropping the ended_at < start test.
+    told = tmp / "ev-resumed.jsonl"
+    transcript(told, [uid(user("earlier"), "u0"),
+                      uid(asst("e1", "earlier answer"), "a0"),
+                      dict(STOP_MARKS[0], timestamp="2026-12-01T10:00:00Z"),
+                      dict(STOP_MARKS[1], timestamp="2026-12-01T10:00:00Z")])
+    got, _, _ = run_sender([
+        ("agent_turn_ended", {"hook_event_name": "SessionEnd",
+                              "transcript_path": str(told)}, None)])
+    check("a resumed launch's backstop does not re-log the earlier launch's "
+          "last turn", got == [], str([e["data"] for e in got])[:300])
+
+    # A local command just before /exit writes user records after the last
+    # end mark; SessionEnd reports the last turn WITH output, never those
+    # (refute r3, finding 2). Mutation: the backstop taking its start from
+    # open_turn_start (an event with no text, ended_by session_end).
+    tlc = tmp / "ev-localcmd.jsonl"
+    transcript(tlc, closed + [
+        uid({"type": "user", "message": {"content":
+             "<command-name>/model</command-name>"}}, "u8"),
+        uid({"type": "user", "message": {"content":
+             "<local-command-stdout>Set model</local-command-stdout>"}},
+            "u9")])
+    got, _, _ = run_sender([
+        ("agent_turn_ended", {"hook_event_name": "SessionEnd",
+                              "transcript_path": str(tlc),
+                              "prompt_id": "P-fresh"}, None)])
+    d = got[0]["data"] if len(got) == 1 else {}
+    check("local commands before the exit are no turn: SessionEnd reports "
+          "the last turn with output",
+          d.get("turn_key") == "u0" and d.get("text") == "earlier answer"
+          and d.get("ended_by") == "stop" and d.get("partial") is False,
+          str([e["data"] for e in got])[:400])
+
+    # Compaction: the boundary is written after the sync hooks (F31); this
+    # compaction's is the one before the summary record carrying the
+    # payload's prompt id. Mutation: taking the last boundary regardless
+    # (the earlier 900/50 below), or not waiting for it.
+    tc_ = tmp / "ev-compact.jsonl"
+    transcript(tc_, [{"type": "system", "subtype": "compact_boundary",
+                      "compactMetadata": {"preTokens": 900,
+                                          "postTokens": 50}},
+                     {"type": "user", "isCompactSummary": True,
+                      "promptId": "C1", "message": {"content": "s1"}}])
+    got, _, _ = run_sender([("context_compacted", {
+        "hook_event_name": "PostCompact", "transcript_path": str(tc_),
+        "prompt_id": "C2", "trigger": "manual", "compact_summary": "s2"},
+        (0.3, append(tc_, [{"type": "system", "subtype": "compact_boundary",
+                            "compactMetadata": {"preTokens": 26131,
+                                                "postTokens": 5367}},
+                           {"type": "user", "isCompactSummary": True,
+                            "promptId": "C2",
+                            "message": {"content": "s2"}}])))])
+    d = got[0]["data"] if len(got) == 1 else {}
+    check("a compaction's token counts come from its own boundary, waited for",
+          d.get("pre_tokens") == 26131 and d.get("post_tokens") == 5367,
+          str(d)[:300])
+
+    # /afk is logged, then blocked so it costs no turn (F33); any other
+    # prompt prints nothing. Mutation: no AFK_BLOCK print; printing for
+    # every prompt; printing instead of sending.
+    got, outs, _ = run_sender([
+        ("prompt_submitted", {"prompt": "/afk"}, None),
+        ("prompt_submitted", {"prompt": "/afkish"}, None),
+        ("prompt_submitted", {"prompt": "back now"}, None)])
+    blk = {}
+    try:
+        blk = json.loads(outs[0])
+    except ValueError:
+        pass
+    check("/afk is logged with its name and then blocked; other prompts "
+          "print nothing",
+          [e["data"]["command"] for e in got] == ["afk", "afkish", None]
+          and got[0]["data"]["counted"] is False
+          and blk.get("decision") == "block"
+          and blk.get("hookSpecificOutput", {}).get(
+              "suppressOriginalPrompt") is True
+          and outs[1] == "" and outs[2] == "", str(outs)[:300])
+
+    # Redaction labelled by kind (D22). Mutation: dropping EXTRA_SECRETS, a
+    # bare [REDACTED] label, or a single count.
+    secrets = ("key sk-ant-api03-" + "k" * 30 + " gh ghp_" + "a" * 36
+               + " pat github_pat_11ABCDEFG0" + "x" * 12 + "_" + "y" * 59
+               + " oauth gho_" + "b" * 36 + " aws AKIAIOSFODNN7EXAMPLE"
+               + " not ghp_short nor AKIAshort")
+    got, _, _ = run_sender([("prompt_submitted", {"prompt": secrets}, None)])
+    d = got[0]["data"] if got else {}
+    check("each secret is replaced by its kind's label and counted per kind",
+          d.get("redactions") == {"anthropic-key": 1, "github-token": 3,
+                                  "aws-key": 1}
+          and "[REDACTED:github-token]" in d.get("text", "")
+          and "[REDACTED:aws-key]" in d.get("text", "")
+          and "ghp_short" in d.get("text", "")
+          and "AKIAshort" in d.get("text", "")
+          and "AKIAIOSFODNN7EXAMPLE" not in json.dumps(got), str(d)[:500])
+
+    # AWS secret access keys, by context only (D26): after the key's name,
+    # or on the same line as a key id, either side; the context is kept.
+    # Mutation: dropping any one aws-secret entry (fewer counted); running
+    # aws-key first (the id is gone before the same-line pattern looks, 4
+    # counted); replacing the whole match (the name is lost); dropping the
+    # 40-character run's lookbehind (N4 cut out of a longer run) or its
+    # lookahead (N3); the name pattern without spaces between its words
+    # (S7), without `[…]` (S7), without `access` optional (S8), without
+    # `=>` (S9) or without the escaped quote (S10).
+    _s = ["wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLE" + "K%02d" % i
+          for i in range(1, 11)]
+    _n = ["Zq" + "abcdefghij" * 3 + "ABCDEFGH",                  # 40, alone
+          "3f786850e387550fdab836ed7e6dc881de23001b",          # next line
+          "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEYX",         # 41
+          "Y" + "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"]    # 41
+    aws_text = "\n".join([
+        "aws_secret_access_key = " + _s[0],
+        "export AWS_SECRET_ACCESS_KEY=" + _s[1],
+        '"SecretAccessKey": "%s",' % _s[2],
+        "aws configure set aws_secret_access_key " + _s[3],
+        "AKIAIOSFODNN7EXAMPLE," + _s[4],
+        _s[5] + " ASIAIOSFODNN7EXAMPLE",
+        "AWS Secret Access Key [None]: " + _s[6],
+        'secret_key = "%s"' % _s[7],
+        ":secret_access_key => '%s'" % _s[8],
+        '{\\"SecretAccessKey\\": \\"%s\\"}' % _s[9],
+        "no context " + _n[0],
+        "AKIAIOSFODNN7EXAMPLF", _n[1],
+        "aws_secret_access_key=" + _n[2],
+        "AKIAIOSFODNN7EXAMPLG blob " + _n[3]])
+    got, _, _ = run_sender([("prompt_submitted", {"prompt": aws_text}, None)])
+    d = got[0]["data"] if got else {}
+    _out = d.get("text", "")
+    check("an AWS secret access key is redacted after its name or beside a "
+          "key id, and a bare 40-character run is not",
+          d.get("redactions") == {"aws-secret": 10, "aws-key": 4}
+          and not any(s in json.dumps(got) for s in _s)
+          and all(n in _out for n in _n)
+          and "aws_secret_access_key = [REDACTED:aws-secret]\n" in _out
+          and '"SecretAccessKey": "[REDACTED:aws-secret]",' in _out
+          and "[REDACTED:aws-key],[REDACTED:aws-secret]" in _out
+          and "AWS Secret Access Key [None]: [REDACTED:aws-secret]" in _out,
+          str(d)[:900])
+    # The same-line patterns stay linear on a long line (the strings reach
+    # redaction uncut, up to the 4 MiB message cap). Mutation: an unbounded
+    # gap (`[^\n]*?`) — quadratic, minutes on this line.
+    _long = " ".join("AKIAIOSFODNN7EXAMPL%d" % (i % 10) for i in range(48000))
+    import time as _rt
+    _t0 = _rt.monotonic()
+    ev.scrub({"t": _long})
+    _dt = _rt.monotonic() - _t0
+    check("redaction of a 1 MB line of key ids finishes in seconds",
+          _dt < 10, "%.1fs" % _dt)
+
+    # Every regex the collector runs on text a session sent stays linear
+    # (review r1, A1; criterion 13): `re` holds the GIL, so one pattern that
+    # backtracks on a long run stalls the launcher. The test iterates
+    # `sender_text_patterns()`, keyed "<name>#<n>" (n-th entry of that
+    # name), and fails on an entry with no probe — a pattern added there
+    # later is covered by construction. A probe is (prefix, unit, k, key,
+    # tail): prefix + unit*k + key must MATCH as the collector asks it, so
+    # the unit really is a run the pattern repeats (for the name pattern,
+    # the separator itself); prefix + unit*N + tail, N chars of units, is
+    # then timed by the monotonic clock in a child killed at PROBE_KILL s.
+    # Bound and kill leave 10x headroom both ways: every probe of today's
+    # tree runs under BOUND/10, and the r4 separator takes ~46 s at N.
+    # A probe times the run AFTER its prefix, so each seam (after the name,
+    # after the bracket group, after the operator) has a prefix of its own.
+    # Mutation: restoring `[ \t]*(?:=>|[:= \t])[ \t]*` in aws-secret#1
+    # (killed at 5 s); `[ \t]*` added after the bracket group's `\]` (the
+    # "[None]" probes); a pattern added to sender_text_patterns() with no
+    # probe; a probe whose run is not the pattern's (no match).
+    _S40 = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+    _ID = "AKIAIOSFODNN7EXAMPLE"
+    PROBES = {
+        "anthropic-key#1": [("sk-ant-api03-", "A", 20, "", "!"),
+                            ("sk-ant-", "a", 4, "03-" + "A" * 20, "!"),
+                            ("", "sk-ant-", 1, "api03-" + "A" * 20, "!")],
+        "github-token#1": [("ghp_", "a", 36, "", "!"),
+                           ("github_pat_", "a", 22, "", "!"),
+                           ("", "ghp_", 1, "a" * 36, "!")],
+        "aws-secret#1": [("secret key", " ", 1, _S40, "!"),
+                         ("secret key", "\t", 1, _S40, "!"),
+                         ("secret key:", " ", 1, _S40, "!"),
+                         ("secret key =>", " ", 1, _S40, "!"),
+                         ("secret key", " ", 1, "[None]: " + _S40, "!"),
+                         ("secret key [None]", " ", 1, ": " + _S40, "!"),
+                         ("secret key [None]:", " ", 1, _S40, "!"),
+                         ("", "secret key ", 1, _S40, "!")],
+        "aws-secret#2": [(_ID, " ", 1, _S40, "!"),
+                         (_ID + " ", "a", 40, "", "!"),
+                         ("", _ID + " ", 1, _S40, "!")],
+        "aws-secret#3": [("", "a", 40, " " + _ID, "!"),
+                         (_S40, " ", 1, _ID, "!"),
+                         ("", _S40 + " ", 1, _ID, "!")],
+        "aws-key#1": [("AKIA", "A", 16, "", "!"),
+                      ("", "AKIA", 1, "A" * 16, "!")],
+        "injected#1": [("Another Claude session sent a message:", " ", 1,
+                        "<agent-message", "x")],
+        "slash-command#1": [("", " ", 1, "/afk", "x"),
+                            ("/a", "b", 1, "", "!")],
+    }
+    RUN_CHARS, BOUND, PROBE_KILL = 50_000, 0.5, 5.0
+    _reg, _seen = {}, {}
+    for _name, _rx, _how in ev.sender_text_patterns():
+        _seen[_name] = _seen.get(_name, 0) + 1
+        _reg["%s#%d" % (_name, _seen[_name])] = (_rx, _how)
+    check("every regex the collector runs on sender text has a probe, and "
+          "every probe names one",
+          set(_reg) == set(PROBES) and all(PROBES.values())
+          and all(rx is not None for rx, _ in _reg.values()),
+          "no probe: %s; stale: %s; unloaded: %s" % (
+              sorted(set(_reg) - set(PROBES)), sorted(set(PROBES) - set(_reg)),
+              sorted(k for k, (rx, _) in _reg.items() if rx is None)))
+    # The registry is the whole set: every compiled pattern lib/events.py
+    # holds is in it (one exemption, below), every `_pattern(...)` it loads
+    # is in it, and no function compiles or runs a regex of its own.
+    # Mutation: a `re.search(...)` in a handler, a new module-level
+    # pattern, or a `_pattern` load kept out of sender_text_patterns().
+    import ast as _ast
+    _src = (root / "lib/events.py").read_text()
+    _ids = {id(rx) for rx, _ in _reg.values()}
+    # _SESSION_ID_RE runs on launch ids gc makes and on file names in
+    # events/, never on text a session sent.
+    _exempt = {id(ev._SESSION_ID_RE)}
+    _held = []
+    for _n, _v in vars(ev).items():
+        for _x in (_v if isinstance(_v, tuple) else (_v,)):
+            for _y in (_x if isinstance(_x, tuple) else (_x,)):
+                if isinstance(_y, re.Pattern) and id(_y) not in _ids | _exempt:
+                    _held.append(_n)
+    _loose = []
+    for _fn in _ast.walk(_ast.parse(_src)):
+        if not isinstance(_fn, (_ast.FunctionDef, _ast.AsyncFunctionDef)):
+            continue
+        for _c in _ast.walk(_fn):
+            if (isinstance(_c, _ast.Call) and isinstance(_c.func, _ast.Attribute)
+                    and isinstance(_c.func.value, _ast.Name)
+                    and _c.func.value.id == "re"):
+                _loose.append("%s:%d" % (_fn.name, _c.lineno))
+            if (isinstance(_c, _ast.Call) and isinstance(_c.func, _ast.Name)
+                    and _c.func.id == "_pattern"
+                    and all(isinstance(a, _ast.Constant) for a in _c.args)
+                    and id(ev._pattern(*[a.value for a in _c.args]))
+                    not in _ids):
+                _loose.append("_pattern%r" % ([a.value for a in _c.args],))
+    check("sender_text_patterns() is every regex lib/events.py runs, bar the "
+          "launch-id check", not _held and not _loose,
+          "held: %s; loose: %s" % (_held, _loose))
+    _nomatch = []
+    for _key, _probes in PROBES.items():
+        if _key not in _reg or _reg[_key][0] is None:
+            continue
+        _rx, _how = _reg[_key]
+        for _i, (_pre, _unit, _k, _keytail, _tail) in enumerate(_probes):
+            _txt = _pre + _unit * _k + _keytail
+            if not (_rx.match(_txt) if _how == "match" else _rx.search(_txt)):
+                _nomatch.append("%s[%d]" % (_key, _i))
+    check("each probe's run is one the pattern repeats (its short form "
+          "matches)", not _nomatch, str(_nomatch))
+    _child = (
+        "import json, sys, time\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import events\n"
+        "key, pre, unit, tail, n = json.loads(sys.argv[2])\n"
+        "seen = {}\n"
+        "for name, rx, how in events.sender_text_patterns():\n"
+        "    seen[name] = seen.get(name, 0) + 1\n"
+        "    if '%s#%d' % (name, seen[name]) == key:\n"
+        "        break\n"
+        "txt = pre + unit * max(1, n // len(unit)) + tail\n"
+        "t0 = time.monotonic()\n"
+        "rx.match(txt) if how == 'match' else rx.subn('', txt)\n"
+        "print(time.monotonic() - t0)\n")
+    _slow, _times = [], {}
+    for _key, _probes in PROBES.items():
+        if _key not in _reg:
+            continue
+        for _i, (_pre, _unit, _k, _keytail, _tail) in enumerate(_probes):
+            _tag = "%s[%d] %r" % (_key, _i, _unit)
+            try:
+                _r = subprocess.run(
+                    [sys.executable, "-I", "-c", _child, str(root / "lib"),
+                     json.dumps([_key, _pre, _unit, _tail, RUN_CHARS])],
+                    capture_output=True, text=True, timeout=PROBE_KILL)
+                _secs = float(_r.stdout.strip())
+            except subprocess.TimeoutExpired:
+                _slow.append("%s killed at %.0fs" % (_tag, PROBE_KILL))
+                continue
+            except ValueError:
+                _slow.append("%s failed: %s" % (_tag, _r.stderr[-300:]))
+                continue
+            _times[_tag] = _secs
+            if _secs >= BOUND:
+                _slow.append("%s %.3fs" % (_tag, _secs))
+    check("every pattern on sender text is linear: %d-char runs of what it "
+          "repeats each finish under %.1fs" % (RUN_CHARS, BOUND),
+          not _slow and _times,
+          "; ".join(_slow) or "max %.4fs" % max(_times.values() or [0]))
+
+    # Wiring for the turn ends: the two hooks that lag run in the
+    # background, Interrupt cannot (its `async` is ignored) and SessionEnd
+    # gets its own timeout so its 1.5 s budget does not cut it (F31).
+    # Mutation: dropping `async` from the Stop entry, or SessionEnd's timeout.
+    def gc_event_entry(hk, t):
+        for grp in sj_all["hooks"].get(hk, []):
+            for h in grp.get("hooks", []):
+                if h.get("command", "").endswith("bin/gc-event %s" % t):
+                    return h
+        return {}
+    sj_all = json.loads((root / ".claude/settings.json").read_text())
+    check("Stop, StopFailure and PostCompact send from the background; "
+          "Interrupt does not; SessionEnd carries its own timeout",
+          gc_event_entry("Stop", "agent_turn_ended").get("async") is True
+          and gc_event_entry("StopFailure", "agent_turn_ended").get("async")
+          is True
+          and gc_event_entry("PostCompact", "context_compacted").get("async")
+          is True
+          and "async" not in gc_event_entry("Interrupt", "agent_turn_ended")
+          and gc_event_entry("SessionEnd", "agent_turn_ended").get(
+              "timeout", 0) >= 2,
+          str({h: gc_event_entry(h, "agent_turn_ended") for h in
+               ("Stop", "StopFailure", "Interrupt", "SessionEnd")})[:500])
+
+    # The report script reads EV-S1's log as written above: a row per
+    # counted prompt, and the turn total. Mutation: rows for uncounted
+    # prompts; totals from a different type.
+    evs1 = ev.load_events(ltasks / "EV-S1")
+    n_counted = sum(1 for e in evs1 if e["type"] == "prompt_submitted"
+                    and e["data"].get("counted"))
+    n_turns = sum(1 for e in evs1 if e["type"] == "agent_turn_ended")
+    rr = subprocess.run([sys.executable, str(root / "bin/gc-event-report"),
+                         "EV-S1"], cwd=str(root), capture_output=True,
+                        text=True)
+    rows = [ln for ln in rr.stdout.splitlines() if ln[:2] == "20"]
+    check("the report prints a row per operator prompt and the turn total",
+          rr.returncode == 0 and len(rows) == n_counted
+          and "agent turns:      %d" % n_turns in rr.stdout
+          and "gate open:" in rr.stdout and "tokens (turns):" in rr.stdout,
+          rr.stdout[-600:] + rr.stderr[-300:])
+    # Turn order (build r4): a turn's background report can be received
+    # after the next prompt; the report takes a turn at its `ended_at`, and
+    # a partial turn (no `ended_at`) at its `at`. Written by hand, in
+    # receipt order: P1, P2, then T1 (ended before P2), T1b (an `ended_at`
+    # with no zone, so its `at`), T2 partial, P3, T3 (no readable time, so
+    # it keeps its place after P3).
+    gc(root, "new", "evproj", "EV-RPT")
+    _rd = ltasks / "EV-RPT/events"
+    _rd.mkdir(exist_ok=True)
+
+    def _rev(i, at, etype, data):
+        return json.dumps({"v": 1, "id": "0190%04d-0000-7000-8000-000000000000"
+                           % i, "at": at, "type": etype, "actor": "x",
+                           "task": "EV-RPT", "stage": "plan", "round": 1,
+                           "phase": "work", "session": "L1", "refs": [],
+                           "data": data})
+    (_rd / "L1.jsonl").write_text("\n".join([
+        _rev(1, "2026-12-24T10:00:00.000Z", "prompt_submitted",
+             {"text": "a", "counted": True}),
+        _rev(2, "2026-12-24T10:01:00.000Z", "prompt_submitted",
+             {"text": "bb", "counted": True}),
+        _rev(3, "2026-12-24T10:01:02.000Z", "agent_turn_ended",
+             {"text": "x" * 7, "partial": False,
+              "ended_at": "2026-12-24T10:00:30.000Z"}),
+        _rev(4, "2026-12-24T10:01:30.000Z", "agent_turn_ended",
+             {"text": "z", "partial": False,
+              "ended_at": "2026-12-24T10:01:20.000"}),
+        _rev(5, "2026-12-24T10:02:00.000Z", "agent_turn_ended",
+             {"text": "y" * 5, "partial": True, "ended_at": None}),
+        _rev(6, "2026-12-24T10:02:10.000Z", "prompt_submitted",
+             {"text": "ccc", "counted": True}),
+        _rev(7, "unreadable", "agent_turn_ended",
+             {"text": "w" * 4, "partial": True, "ended_at": None})]) + "\n")
+    rr = subprocess.run([sys.executable, str(root / "bin/gc-event-report"),
+                         "EV-RPT"], cwd=str(root), capture_output=True,
+                        text=True)
+    rows = [ln.split() for ln in rr.stdout.splitlines() if ln[:2] == "20"]
+    # Columns: date, time, stage, round, phase, gap, shown, reply.
+    # Mutation: processing in receipt order (P2 shows 0); the gap from a
+    # turn's `at` (P2's 0:30 goes negative); no `at` fallback for a partial
+    # turn (T2 sorts beside T1b); comparing a zoneless time (the sort
+    # raises); no carried time for T3 (it sorts first, P1 shows 4).
+    check("the report counts a turn on the row of the prompt it answered "
+          "(ended_at, else at), and the gap runs from it",
+          rr.returncode == 0 and [r[5:] for r in rows] == [
+              ["-", "0", "1"], ["0:30", "7", "2"], ["0:10", "6", "3"]]
+          and "agent turns:      4" in rr.stdout,
+          rr.stdout[-600:] + rr.stderr[-300:])
+    # Mutation: dropping disable-model-invocation (the model could mark the
+    # operator away itself).
+    afk = (root / ".claude/skills/afk/SKILL.md")
+    check("/afk is a skill the model cannot invoke",
+          afk.is_file() and "disable-model-invocation: true" in
+          afk.read_text())
+    doc = (root / "docs/event-log.md")
+    dtext = doc.read_text() if doc.is_file() else ""
+    check("docs/event-log.md gives the line, the types, the limit, the three "
+          "storage modes, key setup, decrypt and the lost-key warning",
+          all(k in dtext for k in (
+              "## The line", "## The types", "not proof",
+              "Local only", "Encrypted backup", "Plain commit",
+              "age-keygen", "age --decrypt", "Losing the private key",
+              "Context and usage are never one field",
+              "What later V2 pieces are expected to add")),
+          [k for k in ("## The line", "not proof", "age --decrypt")
+           if k not in dtext])
+
+    # Memory: the collector's tables are keyed by values a sender chooses;
+    # keys are cut and tables capped. Mutation: storing raw ids, no cap.
+    col7 = ev.Collector(le6, Path(_tf.mkdtemp(prefix="gcev-")))
+    old_kept = ev.MAX_KEPT
+    ev.MAX_KEPT = 5
+    try:
+        for i in range(12):
+            ev.sum_usage({"%03d" % i + "x" * 10_000: {"input_tokens": 1}},
+                         col7._usage_seen)
+            col7._on_subagent_started({"agent_id": "%03d" % i + "a" * 10_000})
+    finally:
+        ev.MAX_KEPT = old_kept
+    check("the collector's per-launch tables are bounded in keys and size",
+          len(col7._usage_seen) == 5 and len(col7._agent_started) == 5
+          and all(len(k) <= ev.MAX_KEY for k in col7._usage_seen)
+          and all(len(k) <= ev.MAX_KEY for k in col7._agent_started),
+          "%d %d" % (len(col7._usage_seen), len(col7._agent_started)))
+
+    # Criterion 8, wiring half: every session type is sent from each hook
+    # its table entry names, guarded on the socket the launcher mounts so a
+    # host session exits at once; the sender's default is the same path.
+    sj = json.loads((root / ".claude/settings.json").read_text())
+    sock_in = "%s/%s" % (ev.SOCKET_DIR_IN_CONTAINER, ev.SOCKET_NAME)
+    guard = "[ -S %s ] || exit 0;" % sock_in
+    unwired = []
+    for t in ev.SENDER_TYPES:
+        for hk in ev.EVENT_TYPES[t]["hooks"]:
+            cmds = [h.get("command", "") for grp in sj["hooks"].get(hk, [])
+                    for h in grp.get("hooks", [])]
+            if not any(c.startswith(guard)
+                       and c.endswith("bin/gc-event %s" % t) for c in cmds):
+                unwired.append((t, hk))
+    # Mutation: deleting any one gc-event entry from settings.json.
+    check("every session type has a gc-event entry on each of its hooks",
+          not unwired, str(unwired))
+    # Mutation: moving the mount target without the sender's default.
+    check("the sender's default socket is where the launcher mounts it",
+          'DEFAULT_SOCKET = "%s"' % sock_in
+          in (root / "bin/gc-event").read_text())
+
+    print("\n== GC2-001: event-log storage — local, encrypted backup, plain ==")
+    # `.gc/settings.json` names where a launch's event file goes:
+    # "local" (default), "encrypted" (gzip + age to eventLogRecipient,
+    # committed under event-backups/), or "plain". Each arm below sets the
+    # setting, launches a fresh task through the real `gc launch`, and
+    # reads the result off disk and git. The settings file is restored
+    # after the block, so later checks see what earlier sections left.
+    import gzip as _gz
+    import hashlib as _hl
+    st_cfg = root / ".gc" / "settings.json"
+    st_orig = st_cfg.read_bytes() if st_cfg.is_file() else None
+    st_base = json.loads(st_orig) if st_orig else {}
+    st_key = "age1" + "q" * 58
+    st_marker = "zebra-quokka-storage-marker-7731"
+    st_gi = root / ".gitignore"
+    st_gi_orig = st_gi.read_bytes()
+
+    def st_settings(**kw):
+        st_cfg.parent.mkdir(exist_ok=True)
+        st_cfg.write_text(json.dumps(dict(st_base, **kw)))
+
+    # `age` runs in the base image (D30, D31): the stub docker plays it
+    # (`run ... --entrypoint age`, GC_AGE_MODE) and answers the base's age
+    # label (GC_STUB_AGE_LABEL). A HOST `age` is first on PATH in every
+    # arm and records any call: D31 says it is never used.
+    st_age = tmp / "ev-host-age"
+    st_age.mkdir()
+    st_host_age_log = tmp / "ev-host-age-calls.log"
+    (st_age / "age").write_text(
+        "#!/bin/sh\necho \"$@\" >> %s\nexit 0\n" % st_host_age_log)
+    (st_age / "age").chmod(0o755)
+    st_n = [0]
+
+    def st_env(age=True, mode="ok", script=None):
+        """senv with a fresh age log; `age` False: the base image has no
+        age label (built before it)."""
+        st_n[0] += 1
+        log = tmp / ("ev-age-log-%d.jsonl" % st_n[0])
+        e = dict(senv, GC_AGE_LOG=str(log), GC_AGE_MODE=mode,
+                 GC_STUB_AGE_LABEL="1" if age else "0",
+                 PATH="%s:%s" % (st_age, senv["PATH"]))
+        if script:
+            e["GC_EV_SCRIPT"] = script
+        return e, log
+
+    def st_state():
+        """The state the launch wrote for the status line's marker, as the
+        stub container saw it in the socket directory."""
+        try:
+            return json.loads(argv_rec.read_text()).get("state")
+        except (OSError, ValueError):
+            return None
+
+    def st_calls(log):
+        return [json.loads(ln) for ln in log.read_text().splitlines()] \
+            if log.exists() else []
+
+    def st_head():
+        return sh(root, "git", "rev-parse", "HEAD").stdout.strip()
+
+    def st_ids(slug):
+        d = ltasks / slug / "events"
+        return {p.name[:-len(".jsonl")] for p in d.glob("*.jsonl")
+                if p.name != ev.HOST_FILE} if d.is_dir() else set()
+
+    def st_bk(slug, lid):
+        return ltasks / slug / "event-backups" / (lid + ".jsonl.gz.age")
+
+    def st_launch(slug, env, new=False):
+        """One launch; returns (result, new launch ids, head before)."""
+        before, h0 = st_ids(slug), st_head()
+        r = gc_tty(root, "launch", slug, "plan", *(("--new",) if new else ()),
+                   *lmode, env=env)
+        return r, sorted(st_ids(slug) - before), h0
+
+    st_mode_re = re.compile(r"^gc launch: event log: (local only|"
+                            r"encrypted backup to|plain)")
+
+    def st_mode_lines(r):
+        return [ln for ln in r.stderr.splitlines() if st_mode_re.match(ln)]
+
+    def st_fail_lines(r):
+        return [ln for ln in r.stderr.splitlines()
+                if "FAILED" in ln and "No plain text is committed" in ln]
+
+    def st_changed(rev="HEAD"):
+        return sh(root, "git", "diff-tree", "--no-commit-id", "--name-only",
+                  "-r", rev).stdout.split()
+
+    st_states = []
+    try:
+        # --- local: no settings key at all ---
+        st_settings()
+        gc(root, "new", "evproj", "EV-ST-L0")
+        r, ids, h0 = st_launch("EV-ST-L0", st_env(age=False)[0])
+        st_states.append(("L0", st_state()))
+        ml = st_mode_lines(r)
+        # Mutation: not printing the mode line, or printing it twice (e.g.
+        # once before and once after the container).
+        check("storage: a launch with no storage setting prints exactly one "
+              "event-log mode line, saying local only",
+              r.returncode == 0 and len(ml) == 1 and "local only" in ml[0],
+              r.stderr[-500:])
+        # Mutation: backing up / committing when no recipient is set
+        # (defaulting the mode to "encrypted").
+        check("storage: with no setting a launch writes no event-backups/ "
+              "and adds no commit",
+              len(ids) == 1 and not (ltasks / "EV-ST-L0/event-backups").exists()
+              and st_head() == h0, "%s %s" % (ids, r.stderr[-300:]))
+
+        # --- local, explicit, with a working age on PATH ---
+        st_settings(eventLogStorage="local", eventLogRecipient=st_key)
+        gc(root, "new", "evproj", "EV-ST-L1")
+        env, log = st_env()
+        r, ids, h0 = st_launch("EV-ST-L1", env)
+        st_states.append(("L1", st_state()))
+        ml = st_mode_lines(r)
+        # Mutation: the mode line deriving "encrypted" from the recipient
+        # alone, ignoring an explicit "local".
+        check("storage: explicit local mode prints one line saying local "
+              "only, even with a recipient named",
+              r.returncode == 0 and len(ml) == 1 and "local only" in ml[0],
+              r.stderr[-500:])
+        # Mutation: _event_log_backup running whenever a recipient is set
+        # (the stub would be called and a backup committed).
+        check("storage: explicit local mode never calls age, writes no "
+              "event-backups/ and adds no commit",
+              len(ids) == 1 and not st_calls(log)
+              and not (ltasks / "EV-ST-L1/event-backups").exists()
+              and st_head() == h0, "%s %s" % (ids, st_calls(log)))
+
+        # --- an unusable setting: local only, and the line says why ---
+        st_settings(eventLogStorage="cloud")
+        gc(root, "new", "evproj", "EV-ST-U")
+        r, ids, h0 = st_launch("EV-ST-U", st_env()[0])
+        st_states.append(("U", st_state()))
+        ml = st_mode_lines(r)
+        # Mutation: classifying an unusable setting as anything but local.
+        check("storage: an unusable storage setting is local only, says why "
+              "in its one mode line, and commits nothing",
+              r.returncode == 0 and len(ml) == 1
+              and ml[0].startswith("gc launch: event log: local only — the "
+                                   "storage setting is unusable")
+              and st_head() == h0, r.stderr[-500:])
+
+        # --- plain: the mode line only ---
+        st_settings(eventLogStorage="plain")
+        gc(root, "new", "evproj", "EV-ST-P")
+        r, ids, h0 = st_launch("EV-ST-P", st_env()[0])
+        st_states.append(("P", st_state()))
+        ml = st_mode_lines(r)
+        # Mutation: plain falling through to the local-only wording.
+        check("storage: plain mode prints one mode line naming plain",
+              r.returncode == 0 and len(ml) == 1
+              and ml[0].startswith("gc launch: event log: plain"),
+              r.stderr[-500:])
+        # The engine's ignore line is still there: the line says nothing
+        # will be committed, and nothing is. Mutation: the mode line not
+        # asking git (it would promise a commit that never comes).
+        check("storage: plain mode with events/ still ignored says nothing "
+              "is committed, and commits nothing",
+              len(ml) == 1 and "still excludes events/" in ml[0]
+              and st_head() == h0, ml)
+
+        # --- encrypted, but the base image has no age yet (5a: "waits") ---
+        st_settings(eventLogStorage="encrypted", eventLogRecipient=st_key)
+        gc(root, "new", "evproj", "EV-ST-F0")
+        env, log = st_env(age=False)
+        r, ids, h0 = st_launch("EV-ST-F0", env)
+        st_states.append(("F0", st_state()))
+        ml = st_mode_lines(r)
+        # Mutation: classifying "encrypted" from the setting alone (the line
+        # would promise a backup that cannot happen).
+        check("storage: encrypted mode with a base image that lacks age says "
+              "in its one mode line that the backup waits",
+              len(ml) == 1 and "encrypted backup to" in ml[0]
+              and "the backup waits until age is available" in ml[0],
+              r.stderr[-500:])
+        # Mutation: running the backup anyway when the image cannot encrypt
+        # (age is run, a FAILED line), letting an error escape, committing.
+        check("storage: with no age in the image, the launch runs no age, "
+              "writes no backup, commits nothing, exits 0 and says the "
+              "backup waits",
+              r.returncode == 0 and len(ids) == 1 and not st_calls(log)
+              and not os.path.lexists(st_bk("EV-ST-F0", ids[0]))
+              and st_head() == h0 and not st_fail_lines(r)
+              and "event log: backup waits until age is available" in r.stderr
+              and "Traceback" not in r.stderr,
+              "rc=%s %s %s" % (r.returncode, ids, r.stderr[-500:]))
+        # Nothing to commit is not a failed commit. Mutation: dropping the
+        # `if not pending: return` (gc_commit returns False for nothing
+        # staged, and the line would claim a commit failed).
+        check("storage: a launch with nothing to commit does not say a "
+              "commit failed", "could not be committed" not in r.stderr,
+              r.stderr[-400:])
+
+        # --- 5b: age exits non-zero, writing nothing ---
+        gc(root, "new", "evproj", "EV-ST-F1")
+        env, log = st_env(mode="fail")
+        r, f1_ids, h0 = st_launch("EV-ST-F1", env)
+        ml = st_mode_lines(r)
+        # Mutation: ignoring age's exit code (treating any run as success).
+        check("storage: age exiting non-zero fails closed — no backup, no "
+              "commit, exit 0, one FAILED line",
+              r.returncode == 0 and len(f1_ids) == 1 and len(st_calls(log)) == 1
+              and not st_bk("EV-ST-F1", f1_ids[0]).exists()
+              and not os.path.lexists(st_bk("EV-ST-F1", f1_ids[0]))
+              and st_head() == h0 and len(st_fail_lines(r)) == 1,
+              "rc=%s %s %s" % (r.returncode, f1_ids, r.stderr[-500:]))
+        # Mutation: the mode line keyed on the outcome rather than the
+        # classification (an age that is there but fails is "encrypted").
+        check("storage: encrypted mode with age in the image prints one mode "
+              "line naming the encrypted backup, with no waits warning",
+              len(ml) == 1 and "encrypted backup to" in ml[0]
+              and "waits" not in ml[0], r.stderr[-500:])
+
+        # --- 5c: age writes output, THEN exits non-zero ---
+        gc(root, "new", "evproj", "EV-ST-F2")
+        env, log = st_env(mode="partial")
+        r, ids, h0 = st_launch("EV-ST-F2", env)
+        # Mutation: having age write straight to the final name (or
+        # checking only that the output file is non-empty): the partial
+        # ciphertext would then sit at the backup name.
+        check("storage: age that writes output then exits non-zero leaves "
+              "nothing at the backup name — no commit, exit 0, one "
+              "FAILED line",
+              r.returncode == 0 and len(ids) == 1 and len(st_calls(log)) == 1
+              and not os.path.lexists(st_bk("EV-ST-F2", ids[0]))
+              and st_head() == h0 and len(st_fail_lines(r)) == 1,
+              "rc=%s %s %s" % (r.returncode, ids, r.stderr[-500:]))
+
+        # --- 5d: the run exits 0 but its output is not age ciphertext ---
+        gc(root, "new", "evproj", "EV-ST-F3")
+        env, log = st_env(mode="plain")
+        r, ids, h0 = st_launch("EV-ST-F3", env)
+        # Mutation: dropping the AGE_HEADER test (whatever the run printed,
+        # here the gzip plaintext, would be linked in and committed).
+        check("storage: a run that exits 0 without age's header leaves "
+              "nothing at the backup name — no commit, one FAILED line",
+              r.returncode == 0 and len(ids) == 1 and len(st_calls(log)) == 1
+              and not os.path.lexists(st_bk("EV-ST-F3", ids[0]))
+              and st_head() == h0 and len(st_fail_lines(r)) == 1
+              and "not shaped as age ciphertext" in r.stderr,
+              "rc=%s %s %s" % (r.returncode, ids, r.stderr[-500:]))
+
+        # --- 5e: age's header, but one byte cut or one byte added ---
+        # Mutation: checking the header alone (dropping age_shaped's length
+        # test): a truncated or padded ciphertext would be kept for good,
+        # and fail only at decrypt.
+        for _sl, _mode in (("EV-ST-F4", "short"), ("EV-ST-F5", "long")):
+            gc(root, "new", "evproj", _sl)
+            env, log = st_env(mode=_mode)
+            r, ids, h0 = st_launch(_sl, env)
+            check("storage: age output with the right header but one byte "
+                  "%s leaves nothing at the backup name — no commit, one "
+                  "FAILED line" % ("cut" if _mode == "short" else "added"),
+                  r.returncode == 0 and len(ids) == 1
+                  and len(st_calls(log)) == 1
+                  and not os.path.lexists(st_bk(_sl, ids[0]))
+                  and st_head() == h0 and len(st_fail_lines(r)) == 1
+                  and "not shaped as age ciphertext" in r.stderr,
+                  "rc=%s %s %s" % (r.returncode, ids, r.stderr[-500:]))
+
+        # --- 3 + 7: success, with a hand-written dead-launcher file ---
+        gc(root, "new", "evproj", "EV-ST-OK")
+        dead_id = "0190dead-0000-7000-8000-00000000dead"
+        (ltasks / "EV-ST-OK/events").mkdir(exist_ok=True)
+        (ltasks / ("EV-ST-OK/events/%s.jsonl" % dead_id)).write_text(
+            json.dumps({"id": "x1", "type": "session_started",
+                        "session": dead_id, "data": {}}) + "\n"
+            + json.dumps({"id": "x2", "type": "prompt_submitted",
+                          "session": dead_id, "data": {}}) + "\n")
+        st_script = tmp / "ev-storage-script.json"
+        st_script.write_text(json.dumps([
+            ["prompt_submitted", {"session_id": "st-sid-0001",
+                                  "prompt": "please remember " + st_marker,
+                                  "prompt_id": "pst"}, None]]))
+        env, log = st_env(script=str(st_script))
+        r, ids, h0 = st_launch("EV-ST-OK", env)
+        st_states.append(("OK", st_state()))
+        ids = [i for i in ids if i != dead_id]
+        lid = ids[0] if len(ids) == 1 else None
+        bk = st_bk("EV-ST-OK", lid) if lid else None
+        calls = st_calls(log)
+        plain_bytes = (ltasks / ("EV-ST-OK/events/%s.jsonl" % lid)).read_bytes() \
+            if lid else b""
+        # Sanity for the leak check below: the marker DID reach the plain
+        # event file, so its absence from git means something.
+        check("storage: the scripted prompt reached the launch's plain event "
+              "file (precondition for the leak check)",
+              st_marker.encode() in plain_bytes, plain_bytes[-300:])
+        # Mutation: naming the backup by anything but the launch id (the
+        # provider id, a timestamp), or not backing up at all.
+        check("storage: an encrypted launch writes event-backups/<launch-id>"
+              ".jsonl.gz.age, named by its own event file, and exits 0",
+              r.returncode == 0 and bk is not None and bk.is_file(),
+              "rc=%s %s %s" % (r.returncode, ids, r.stderr[-500:]))
+        argv = calls[0]["argv"] if len(calls) == 1 else []
+
+        def _after(flag):
+            return argv[argv.index(flag) + 1] \
+                if flag in argv and argv.index(flag) + 1 < len(argv) else None
+        # Mutation: the wrong recipient (or a passphrase / -a mode); a run
+        # with the network, a pull, a mount or an env file; no entrypoint
+        # (the image's own would read the arguments); the session's derived
+        # image in place of the base; no --name to remove it by; no
+        # --log-driver none (the daemon's log driver would keep stdout).
+        check("storage: age runs once, in the base image, as `docker run "
+              "--rm -i --network none --log-driver none --pull never --name "
+              "… --entrypoint age ground-control:latest --encrypt "
+              "--recipient <the key>`, with no mount or env",
+              len(calls) == 1 and argv[:3] == ["run", "--rm", "-i"]
+              and _after("--network") == "none"
+              and _after("--log-driver") == "none"
+              and _after("--pull") == "never"
+              and (_after("--name") or "").startswith("gc-event-backup-")
+              and _after("--entrypoint") == "age"
+              and _after("age") == "ground-control:latest"
+              and argv[-3:] == ["--encrypt", "--recipient", st_key]
+              and not {"--mount", "-v", "--volume", "-e", "--env",
+                       "--env-file"} & set(argv),
+              str(calls)[:500])
+        got = bytes.fromhex(calls[0]["stdin"]) if len(calls) == 1 else b""
+        try:
+            unz = _gz.decompress(got)
+        except Exception as e:  # noqa: BLE001
+            unz = ("not gzip: %s" % e).encode()
+        # Mutation: sending the plain file uncompressed, compressing only a
+        # tail / a filtered view, or reading it before session_ended landed.
+        check("storage: age's stdin is gzip that decompresses to exactly the "
+              "launch's event file",
+              got[:2] == b"\x1f\x8b" and unz == plain_bytes and plain_bytes,
+              "%r vs %r" % (unz[-200:], plain_bytes[-200:]))
+        # Mutation: writing anything but age's own output to the backup
+        # name (e.g. the gzip plaintext).
+        _outp = Path(str(log) + ".out")
+        _outs = _outp.read_text().split() if _outp.exists() else []
+        _want = bytes.fromhex(_outs[0]) if len(_outs) == 1 else None
+        check("storage: the backup holds exactly what age wrote for that input",
+              bk is not None and bk.is_file() and _want
+              and _hl.sha256(got).digest() in _want
+              and bk.read_bytes() == _want,
+              repr(bk.read_bytes()[:200]) if bk and bk.is_file() else "none")
+        changed = st_changed()
+        # Mutation: not committing the backup, or committing the task dir
+        # (sweeping events/ or state into the backup commit).
+        check("storage: the backup is committed in one commit whose changed "
+              "paths are only under event-backups/",
+              st_head() != h0
+              and sh(root, "git", "rev-parse", "HEAD^").stdout.strip() == h0
+              and changed and all("/EV-ST-OK/event-backups/" in p
+                                  for p in changed)
+              and any(p.endswith(lid + ".jsonl.gz.age") for p in changed),
+              str(changed))
+        gg = sh(root, "git", "grep", "-F", "-l", st_marker)
+        tracked_ev = sh(root, "git", "ls-files", "--",
+                        str(ltasks / "EV-ST-OK/events")).stdout
+        # Mutation: committing the plain event file beside (or instead of)
+        # the ciphertext; or the age stub's input landing in a tracked file.
+        check("storage: the plain event text is in no tracked file and "
+              "events/ stays untracked",
+              gg.returncode == 1 and not gg.stdout and not tracked_ev,
+              gg.stdout[:300] + tracked_ev[:300])
+        # Mutation: dropping the session_ended test in finished_unbacked
+        # (a dead launcher's file would be encrypted and committed).
+        check("storage: an event file whose last event is not session_ended "
+              "gets no backup",
+              not os.path.lexists(st_bk("EV-ST-OK", dead_id))
+              and sorted(p.name for p in
+                         (ltasks / "EV-ST-OK/event-backups").iterdir())
+              == [lid + ".jsonl.gz.age"] if lid else False,
+              str(sorted(p.name for p in (ltasks / "EV-ST-OK/event-backups")
+                         .iterdir())) if (ltasks / "EV-ST-OK/event-backups")
+              .is_dir() else "no dir")
+
+        # --- 4: a second launch never rewrites the first backup ---
+        # A temp a killed launcher left behind: the next launch's commit of
+        # event-backups/ must not sweep it in (D32: the engine's
+        # `.*.gc-tmp.*` ignore line keeps it out).
+        st_left = ev.backup_tmp(ltasks / "EV-ST-OK", "leftover-0001")
+        st_left.parent.mkdir(exist_ok=True)
+        st_left.write_bytes(b"age-encryption.org/v1\npartial")
+        b1 = bk.read_bytes() if bk and bk.is_file() else None
+        i1 = bk.stat().st_ino if bk and bk.is_file() else None
+        env, log = st_env()
+        r, ids2, h0 = st_launch("EV-ST-OK", env, new=True)
+        lid2 = ids2[0] if len(ids2) == 1 else None
+        # Mutation: re-encrypting every finished file each launch (an
+        # os.replace / rewrite of the existing name changes inode/bytes).
+        check("storage: a second launch leaves the first backup's bytes and "
+              "inode unchanged",
+              b1 is not None and bk.read_bytes() == b1
+              and bk.stat().st_ino == i1, r.stderr[-300:])
+        # Mutation: backing up only the first launch of a task, or naming
+        # every backup the same.
+        check("storage: a second launch writes its own backup, for its own "
+              "launch id, and age is called only for it",
+              r.returncode == 0 and lid2 and lid2 != lid
+              and st_bk("EV-ST-OK", lid2).is_file()
+              and len(st_calls(log)) == 1, "%s %s" % (ids2, st_calls(log)))
+        st_tracked = sh(root, "git", "ls-files").stdout
+        st_temps = sorted(p.name for p in st_left.parent.glob("*.gc-tmp.*"))
+        # Mutation: a temp name outside the ignored `.<name>.gc-tmp.<pid>`
+        # form (e.g. no leading dot: the launch commits event-backups/ whole,
+        # so the leftover is committed); not unlinking a run's own temp.
+        check("storage: a backup's temp file sits beside it under a name git "
+              "ignores, so a leftover one is never committed, and a launch "
+              "leaves none of its own",
+              st_head() != h0
+              and st_left.parent == ltasks / "EV-ST-OK" / ev.BACKUP_DIR
+              and st_left.name not in st_tracked
+              and sh(root, "git", "check-ignore", "-q", "--",
+                     str(st_left)).returncode == 0
+              and st_temps == [st_left.name],
+              "%s %s" % (st_temps, [ln for ln in st_tracked.splitlines()
+                                    if "gc-tmp" in ln]))
+
+        # --- 6: a later success picks up the earlier failure (5b) ---
+        env, log = st_env()
+        r, ids3, h0 = st_launch("EV-ST-F1", env, new=True)
+        lid3 = ids3[0] if len(ids3) == 1 else None
+        changed = st_changed()
+        both = [st_bk("EV-ST-F1", f1_ids[0]) if f1_ids else None,
+                st_bk("EV-ST-F1", lid3) if lid3 else None]
+        # Mutation: backing up only the current launch's file (the earlier
+        # failed one would stay unbacked forever), or one commit per file.
+        check("storage: after a failed backup, the next successful launch "
+              "backs up both launch files in one commit",
+              r.returncode == 0 and all(p is not None and p.is_file()
+                                        for p in both)
+              and sh(root, "git", "rev-parse", "HEAD^").stdout.strip() == h0
+              and sorted(Path(p).name for p in changed)
+              == sorted(p.name for p in both if p is not None),
+              "%s %s %s" % (ids3, changed, r.stderr[-300:]))
+
+        # A backup an earlier launch wrote but could not commit is
+        # committed by the next launch (the whole event-backups/ is the
+        # pathspec). Mutation: committing only the files this launch wrote.
+        orphan = ltasks / "EV-ST-OK/event-backups/orphan0001-aaaa.jsonl.gz.age"
+        orphan.write_bytes(b"AGE-STUB\nleft uncommitted\n")
+        env, log = st_env()
+        r, ids4, h0 = st_launch("EV-ST-OK", env, new=True)
+        changed = st_changed()
+        check("storage: a backup left uncommitted is committed by the next "
+              "launch, with that launch's own",
+              r.returncode == 0 and len(ids4) == 1
+              and any(Path(p).name == orphan.name for p in changed)
+              and any(Path(p).name == ids4[0] + ".jsonl.gz.age"
+                      for p in changed),
+              "%s %s" % (changed, r.stderr[-300:]))
+        # The status line's marker reads the state the launch classified
+        # (D30): one word per launch in the socket directory, the same
+        # answer the mode line gave. Mutation: not writing the state file;
+        # writing the setting's mode in place of the classification ("F0"
+        # would read "encrypted").
+        check("storage: each launch writes its classified state where the "
+              "marker reads it",
+              st_states == [("L0", "local"), ("L1", "local"),
+                            ("U", "local"),
+                            ("P", "plain-ignored"), ("F0", "waits"),
+                            ("OK", "encrypted")], str(st_states))
+        # D31: one path. Mutation: a host `age` preferred when present.
+        check("storage: a host age on PATH is never run",
+              not st_host_age_log.exists(),
+              st_host_age_log.read_text()[:300]
+              if st_host_age_log.exists() else "")
+    finally:
+        if st_orig is None:
+            st_cfg.unlink(missing_ok=True)
+        else:
+            st_cfg.write_bytes(st_orig)
+
+    # --- 8: plain mode lifts the writer's not-ignored refusal; nothing
+    # else does. The writer caches the plain-mode answer per root in
+    # ev._plain and each allowed path in ev._ignored_ok for the life of the
+    # process; both are cleared around every arm so each arm reads the
+    # settings and asks git afresh.
+    gc(root, "new", "evproj", "EV-ST-W")
+    wtask8 = ltasks / "EV-ST-W"
+    host8 = wtask8 / "events" / ev.HOST_FILE
+    st_gi.write_text("".join(
+        ln for ln in st_gi_orig.decode().splitlines(keepends=True)
+        if ln.strip() != "domains/*/projects/*/tasks/*/events/"))
+
+    def st_emit():
+        ev._plain.clear()
+        ev._ignored_ok.clear()
+        before = host8.read_bytes() if host8.exists() else b""
+        try:
+            got = ev.emit(root, wtask8, "transition", {"kind": "round_opened"},
+                          actor="keystroke")
+            err = None
+        except ev.EventError as e:
+            got, err = None, str(e)
+        after = host8.read_bytes() if host8.exists() else b""
+        ev._plain.clear()
+        ev._ignored_ok.clear()
+        return got, err, before, after
+
+    try:
+        for label, kw in (("no setting", {}),
+                          ("local", {"eventLogStorage": "local"}),
+                          ("encrypted", {"eventLogStorage": "encrypted",
+                                         "eventLogRecipient": st_key})):
+            st_settings(**kw)
+            got, err, b8, a8 = st_emit()
+            # Mutation: _require_ignored skipping the git check for any
+            # mode but "local" (or _plain_mode returning True when a
+            # recipient is set).
+            check("storage: with %s, the writer still refuses an events path "
+                  "git would not ignore, by name, writing nothing" % label,
+                  got is None and err and "not git-ignored" in err and a8 == b8,
+                  str(err))
+        st_settings(eventLogStorage="plain")
+        got, err, b8, a8 = st_emit()
+        # Mutation: deleting the `if _plain_mode(root): return` arm of
+        # _require_ignored.
+        check("storage: with eventLogStorage plain, the writer writes to an "
+              "events path git would not ignore",
+              err is None and got and a8.startswith(b8) and a8 != b8
+              and json.loads(a8.splitlines()[-1])["id"] == got["id"], str(err))
+        # Plain mode with the ignore line gone: the launch commits the
+        # task's events/ when it ends, and nothing else. Mutation:
+        # _event_log_commit returning unless the mode is encrypted.
+        r, idsw, h0 = st_launch("EV-ST-W", st_env()[0])
+        chw = st_changed() if st_head() != h0 else []
+        check("storage: plain mode with events/ not ignored writes the state "
+              "plain", st_state() == "plain", str(st_state()))
+        check("storage: plain mode commits the task's event files when the "
+              "launch ends",
+              r.returncode == 0 and len(idsw) == 1
+              and any(Path(p).name == idsw[0] + ".jsonl" for p in chw)
+              and all("/EV-ST-W/events/" in p for p in chw)
+              and "still excludes" not in r.stderr,
+              "%s %s" % (chw, r.stderr[-400:]))
+    finally:
+        st_gi.write_bytes(st_gi_orig)
+        if st_orig is None:
+            st_cfg.unlink(missing_ok=True)
+        else:
+            st_cfg.write_bytes(st_orig)
+        ev._plain.clear()
+        ev._ignored_ok.clear()
+
+    # --- 9: the settings reader ---
+    def st_read(content):
+        r9 = tmp / ("ev-store-%d" % st_n[0])
+        st_n[0] += 1
+        (r9 / ".gc").mkdir(parents=True)
+        if content is not None:
+            (r9 / ".gc/settings.json").write_text(json.dumps(content))
+        try:
+            return _gl_ev.event_log_storage(r9)
+        except ValueError as e:
+            return "ValueError: %s" % e
+
+    for label, content, want in (
+            # Mutation: raising (or returning "encrypted") on a missing file.
+            ("no settings file", None, ("local", None)),
+            # Mutation: a default other than "local" when no key is set.
+            ("a settings file with no event-log keys", {"launchMode": "x"},
+             ("local", None)),
+            # Mutation: dropping the recipient-implies-encrypted default.
+            ("a recipient with no mode", {"eventLogRecipient": st_key},
+             ("encrypted", st_key)),
+            # Mutation: dropping "plain" from EVENT_LOG_STORAGE.
+            ("plain", {"eventLogStorage": "plain"}, ("plain", None))):
+        got = st_read(content)
+        check("storage: event_log_storage reads %s as %s" % (label, want),
+              got == want, str(got))
+    for label, content, needle in (
+            # Mutation: dropping the encrypted-needs-a-recipient refusal.
+            ("encrypted with no recipient", {"eventLogStorage": "encrypted"},
+             "eventLogRecipient"),
+            # Mutation: dropping the membership test on the mode.
+            ("an unknown mode", {"eventLogStorage": "cloud"}, "eventLogStorage"),
+            # Mutation: dropping the isinstance(str) test on the recipient.
+            ("a non-string recipient", {"eventLogRecipient": 42},
+             "eventLogRecipient")):
+        got = st_read(content)
+        check("storage: event_log_storage refuses %s with ValueError naming "
+              "the key" % label,
+              isinstance(got, str) and got.startswith("ValueError: ")
+              and needle in got, str(got))
+
+
+    # --- the sweep's uncaught sites, asserted directly (build r3) ---
+    # bin/gc-event loaded as a module, so turn identification, the reader
+    # and the cut are tested on exact record lists. Each check names the
+    # mutation it reds.
+    import importlib.machinery as _ilm_ev
+    import importlib.util as _ilu_ev
+    _gev_ld = _ilm_ev.SourceFileLoader(
+        "_gc_event_t", str(root / "bin" / "gc-event"))
+    gev = _ilu_ev.module_from_spec(
+        _ilu_ev.spec_from_loader(_gev_ld.name, _gev_ld))
+    _gev_ld.exec_module(gev)
+
+    def U(pid, u, text="q"):
+        return {"type": "user", "promptId": pid, "uuid": u,
+                "message": {"content": text}}
+
+    def A(text, u="a"):
+        return {"type": "assistant", "uuid": u, "message": {
+            "id": "m-" + u, "content": [{"type": "text", "text": text}],
+            "usage": {"input_tokens": 1, "output_tokens": 1}}}
+    SM = [{"type": "system", "subtype": "stop_hook_summary"},
+          {"type": "system", "subtype": "turn_duration"}]
+    IM = {"type": "user", "interruptedMessageId": "m-x", "uuid": "im",
+          "message": {"content": [{"type": "text",
+                                   "text": "[Request interrupted by user]"}]}}
+
+    def ots(main, pid, final):
+        return gev.open_turn_start(main, gev.turn_starts(main), pid, final)
+    # Each case: records at the first read, the payload's prompt id and
+    # last message, and the index where this turn starts.
+    cases = [
+        # A model reply after the last mark: still open, even when the
+        # closed turn ends in the same words and shares the prompt id.
+        # Mutation: dropping the assistant-after rule (site 5).
+        ("assistant after the mark", [U("P", "u0"), A("same")] + SM
+         + [U("P", "u1"), A("working", "a1")], "P", "same", 4),
+        # Harness < 2.1.357: consecutive turns share a prompt id; the
+        # closed turn's last words decide. Mutation: no text check (6).
+        ("a shared prompt id, different words", [U("P", "u0"), A("old")]
+         + SM + [U("P", "u1")], "P", "new", 4),
+        # Two turns ending in the same words: the prompt id on the records
+        # after the mark says this turn is open. Mutation: the final branch
+        # always closed (7).
+        ("the same words, different prompt ids", [U("P1", "u0"),
+         A("Done.")] + SM + [U("P2", "u1")], "P2", "Done.", 4),
+        # Interrupt (no last message), the prompt id on both sides: open.
+        # Mutation: dropping `holds(after) -> last` (8).
+        ("interrupt, the id on both sides", [U("P", "u0"), A("x")] + SM
+         + [U("P", "u1")], "P", None, 4),
+        # Interrupt whose mark is already in, the next prompt after it:
+        # the interrupted turn. Mutation: the no-final branch always open
+        # (9).
+        ("interrupt, the mark already in", [U("P0", "u0"), A("x")] + SM
+         + [U("P", "u1"), A("cut", "a1"), IM, U("P2", "u2")], "P", None, 4),
+    ]
+    got_c = [(n, ots(m, pid, fin), want) for n, m, pid, fin, want in cases]
+    check("open_turn_start picks this turn in every read state the replay "
+          "found (assistant after, shared id, same words, interrupt)",
+          all(g == w for _, g, w in got_c),
+          str([(n, g, w) for n, g, w in got_c if g != w]))
+    # An interrupt mark always ends its own turn, even with no reply before
+    # it. Mutation: merging interrupt/API marks like stop marks (site 3).
+    check("an interrupt mark with no reply before it still ends its own turn",
+          gev.turn_starts([U("P0", "u0"), A("x")] + SM + [U("P", "u1"), IM])
+          == [4, 6],
+          str(gev.turn_starts([U("P0", "u0"), A("x")] + SM
+                              + [U("P", "u1"), IM])))
+
+    # The reader holds back an unfinished last line until the next read.
+    # Mutation: parsing every line at once (site 20) — the half line is
+    # dropped, then its tail.
+    half = tmp / "ev-half.jsonl"
+    whole = json.dumps(A("complete record", "h1")) + "\n"
+    half.write_text(json.dumps(U("P", "h0")) + "\n" + whole[:20])
+    trh = gev.Transcript(str(half))
+    n_first = len(trh.records)
+    with open(half, "a") as fh:
+        fh.write(whole[20:])
+    trh.read()
+    check("the transcript reader holds back a half-written line until it is "
+          "whole", n_first == 1 and len(trh.records) == 2
+          and trh.records[1].get("uuid") == "h1",
+          "%d %s" % (n_first, trh.records))
+
+    # A read that starts mid-file with no turn boundary before this turn is
+    # partial even when the end mark is seen. Mutation: dropping the cut
+    # clause of `partial` (site 14).
+    cutf = tmp / "ev-cut-tail.jsonl"
+    tail = (json.dumps(A("the end", "c1")) + "\n"
+            + "".join(json.dumps(r) + "\n" for r in SM))
+    cutf.write_text(json.dumps(U("P", "c0", "x" * 500)) + "\n" + tail)
+    saved_tail = gev.TAIL_BYTES
+    gev.TAIL_BYTES = len(tail) + 10
+    try:
+        dc = gev.turn({"hook_event_name": "Stop", "transcript_path": str(cutf),
+                       "last_assistant_message": "the end"})
+    finally:
+        gev.TAIL_BYTES = saved_tail
+    check("a turn read from mid-file with no boundary is partial",
+          dc["partial"] is True and dc["text"] == "the end", str(dc)[:300])
+
+    # An unreadable storage setting never lifts the writer's refusal.
+    # Mutation: _plain_mode treating ValueError as plain (site 28).
+    gc(root, "new", "evproj", "EV-ST-X")
+    st_gi.write_text("".join(
+        ln for ln in st_gi_orig.decode().splitlines(keepends=True)
+        if ln.strip() != "domains/*/projects/*/tasks/*/events/"))
+    st_cfg.parent.mkdir(exist_ok=True)
+    st_cfg.write_text("{not json")
+    ev._plain.clear()
+    ev._ignored_ok.clear()
+    try:
+        bad = _refusal(lambda: ev.emit(root, ltasks / "EV-ST-X", "transition",
+                                       {"kind": "round_opened"},
+                                       actor="keystroke"))
+    finally:
+        st_gi.write_bytes(st_gi_orig)
+        if st_orig is None:
+            st_cfg.unlink(missing_ok=True)
+        else:
+            st_cfg.write_bytes(st_orig)
+        ev._plain.clear()
+        ev._ignored_ok.clear()
+    check("an unreadable storage setting does not let an event be committed",
+          bad is not None and "not git-ignored" in bad, str(bad))
+
+    # backup_launch, called directly with the stub age (sites 36-38).
+    bt = tmp / "ev-bk-task"
+    (bt / "events").mkdir(parents=True)
+    end_line = json.dumps({"type": "session_ended"}) + "\n"
+    (bt / "events/bkone-0001.jsonl").write_text(end_line)
+    (tmp / "ev-bk-elsewhere.jsonl").write_text(end_line)
+    os.symlink(tmp / "ev-bk-elsewhere.jsonl", bt / "events/bklink-0001.jsonl")
+    saved_env = {k: os.environ.get(k) for k in ("PATH", "GC_AGE_LOG",
+                                                "GC_AGE_MODE")}
+    bk_log = tmp / "ev-bk-age.log"
+    os.environ.update(PATH="%s:%s" % (estub, os.environ.get("PATH", "")),
+                      GC_AGE_LOG=str(bk_log), GC_AGE_MODE="ok")
+    bk_img = "ground-control:latest"
+    saved_timeout = ev.AGE_TIMEOUT
+    try:
+        first = ev.backup_launch(bt, "bkone-0001", st_key, bk_img)
+        first_bytes = first.read_bytes()
+        # Written once. Mutation: os.replace instead of os.link (36).
+        again = _refusal(lambda: ev.backup_launch(bt, "bkone-0001",
+                                                   st_key, bk_img))
+        # A symlinked event file is not followed. Mutation: no O_NOFOLLOW
+        # (37).
+        linked = _refusal(lambda: ev.backup_launch(bt, "bklink-0001",
+                                                    st_key, bk_img))
+        # A symlinked backup directory is refused, nothing written through
+        # it. Mutation: deleting the dest.parent.is_symlink() refusal (38).
+        bt2 = tmp / "ev-bk-task2"
+        (bt2 / "events").mkdir(parents=True)
+        (bt2 / "events/bktwo-0001.jsonl").write_text(end_line)
+        (tmp / "ev-bk-target").mkdir()
+        os.symlink(tmp / "ev-bk-target", bt2 / ev.BACKUP_DIR)
+        via_link = _refusal(lambda: ev.backup_launch(bt2, "bktwo-0001",
+                                                      st_key, bk_img))
+        # A temp an earlier launcher with this pid left behind is replaced,
+        # never written through, and never blocks the backup. Mutation:
+        # dropping the unlink before the O_EXCL open (FileExistsError).
+        (bt / "events/bkleft-0001.jsonl").write_text(end_line)
+        _left = ev.backup_tmp(bt, "bkleft-0001")
+        _left.parent.mkdir(exist_ok=True)
+        _left.write_bytes(b"stale")
+        try:
+            left_ok = ev.backup_launch(bt, "bkleft-0001", st_key,
+                                       bk_img).read_bytes()
+        except ev.EventError as e:
+            left_ok = str(e)
+        # A run that overstays is killed and its container removed by name
+        # (killing the client does not stop the container; G4). Mutation:
+        # no `docker rm -f` on the timeout.
+        (bt / "events/bkslow-0001.jsonl").write_text(end_line)
+        os.environ["GC_AGE_MODE"] = "hang"
+        ev.AGE_TIMEOUT = 1
+        bk_log.unlink(missing_ok=True)
+        slow = _refusal(lambda: ev.backup_launch(bt, "bkslow-0001",
+                                                  st_key, bk_img))
+        bk_calls = [json.loads(ln)["argv"] for ln in
+                    bk_log.read_text().splitlines()] if bk_log.exists() else []
+    finally:
+        ev.AGE_TIMEOUT = saved_timeout
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    check("a backup is never rewritten: the second write is refused, the "
+          "first's bytes stand",
+          again is not None and "already exists" in again
+          and first.read_bytes() == first_bytes, str(again))
+    check("a symlinked event file is not followed into a backup",
+          linked is not None
+          and not os.path.lexists(ev.backup_path(bt, "bklink-0001")),
+          str(linked))
+    check("a symlinked backup directory is refused and nothing lands behind it",
+          via_link is not None and "symlink" in via_link
+          and not any((tmp / "ev-bk-target").iterdir()), str(via_link))
+    # A wedged docker at session end: after the first encrypt run times
+    # out, no further backup is tried this launch (each would wait the
+    # whole timeout again), and the launcher says how many it left.
+    # Mutation: dropping the break on BackupTimeout (three runs, three
+    # waits); breaking on any failure (a plain failure would also stop it).
+    _gcl = _ilm_ev.SourceFileLoader("gc_cli_ev", str(root / "bin" / "gc"))
+    gc_ev = _ilu_ev.module_from_spec(_ilu_ev.spec_from_loader(_gcl.name, _gcl))
+    _gcl.exec_module(gc_ev)
+    wt = tmp / "ev-wedge-task"
+    (wt / "events").mkdir(parents=True)
+    for _w in ("wdga-0001", "wdgb-0001", "wdgc-0001"):
+        (wt / ("events/%s.jsonl" % _w)).write_text(end_line)
+    wlog = tmp / "ev-wedge-age.log"
+    saved_env2 = {k: os.environ.get(k) for k in ("PATH", "GC_AGE_LOG",
+                                                 "GC_AGE_MODE")}
+    os.environ.update(PATH="%s:%s" % (estub, os.environ.get("PATH", "")),
+                      GC_AGE_LOG=str(wlog))
+    saved_timeout2 = gc_ev.events.AGE_TIMEOUT
+    saved_rm_timeout = gc_ev.events.RM_TIMEOUT
+    wedge = {}
+    try:
+        gc_ev.events.AGE_TIMEOUT = 1
+        gc_ev.events.RM_TIMEOUT = 1
+        for _mode in ("hang", "wedged", "fail"):
+            os.environ["GC_AGE_MODE"] = _mode
+            wlog.unlink(missing_ok=True)
+            _err = io.StringIO()
+            with contextlib.redirect_stderr(_err):
+                gc_ev._event_log_commit(root, wt, "EV-WEDGE", "wdga-0001",
+                                        "encrypted", st_key)
+            wedge[_mode] = ([json.loads(ln)["argv"][0] for ln in
+                             wlog.read_text().splitlines()]
+                            if wlog.exists() else [], _err.getvalue())
+    finally:
+        gc_ev.events.AGE_TIMEOUT = saved_timeout2
+        gc_ev.events.RM_TIMEOUT = saved_rm_timeout
+        for k, v in saved_env2.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    check("a wedged docker stops the catch-up after the first timeout and "
+          "says how many it left; a plain failure does not stop it",
+          wedge["hang"][0] == ["run", "rm"]
+          and "2 more launch(es) not tried this time" in wedge["hang"][1]
+          and wedge["fail"][0] == ["run", "run", "run"]
+          and "not tried" not in wedge["fail"][1],
+          str(wedge)[:600])
+    # The same when the daemon answers nothing at all: the cleanup `rm`
+    # times out too (RM_TIMEOUT lowered below the stub's sleep), and the
+    # catch-up still stops after the first launch.
+    # Mutation: today's unguarded `rm` (its TimeoutExpired escapes as a
+    # plain EventError, so the loop runs all three, ~3 x 2 s).
+    check("a wedged docker that hangs the cleanup rm too still stops the "
+          "catch-up after the first timeout",
+          wedge["wedged"][0] == ["run", "rm"]
+          and "did not finish" in wedge["wedged"][1]
+          and "2 more launch(es) not tried this time" in wedge["wedged"][1],
+          str(wedge.get("wedged"))[:600])
+    # age's payload length against an outside reference (brief item 5,
+    # X1): the C2SP/CCTV age test vectors (github.com/C2SP/CCTV,
+    # age/testdata/, commit b88c4b2), each file's payload length after its
+    # header's `--- <mac>` line, transcribed (F39). A vector age accepts
+    # has an input length n with age_payload_len(n) == its length; one it
+    # rejects for its chunking has none. Also the two real backups from
+    # review r2's try-out (gzip length, payload length).
+    # Mutation: `n // AGE_CHUNK + 1` chunks (a multiple of 64 KiB gains an
+    # empty last chunk: last_chunk_full has no n, last_chunk_empty gets
+    # one); dropping the max(1, …) (an empty input has no chunk).
+    cctv = {"stream_empty_payload": (32, True),
+            "stream_last_chunk_full": (65568, True),
+            "stream_two_chunks": (131120, True),
+            "stream_last_chunk_full_second": (131120, True),
+            "stream_three_chunks": (196672, True),
+            "stream_257_chunks": (16781345, True),
+            "stream_257_chunks_full": (16846880, True),
+            "stream_last_chunk_empty": (65584, False),
+            "stream_trailing_garbage_short": (65580, False),
+            "stream_no_chunks": (16, False),
+            "stream_short_chunk": (28, False),
+            "stream_missing_tag": (19, False)}
+
+    def _has_n(length):
+        return any(ev.age_payload_len(length - 16 - 16 * c) == length
+                   for c in range(1, length // 65536 + 3)
+                   if length - 16 - 16 * c >= 0)
+    cctv_bad = [k for k, (ln, ok) in cctv.items() if _has_n(ln) != ok]
+    real_bad = [(n, ln) for n, ln in ((1603, 1635), (1247, 1279))
+                if ev.age_payload_len(n) != ln]
+    check("age's payload length matches the CCTV age vectors (accepted and "
+          "rejected, up to 257 chunks) and the two real backups",
+          not cctv_bad and not real_bad, str((cctv_bad, real_bad)))
+    # The shape check itself: the header ends at its FIRST `--- ` line,
+    # which must carry a 43-character mac; nothing else passes.
+    # Mutation: searching on past a malformed first `--- ` line; accepting
+    # a file with no mac line; a mac of any length or alphabet; no test of
+    # age's first line.
+    _pay = b"\0" * ev.age_payload_len(10)
+    _mac = b"A" * 43 + b"\n"
+    shaped = {
+        "good": ev.AGE_HEADER + b"-> x\n--- " + _mac + _pay,
+        "no-mac": ev.AGE_HEADER + b"-> x\n" + _pay,
+        "short-mac": ev.AGE_HEADER + b"-> x\n--- " + b"A" * 42 + b"\n" + _pay,
+        "mac-not-base64": ev.AGE_HEADER + b"-> x\n--- " + b"A" * 42 + b"!\n"
+        + _pay,
+        "long-mac": ev.AGE_HEADER + b"-> x\n--- " + b"A" * 44 + b"\n"
+        + _pay[:-1],
+        "first-malformed": ev.AGE_HEADER + b"-> x\n--- bad\n--- " + _mac + _pay,
+        "no-header": b"age-encryption.org/v2\n-> x\n--- " + _mac + _pay,
+    }
+    # A real age header: CCTV `stream_two_chunks` (F39), an X25519 stanza,
+    # whose payload is 131120 bytes for its 131072-byte input.
+    _real = (b"age-encryption.org/v1\n-> X25519 "
+             b"TEiF0ypqr+bpvcqXNyCVJpL7OuwPdVwPL7KQEbFDOCc\n"
+             b"hjabGXwSLQ9c3S6Lw2i+S2Tu2fiwQHHslbBN6B41FLE\n"
+             b"--- WyJp9F/9FOZh7gJdheq2WIJcwHgYc8NIVh3ddwhrcNg\n")
+    shaped_real = {
+        "real": (_real + b"\0" * 131120, 131072),
+        "real-cut": (_real + b"\0" * 131119, 131072),
+    }
+    shaped.update({k: v[0] for k, v in shaped_real.items()})
+    _nfor = dict({k: 10 for k in shaped}, **{k: v[1] for k, v in
+                                             shaped_real.items()})
+    got_shaped = {k: ev.age_shaped(v, _nfor[k]) for k, v in shaped.items()}
+    check("age_shaped accepts only age's first line, a header closed by its "
+          "first `--- <43-char mac>` line, and the exact payload length",
+          got_shaped == {"good": True, "no-mac": False, "short-mac": False,
+                         "mac-not-base64": False, "long-mac": False,
+                         "first-malformed": False, "no-header": False,
+                         "real": True, "real-cut": False},
+          str(got_shaped))
+    # The key setup and decrypt lines of docs/event-log.md, RUN as written
+    # (brief items 2 and 3): each code block is taken from the doc itself,
+    # so the doc and this check cannot drift apart. They run under bash
+    # with a temp HOME and stubs for docker, age-keygen and age that play
+    # the real tools: age-keygen's -o opens O_EXCL (keygen.go:91 at
+    # v1.1.1, F40), age --decrypt writes a gzip stream. A stub cannot show
+    # the REAL age-keygen refusing; what this pins is the doc's own shell:
+    # -o into the mounted folder, never a shell redirect onto the key.
+    import gzip as _dgz
+    dstub = tmp / "ev-doc-stub"
+    dstub.mkdir()
+    _dstub_py = r"""#!/usr/bin/env python3
+import gzip, json, os, sys
+a = sys.argv[1:]
+tool = os.path.basename(sys.argv[0])
+with open(os.environ["DOC_LOG"], "a") as f:
+    f.write(json.dumps([tool] + a) + "\n")
+if os.environ.get("DOC_FAIL") == "1":
+    sys.stderr.write("stub: failure (no such image)\n")
+    sys.exit(125)
+mounts = {}
+if tool == "docker":
+    for i, x in enumerate(a):
+        if x == "--mount":
+            kv = dict(p.split("=", 1) for p in a[i + 1].split(",") if "=" in p)
+            mounts[kv["target"]] = kv["source"]
+    ep = a[a.index("--entrypoint") + 1]
+    a = a[a.index("--entrypoint") + 3:]
+else:
+    ep = tool
+def host(path):
+    for t, src in mounts.items():
+        if path == t or path.startswith(t + "/"):
+            return src + path[len(t):]
+    return path if not mounts else None
+if ep == "age-keygen":
+    out = host(a[a.index("-o") + 1])
+    try:
+        fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError as e:
+        sys.stderr.write("age-keygen: error: failed to open output file: %s\n" % e)
+        sys.exit(1)
+    os.write(fd, b"# public key: age1stub\nAGE-SECRET-KEY-1STUBNEW\n")
+    os.close(fd)
+    sys.stderr.write("Public key: age1stub\n")
+    sys.exit(0)
+if ep == "age" and "--decrypt" in a:
+    key = host(a[a.index("-i") + 1])
+    if not key or not os.path.isfile(key):
+        sys.exit(1)
+    src = a[-1] if a[-1].endswith(".age") else None
+    (open(src, "rb") if src else sys.stdin.buffer).read()
+    sys.stdout.buffer.write(gzip.compress(b"PLAIN-EVENT-LINE\n"))
+    sys.exit(0)
+sys.exit(2)
+"""
+    for _tool in ("docker", "age-keygen", "age"):
+        (dstub / _tool).write_text(_dstub_py)
+        (dstub / _tool).chmod(0o755)
+    _doc = (root / "docs" / "event-log.md").read_text()
+    _sec = _doc.split("### The encrypted backup", 1)[-1].split("\n## ", 1)[0]
+    _blocks = re.findall(r"^```[a-z]*\n(.*?)\n```$", _sec, re.S | re.M)
+
+    def _one(pred):
+        hits = [b for b in _blocks if pred(b)]
+        return hits[0] if len(hits) == 1 else None
+    doc_lines = {
+        "keygen-image": _one(lambda b: "--entrypoint age-keygen" in b),
+        "keygen-host": _one(lambda b: "age-keygen" in b and "docker" not in b),
+        "decrypt-image": _one(lambda b: "--decrypt" in b and "docker" in b),
+        "decrypt-host": _one(lambda b: "--decrypt" in b and "docker" not in b),
+    }
+    dlog = tmp / "ev-doc-stub.log"
+
+    def _run_doc(line, home, cwd, fail=False):
+        dlog.unlink(missing_ok=True)
+        env = dict(os.environ, HOME=str(home), DOC_LOG=str(dlog),
+                   PATH="%s:%s" % (dstub, os.environ.get("PATH", "")))
+        env.pop("DOC_FAIL", None)
+        if fail:
+            env["DOC_FAIL"] = "1"
+        # umask 022, so a private result is the doc's doing, not the
+        # runner's.
+        r = subprocess.run(["bash", "-c", "umask 022\n" + line],
+                           cwd=str(cwd), env=env,
+                           capture_output=True, text=True, timeout=60)
+        calls = [json.loads(x) for x in dlog.read_text().splitlines()] \
+            if dlog.exists() else []
+        return r, calls
+    keygen = {}
+    for _form in ("keygen-image", "keygen-host"):
+        line = doc_lines[_form]
+        if not line:
+            keygen[_form] = "block not found"
+            continue
+        h = tmp / ("ev-doc-home-" + _form)
+        h.mkdir()
+        k = h / "gc-keys" / "event-log.key"
+        r1, c1 = _run_doc(line, h, h)
+        # The key's own 0600 is age-keygen's (F40; the stub plays it); the
+        # folder's 0700 is the doc's.
+        made = k.is_file() and (k.parent.stat().st_mode & 0o777) == 0o700
+        k.write_bytes(b"AGE-SECRET-KEY-1THEOPERATORSOWNKEY\n")
+        r2, c2 = _run_doc(line, h, h)
+        kept = k.read_bytes() == b"AGE-SECRET-KEY-1THEOPERATORSOWNKEY\n"
+        h2 = tmp / ("ev-doc-home-fail-" + _form)
+        h2.mkdir()
+        r3, c3 = _run_doc(line, h2, h2, fail=True)
+        left = os.path.lexists(h2 / "gc-keys" / "event-log.key")
+        mounts = [c[c.index("--mount") + 1] for c in c1 if "--mount" in c]
+        keygen[_form] = dict(
+            made=made, kept=kept, refused=r2.returncode != 0,
+            failed_leaves_none=r3.returncode != 0 and not left and bool(c3),
+            mounts_ok=(mounts == ["type=bind,source=%s/gc-keys,target=/keys"
+                                  % h] if _form == "keygen-image"
+                       else not mounts))
+    # Mutation: a shell redirect onto the key (`… > ~/gc-keys/event-log.key`,
+    # the line review r2 found) empties an existing key and leaves an empty
+    # file when docker fails; mounting more than ~/gc-keys.
+    check("the documented key setup lines (image and host) make the key in a "
+          "0700 ~/gc-keys, never touch an existing key, and leave no file "
+          "when they fail",
+          all(isinstance(v, dict) and all(v.values())
+              for v in keygen.values()), str(keygen))
+    # Decrypt from a task directory of an instance-like repo that ignores
+    # what the engine's .gitignore ignores.
+    drepo = tmp / "ev-doc-inst"
+    dtask = drepo / "domains/d/projects/p/tasks/t"
+    (dtask / "event-backups").mkdir(parents=True)
+    shutil.copy(root / ".gitignore", drepo / ".gitignore")
+    _did = "01a2b173-e6df-7d3a-9d88-c209cce1063d"
+    (dtask / "event-backups" / (_did + ".jsonl.gz.age")).write_bytes(
+        b"age-encryption.org/v1\n")
+    sh(drepo, "git", "init", "-q")
+    sh(drepo, "git", "add", "-A")
+    sh(drepo, "git", "commit", "-qm", "base")
+    decrypt = {}
+    for _form in ("decrypt-image", "decrypt-host"):
+        line = doc_lines[_form]
+        if not line:
+            decrypt[_form] = "block not found"
+            continue
+        h = tmp / ("ev-doc-home-" + _form)
+        (h / "gc-keys").mkdir(parents=True)
+        (h / "gc-keys" / "event-log.key").write_text("AGE-SECRET-KEY-1X\n")
+        r, c = _run_doc(line.replace("<launch-id>", _did), h, dtask)
+        out = h / (_did + ".jsonl")
+        st = sh(drepo, "git", "status", "--porcelain", "--untracked-files=all"
+                ).stdout
+        decrypt[_form] = dict(
+            ran=r.returncode == 0 and out.is_file()
+            and out.read_bytes() == b"PLAIN-EVENT-LINE\n",
+            private=out.is_file() and (out.stat().st_mode & 0o077) == 0,
+            task_clean=st == "",
+            log_driver=(_form == "decrypt-host"
+                        or any(x[x.index("--log-driver") + 1] == "none"
+                               for x in c if "--log-driver" in x)))
+    # Mutation: the decrypt's output back in the current directory (`>
+    # <launch-id>.jsonl`, the line review r2 found): the plain log sits in
+    # the task, where the next close commits it; the image form without
+    # --log-driver none.
+    check("the documented decrypt lines write the plain log outside the "
+          "instance, private to the user, leaving nothing for a task commit",
+          all(isinstance(v, dict) and all(v.values())
+              for v in decrypt.values()), str(decrypt))
+    check("a leftover temp of the same name does not block the backup, and "
+          "is gone after it",
+          isinstance(left_ok, bytes) and left_ok.startswith(ev.AGE_HEADER)
+          and not os.path.lexists(_left), repr(left_ok)[:200])
+    _bk_name = (bk_calls[0][bk_calls[0].index("--name") + 1]
+                if bk_calls and "--name" in bk_calls[0] else None)
+    check("an encrypt run past its timeout fails closed and removes its "
+          "container by name",
+          slow is not None and "did not finish" in slow
+          and not os.path.lexists(ev.backup_path(bt, "bkslow-0001"))
+          and _bk_name and ["rm", "-f", _bk_name] in bk_calls,
+          "%s %s" % (slow, bk_calls))
+
+    # The status line's event-log marker (D29, D30): the launch's state,
+    # read from the socket directory, while the socket is there; "off" in
+    # a container without it; nothing on the host. The socket directory
+    # and the container test are injected: the build container itself may
+    # have a real /run/event-log. Mutation: a marker for a state that is
+    # missing from LOG_MARKERS (unknown -> "mode unknown"); any marker but
+    # encrypted's saying "encrypted"; the marker read without the socket
+    # test (it would show the state with no socket); a marker on the host.
+    import contextlib as _ctl
+    import io as _io
+    mk = ev._script("gc-ctx-guard")
+    mk_saved = (mk.EVENT_LOG_DIR, mk.DOCKERENV)
+    mk_dir = Path(_tf.mkdtemp(prefix="gcmk-"))
+    mk_env = mk_dir / "dockerenv"
+    mk_env.write_text("")
+    mk_sock = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    mk_sock.bind(str(mk_dir / ev.SOCKET_NAME))
+
+    def mk_line():
+        buf = _io.StringIO()
+        with _ctl.redirect_stdout(buf):
+            mk.on_statusline({"model": {"display_name": "M"}, "cwd": "/x",
+                              "session_id": "mk-0001"})
+        return buf.getvalue()
+
+    try:
+        mk.EVENT_LOG_DIR, mk.DOCKERENV = str(mk_dir), str(mk_env)
+        mk_got = {}
+        for st in ev.LOG_STATES:
+            (mk_dir / ev.STATE_FILE).write_text(st + "\n")
+            mk_got[st] = mk.event_log_marker()
+        (mk_dir / ev.STATE_FILE).write_text("encrypted-ish\n")
+        mk_bogus = mk.event_log_marker()
+        (mk_dir / ev.STATE_FILE).write_text("encrypted\n")
+        mk_enc_line = mk_line()
+        mk_sock.close()
+        (mk_dir / ev.SOCKET_NAME).unlink()
+        mk_off = mk.event_log_marker()
+        mk.DOCKERENV = str(mk_dir / "no-such-dockerenv")
+        mk_host, mk_host_line = mk.event_log_marker(), mk_line()
+    finally:
+        mk.EVENT_LOG_DIR, mk.DOCKERENV = mk_saved
+    check("every event-log state the launcher can write has its own marker, "
+          "and only encrypted's says encrypted",
+          set(mk.LOG_MARKERS) == set(ev.LOG_STATES)
+          and all(mk_got[st] == mk.LOG_MARKERS[st] for st in ev.LOG_STATES)
+          and len(set(mk_got.values())) == len(ev.LOG_STATES)
+          and [st for st, m in mk_got.items() if "encrypted" in m]
+          == ["encrypted"], str(mk_got))
+    # Mutation: an unknown word mapped to any state's marker.
+    check("an unknown state word reads as mode unknown, never encrypted",
+          mk_bogus == mk.LOG_UNKNOWN and "encrypted" not in mk_bogus,
+          repr(mk_bogus))
+    check("the marker is in the status line, at the path the launcher mounts",
+          "log: encrypted" in mk_enc_line
+          and mk.EVENT_LOG_DIR == ev.SOCKET_DIR_IN_CONTAINER, mk_enc_line)
+    check("with no event socket the marker says off, whatever the state file "
+          "says; a host session shows no marker",
+          mk_off == mk.LOG_OFF and "encrypted" not in mk_off
+          and mk_host is None and "log:" not in mk_host_line,
+          "%r %r %r" % (mk_off, mk_host, mk_host_line))
+
+    # D30: the base image's package list carries age, with the label the
+    # launcher asks the listing for. Mutation: age dropped from the apt
+    # line, or the label from beside it.
+    _dkf = (root / "docker/Dockerfile").read_text()
+    _apt = re.search(r"apt-get install -y --no-install-recommends\s*\\\s*\n"
+                     r"\s*([^\\\n]*)", _dkf)
+    check("image: the base image installs age and carries its label",
+          _apt is not None and "age" in _apt.group(1).split()
+          and 'LABEL %s="1"' % ev.AGE_LABEL in _dkf,
+          _apt.group(1) if _apt else "no apt line")
+
+    # Criterion 8: every declared type and kind is emitted somewhere in
+    # this matrix. A type added to the table with no emitting site (or
+    # no test driving it) reds here.
+    seen_types, seen_kinds = set(), set()
+    for evdir in root.glob("domains/*/projects/*/tasks/*/events"):
+        if evdir.is_dir():
+            for e in ev.load_events(evdir.parent):
+                seen_types.add(e["type"])
+                if e["type"] == "transition":
+                    seen_kinds.add(e["data"].get("kind"))
+    check("every declared event type is emitted by the matrix",
+          set(ev.EVENT_TYPES) <= seen_types,
+          "never emitted: %s" % sorted(set(ev.EVENT_TYPES) - seen_types))
+    check("every declared transition kind is emitted by the matrix",
+          set(ev.TRANSITION_KINDS) <= seen_kinds,
+          "never emitted: %s" % sorted(set(ev.TRANSITION_KINDS) - seen_kinds))
 
 
 if __name__ == "__main__":

@@ -90,23 +90,20 @@ record is on WSL2.
    also run on OpenAI's Codex CLI; see "Running a stage on Codex CLI"
    below.
 
-2. **Clone the template as your instance** (on WSL2, in your Linux
-   home, not under `/mnt/c`).
+2. **Make your instance from the template, then clone it** (on WSL2,
+   in your Linux home, not under `/mnt/c`). On GitHub, open
+   [the template](https://github.com/proletesseract/ground-control) and
+   choose **Use this template → Create a new repository**. Make it
+   **private**: it will hold your rules, projects and task records.
    ```bash
-   git clone https://github.com/proletesseract/ground-control.git gc-<name>
+   git clone <your-new-repo-url> gc-<name>
    cd gc-<name>
-   git remote rename origin upstream
    ```
-   Why the rename: cloning makes this public template your `origin`, but
-   your instance will hold private content (your rules, projects and task
-   records) that must never be pushed there. So the template becomes
-   `upstream`, which is where `gc update` fetches engine updates from, and
-   `origin` is free for a private repo of your own. You need one only to
-   back the instance up or share it; skip it for a trial and add it any
-   time with:
-   ```bash
-   git remote add origin <url>
-   ```
+   Your instance starts as one commit holding the template's latest
+   release, and shares no history with the template. `gc update` brings
+   later releases in without connecting the two; see
+   [Template and instances](#template-and-instances). Your repo is the
+   instance's `origin`; there is no other remote to set up.
 
 3. **Start Claude Code in the clone, running `/gc-setup`:**
    ```bash
@@ -237,10 +234,36 @@ machine-wide. The first
 `gc status` records the migration level for you (a fresh instance has
 nothing to migrate); from then on `gc update` keeps layout and engine in
 step.
-Pull engine updates with `gc update` (fetch + merge from `upstream`). Your
-domains (`domains/<name>/`) never conflict, because the only file the
-template ships under `domains/` is its `README.md`; an engine file you
-have edited can, and so can that README if you edit it. Engine
+**Updates.** `gc update` installs the newest release (a `vX.Y.Z` tag) of
+the major version you run, in three steps:
+
+1. **Fetch.** It fetches the release from the template by URL. The
+   instance keeps no remote and no branch for it, and no template commit
+   ever becomes part of your history.
+2. **Review.** It makes one local commit holding the release's files, on
+   top of the release you last installed, and merges that into your
+   working tree WITHOUT committing. `git diff --cached` shows what the
+   release changes.
+3. **Finish or abort.** `gc update --finish` commits the update and runs
+   any pending migrations. Plain `git commit` followed by `gc update`
+   does the same. `gc update --abort` (or `git merge --abort`) puts
+   everything back.
+
+Keep a finished update's merge as a merge: do not rebase across it (a
+`git pull` set to rebase does). A rebase flattens it, the next update can no
+longer see which release you have, and it offers one over the wrong base.
+
+Your domains (`domains/<name>/`) never conflict, because the only file
+the template ships under `domains/` is its `README.md`. An engine file
+you have edited can conflict, and so can that README if you edit it; you
+resolve the conflict before you finish. A new major release is never
+installed by a routine update: you ask for it with `gc update --major`.
+Releases come from the public template unless `.gc/settings.json` sets
+`"releaseSource"` to a fork or a mirror. If gc cannot tell which release
+your instance came from, it changes nothing and asks you to name it with
+`gc update --base <tag>`. When unsure, name an older release: an older
+base shows more of the engine as changed and asks you to review it, while
+a newer one silently drops changes you never received. Engine
 improvements harvested in an instance flow back: proposal commits touching
 engine files are tagged `upstreamable` and cherry-pick cleanly onto a
 template PR.
@@ -409,9 +432,9 @@ the pipeline.
 
 | Command | What |
 |---|---|
-| `gc new <project> <slug> [--patch] [--bar <bar>] [--scope <subdir>] [--branch <name>]` | Scaffold task at plan (`--patch`: a round-less patch task), clone the project's `work_repo:` per task (beside the source, or under `.gc/settings.json` `cloneHome`), cut the branch in the clone (default `gc/<slug>`; the prefix is `.gc/settings.json` `branchPrefix`). A `--branch` that already exists on the remote (a PR's) is fetched and continued instead |
+| `gc new <project> <slug> [--patch] [--bar <bar>] [--scope <subdir>] [--branch <name>]` | Scaffold task at plan (`--patch`: a round-less patch task), clone the project's `work_repo:` per task (beside the source, or under `.gc/settings.json` `cloneHome`), cut the branch in the clone from the remote's default branch, or from project.md's `base_branch:` (default `gc/<slug>`; the prefix is `.gc/settings.json` `branchPrefix`). A `--branch` that already exists on the remote (a PR's) is fetched and continued instead |
 | `gc push <task>` | Push the task branch to the project's declared `push_home:` (also runs at every round close) |
-| `gc refresh <task> [--merge]` | Fetch origin's default branch into the task clone and show the drift; `--merge` merges it into the task branch (clean clone only) |
+| `gc refresh <task> [--merge]` | Fetch the base branch (origin's default, or `base_branch:`) into the task clone and show the drift; `--merge` merges it into the task branch (clean clone only) |
 | `gc add-reference <task> <path>` | Grant a read-only reference repo, task-scoped |
 | `gc launch <task> <stage> [--resume [<id>] \| --new] [--mode <mode>] [--cli claude\|codex] [--dry-run]` | Start the contained session for a stage (host only). `gc launch <task> patch` starts a patch session (patch or closed tasks only) |
 | `gc bind <task> <stage>` | Bind current session to a stage (skills do this) |
@@ -433,7 +456,7 @@ the pipeline.
 | `gc archive-tag <task>` | Tag checkpoint chain before branch tidying |
 | `gc ui [--port N] [--no-browser]` | Open the backlog UI over this instance in your browser (host only) |
 | `gc codex-login [--mint \| --from-host [path] \| --status] [--replace] [--share-host-login]` | Give the container its OWN ChatGPT login for Codex launches of a `[gc] auth = "chatgpt"` mode: `--mint` signs in on the host into the instance's private `.gc/codex-home` and copies it into the `gc-codex-config` volume; no flag runs the device-code flow in a container; `--from-host <path>` copies an explicit file. Refuses while the volume already holds a grant unless `--replace` (a login started in a populated home revokes that grant). `--status` shows what the volume holds (host only) |
-| `gc update` | Pull engine updates from the template |
+| `gc update [--finish \| --abort] [--major] [--base <tag>]` | Install the newest release of your major into the working tree, NOT committed; `--finish` commits it and runs pending migrations, `--abort` restores the tree |
 | `gc help` | Context-aware "where am I, what can I do" |
 | `gc witness <session-id> "<question>"` | Ask the previous round's session (later turns pass the id the last turn returned); runs INSIDE a session, not a keystroke |
 
@@ -442,7 +465,13 @@ Skills: `/gc-plan` `/gc-spike` `/gc-build` `/gc-review` · `/gc-scoping`
 sessions) · `/gc-setup` (first-time setup) · `/gc-new-domain` `/gc-new-project` `/gc-new-task`
 (guided setup interviews) · `/gc-help` · `/handover` (a paste-ready prompt for a
 fresh session: a host session writes it to `handovers/`, a patch session
-to the task's `shared/handovers/`)
+to the task's `shared/handovers/`) · `/afk` (marks in the task's event log
+that you have stepped away; see `docs/event-log.md`)
+
+Event log: every contained Claude session writes what was said and done,
+with times and tokens, to the task's git-ignored `events/` folder.
+`bin/gc-event-report <task>` prints its per-prompt numbers. The format, the
+limits and the storage modes are in `docs/event-log.md`.
 
 Backlog UI: `gc ui` launches the browser UI over the backlog folders;
 `ui/README.md` documents it.
@@ -650,6 +679,13 @@ to name a task's branch when none is given. Absent, it is `gc/` (so a task
 `ACME-123-fix` gets the branch `gc/ACME-123-fix`); `""` means no prefix,
 the bare slug. A branch named on the command line, or in a backlog item's
 `branch:`, still wins.
+
+And an optional `"eventLogStorage"` (`"local"`, `"encrypted"` or
+`"plain"`) with `"eventLogRecipient"` (an `age` public key): where a task's
+event log is kept. Absent, it stays local only; naming a recipient turns
+on an encrypted backup that each launch commits. Every launch says in one
+line which mode is active. Setup and the decrypt command are in
+`docs/event-log.md`.
 
 And an optional `"codexUsageGuard"` (`{"script": …, "home": …}`, both
 host paths): the usage guard a Codex launch mounts into the container (see

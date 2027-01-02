@@ -109,25 +109,36 @@ prerequisite through the rest.
 | Claude Code, logged in | this session is running | the host login runs this setup; the containers get their own token, minted by the first launch in step 7 |
 | gh, logged in (optional) | `gh auth status` | read-only GitHub discovery; a missing login is a note, not a stop |
 
-## 2. The instance and its remotes
+## 2. The instance and its remote
 
-This clone is the operator's **instance**: the engine, plus (soon) their
-own private domain content. Check `git remote -v` and explain:
+This repo is the operator's **instance**: the engine, plus (soon) their
+own private domain content. The supported install is a stamp: on GitHub,
+**Use this template → Create a new repository** (private), then a clone
+of THAT repo. Check `git remote -v` and explain what you find:
 
-- Cloning made the public template `origin`. The instance will hold
-  private content that must never be pushed there, so `origin` is
-  renamed `upstream`. `gc update` fetches engine updates from
-  `upstream`.
-- `origin` is then free for a private repo of their own. They need one
-  only to back the instance up or share it. Skip it for a trial; it can
-  be added any time with:
+- **`origin` is their own repo.** That is the whole setup: there is no
+  second remote. `gc update` fetches releases from the template by URL,
+  keeps no remote or branch for it, and never makes a template commit
+  part of the instance's history.
+- **`origin` is the public template** (`github.com/proletesseract/
+  ground-control`): they cloned the template instead of stamping it.
+  Explain why that is not the supported path. The instance will hold
+  private content that must never be pushed to the template, and a
+  stamped instance's history is its own. Recommend stamping a private
+  repo from the template, cloning that, and starting `/gc-setup` again
+  there; this clone can then be deleted. Do not offer to rename remotes.
+- **No `origin`** (a throwaway trial): fine. One can be added any time
+  with `git remote add origin <url>`.
+- **An `upstream` remote** (an instance set up before 1.0): nothing uses
+  it any more. Once `gc update` has run on this instance, it can be
+  removed with `git remote remove upstream`.
 
-  ```bash
-  git remote add origin <url>
-  ```
-
-If `origin` still points at the template, offer to run
-`git remote rename origin upstream`.
+If the instance was stamped from a fork or a mirror rather than the
+public template, `gc update` must be told where releases come from: a
+`"releaseSource": "<git url>"` key in `.gc/settings.json`. Step 4
+creates that file; add the key there, beside `"launchMode"`, once it
+exists (the file is machine-local and git-ignored, and an agent may not
+write it, so it is the operator's edit).
 
 ## 3. `gc` on PATH, for the terminal
 
